@@ -1,0 +1,63 @@
+# Generic Persona Asset Kernel configuration example.
+# Copy to ~/.config/persona-asset-kernel/config.yaml or point ASSET_KERNEL_CONFIG here.
+# Keep private provider scripts and credentials outside this open-source repository.
+
+version: 1
+control_plane_mode: true
+default_max_turns: 3
+max_slice_bytes: 16384
+max_diff_lines: 300
+
+domains:
+  controlled_hosts:
+    - "git.internal.example.com"
+  controlled_paths:
+    - "/srv/workspace/repos/git.internal.example.com"
+    - "/srv/workspace/worktrees/managed"
+  open_hosts:
+    - "github.com"
+
+providers:
+  doc:
+    type: "command"
+    command: "/usr/local/bin/example-doc-provider"
+    args: []
+    timeout_seconds: 60
+  vcs:
+    type: "command"
+    command: "/usr/local/bin/example-vcs-provider"
+    args: []
+    timeout_seconds: 60
+
+inner_llm:
+  # Routine bounded packets run directly L1 -> L3 using default_pool (l3_kernel_worker).
+  # Complex/exploratory tasks may optionally invoke reasoning_pool (l2_domain_reasoner).
+  default_pool: "l3_kernel_worker"
+  reasoning_pool: "l2_domain_reasoner"
+  pools:
+    l2_domain_reasoner:
+      kind: "openai_compatible"
+      endpoint: "http://127.0.0.1:8080/v1/chat/completions"
+      model: "domain-reasoner-v1"
+      api_key_env: "ASSET_KERNEL_L2_API_KEY"
+      max_tokens: 4096
+      timeout_seconds: 120
+    l3_kernel_worker:
+      kind: "openai_compatible"
+      endpoint: "http://127.0.0.1:8080/v1/chat/completions"
+      model: "kernel-worker-fast-v1"
+      api_key_env: "ASSET_KERNEL_L3_API_KEY"
+      max_tokens: 4096
+      timeout_seconds: 120
+
+gates:
+  allowed_commands:
+    - "go"
+    - "pytest"
+    - "python3"
+    - "npm"
+    - "make"
+    - "sh"
+  presets:
+    go_test: "go test ./..."
+    go_vet: "go vet ./..."

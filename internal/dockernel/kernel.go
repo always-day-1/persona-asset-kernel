@@ -1,0 +1,359 @@
+package dockernel
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/always-day-1/persona-asset-kernel/internal/config"
+	"github.com/always-day-1/persona-asset-kernel/internal/llm"
+	"github.com/always-day-1/persona-asset-kernel/internal/receipt"
+)
+
+const (
+	DefaultMaxDocOutputChars = 4000
+	HardMaxDocOutputChars    = 8000
+	HardMaxDocPatchBytes     = 16384
+)
+
+type Kernel struct {
+	cfg      *config.Config
+	provider DocProvider
+	llm      llm.Client
+}
+
+func New(cfg *config.Config, provider DocProvider, llmClient llm.Client) *Kernel {
+	return &Kernel{
+		cfg:      cfg,
+		provider: provider,
+		llm:      llmClient,
+	}
+}
+
+// Outline is a 0-LLM deterministic primitive returning section structure.
+func (k *Kernel) Outline(ctx context.Context, docID string) ([]OutlineNode, error) {
+	if strings.TrimSpace(docID) == "" {
+		return nil, errors.New("doc_id is required")
+	}
+	if k.provider == nil {
+		return nil, errors.New("DOC_PROVIDER_UNCONFIGURED")
+	}
+	return k.provider.Outline(ctx, docID)
+}
+
+// Meta is a 0-LLM deterministic primitive returning document metadata.
+func (k *Kernel) Meta(ctx context.Context, docID string) (DocMeta, error) {
+	if strings.TrimSpace(docID) == "" {
+		return DocMeta{}, errors.New("doc_id is required")
+	}
+	if k.provider == nil {
+		return DocMeta{}, errors.New("DOC_PROVIDER_UNCONFIGURED")
+	}
+	return k.provider.Meta(ctx, docID)
+}
+
+// Move is a 0-LLM deterministic primitive moving a document to a target folder.
+func (k *Kernel) Move(ctx context.Context, docID, targetFolder string) (MoveResult, error) {
+	if strings.TrimSpace(docID) == "" || strings.TrimSpace(targetFolder) == "" {
+		return MoveResult{}, errors.New("doc_id and target_folder are required")
+	}
+	if k.provider == nil {
+		return MoveResult{}, errors.New("DOC_PROVIDER_UNCONFIGURED")
+	}
+	return k.provider.Move(ctx, docID, targetFolder)
+}
+
+// Patch is a 0-LLM deterministic primitive applying a bounded section patch.
+func (k *Kernel) Patch(ctx context.Context, req PatchRequest) (PatchResult, error) {
+	if strings.TrimSpace(req.DocID) == "" || strings.TrimSpace(req.SectionID) == "" {
+		return PatchResult{}, errors.New("doc_id and section_id are required")
+	}
+	if len(req.Content) > HardMaxDocPatchBytes {
+		return PatchResult{}, fmt.Errorf("DOC_PATCH_TOO_LARGE: %d exceeds %d bytes", len(req.Content), HardMaxDocPatchBytes)
+	}
+	if req.Mode == "" {
+		req.Mode = "replace"
+	}
+	if req.Mode != "replace" && req.Mode != "append" {
+		return PatchResult{}, fmt.Errorf("unsupported patch mode %q (expected replace or append)", req.Mode)
+	}
+	if k.provider == nil {
+		return PatchResult{}, errors.New("DOC_PROVIDER_UNCONFIGURED")
+	}
+	return k.provider.Patch(ctx, req)
+}
+
+type DocExecPacketRequest struct {
+	TaskID          string   `json:"task_id"`
+	DocID           string   `json:"doc_id"`
+	Intent          string   `json:"intent"`
+	AllowedSections []string `json:"allowed_sections"`
+	MaxOutputChars  int      `json:"max_output_chars,omitempty"`
+	MaxTurns        int      `json:"max_turns,omitempty"`
+	Pool            string   `json:"pool,omitempty"`
+}
+
+type docLLMPlan struct {
+	Patches []struct {
+		SectionID string `json:"section_id"`
+		Mode      string `json:"mode,omitempty"`
+		Content   string `json:"content"`
+	} `json:"patches"`
+}
+
+// ExecPacket executes a bounded inner-model document transformation over explicit
+// allowed_sections and returns a strictly redacted ControlPlaneReceipt v1.
+func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) receipt.ControlPlaneReceipt {
+	start := time.Now()
+	taskID := strings.TrimSpace(req.TaskID)
+	if taskID == "" {
+		taskID = fmt.Sprintf("doc-%d", start.UnixMilli())
+	}
+
+	finalize := func(r receipt.ControlPlaneReceipt) receipt.ControlPlaneReceipt {
+		r.SchemaVersion = receipt.SchemaVersionV1
+		r.TaskID = taskID
+		r.Domain = "doc"
+		r.Metrics.DurationMs = time.Since(start).Milliseconds()
+		clean, _ := receipt.RedactForControlPlane(r)
+		return clean
+	}
+
+	if strings.TrimSpace(req.DocID) == "" || strings.TrimSpace(req.Intent) == "" {
+		return finalize(receipt.ControlPlaneReceipt{
+			Status:         receipt.StatusError,
+			GateSummary:    "INVALID_INPUT",
+			ErrorCodes:     []string{"DOC_PACKET_INVALID_INPUT"},
+			NextActionType: receipt.NextActionEscalateInnerBrain,
+		})
+	}
+	if len(req.AllowedSections) == 0 {
+		return finalize(receipt.ControlPlaneReceipt{
+			Status:         receipt.StatusPolicyDenied,
+			GateSummary:    "MISSING_ALLOWED_SECTIONS",
+			ErrorCodes:     []string{"DOC_SCOPE_REQUIRED"},
+			NextActionType: receipt.NextActionConfirmPolicy,
+		})
+	}
+	if k.provider == nil {
+		return finalize(receipt.ControlPlaneReceipt{
+			Status:         receipt.StatusError,
+			GateSummary:    "PROVIDER_MISSING",
+			ErrorCodes:     []string{"DOC_PROVIDER_UNCONFIGURED"},
+			NextActionType: receipt.NextActionConfirmPolicy,
+		})
+	}
+	if k.llm == nil {
+		return finalize(receipt.ControlPlaneReceipt{
+			Status:         receipt.StatusPolicyDenied,
+			GateSummary:    "INNER_LLM_MISSING",
+			ErrorCodes:     []string{"INNER_LLM_UNCONFIGURED"},
+			NextActionType: receipt.NextActionConfirmPolicy,
+		})
+	}
+
+	maxOutput := req.MaxOutputChars
+	if maxOutput <= 0 {
+		maxOutput = DefaultMaxDocOutputChars
+	}
+	if maxOutput > HardMaxDocOutputChars {
+		maxOutput = HardMaxDocOutputChars
+	}
+	maxTurns := req.MaxTurns
+	if maxTurns <= 0 {
+		maxTurns = 1
+	}
+	if maxTurns > config.HardMaxTurns {
+		maxTurns = config.HardMaxTurns
+	}
+
+	allowedSet := map[string]bool{}
+	for _, s := range req.AllowedSections {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			allowedSet[trimmed] = true
+		}
+	}
+
+	meta, err := k.provider.Meta(ctx, req.DocID)
+	if err != nil {
+		return finalize(receipt.ControlPlaneReceipt{
+			Status:         receipt.StatusError,
+			GateSummary:    "DOC_META_FAIL",
+			ErrorCodes:     []string{"DOC_META_FAILED"},
+			NextActionType: receipt.NextActionEscalateInnerBrain,
+		})
+	}
+
+	outline, err := k.provider.Outline(ctx, req.DocID)
+	if err != nil {
+		return finalize(receipt.ControlPlaneReceipt{
+			Status:         receipt.StatusError,
+			GateSummary:    "DOC_OUTLINE_FAIL",
+			ErrorCodes:     []string{"DOC_OUTLINE_FAILED"},
+			NextActionType: receipt.NextActionEscalateInnerBrain,
+		})
+	}
+
+	existingSections := map[string]bool{}
+	for _, node := range outline {
+		existingSections[node.SectionID] = true
+	}
+
+	sectionContext := map[string]string{}
+	for secID := range allowedSet {
+		if len(existingSections) > 0 && !existingSections[secID] {
+			return finalize(receipt.ControlPlaneReceipt{
+				Status:         receipt.StatusPolicyDenied,
+				GateSummary:    "SECTION_NOT_FOUND",
+				ErrorCodes:     []string{"DOC_SECTION_NOT_FOUND"},
+				NextActionType: receipt.NextActionConfirmPolicy,
+			})
+		}
+		text, readErr := k.provider.ReadSection(ctx, req.DocID, secID)
+		if readErr != nil {
+			return finalize(receipt.ControlPlaneReceipt{
+				Status:         receipt.StatusError,
+				GateSummary:    "DOC_READ_FAIL",
+				ErrorCodes:     []string{"DOC_READ_SECTION_FAILED"},
+				NextActionType: receipt.NextActionEscalateInnerBrain,
+			})
+		}
+		sectionContext[secID] = text
+	}
+
+	var lastErrCode string
+	turnsUsed := 0
+	for turn := 1; turn <= maxTurns; turn++ {
+		turnsUsed = turn
+		promptPayload, _ := json.Marshal(map[string]any{
+			"intent":           req.Intent,
+			"doc_id":           req.DocID,
+			"allowed_sections": req.AllowedSections,
+			"max_output_chars": maxOutput,
+			"sections":         sectionContext,
+			"previous_error":   lastErrCode,
+		})
+		resp, callErr := k.llm.Complete(ctx, llm.CompletionRequest{
+			Pool: req.Pool,
+			SystemPrompt: "You are a bounded document editor inside an asset kernel. " +
+				"Return ONLY JSON matching {\"patches\":[{\"section_id\":\"...\",\"mode\":\"replace|append\",\"content\":\"...\"}]}. " +
+				"Touch ONLY allowed_sections and obey max_output_chars.",
+			UserPrompt: string(promptPayload),
+		})
+		if callErr != nil {
+			errCode := "INNER_LLM_CALL_FAILED"
+			status := receipt.StatusError
+			if strings.Contains(callErr.Error(), "POLICY_DENIED") {
+				errCode = "INNER_LLM_POOL_DENIED"
+				status = receipt.StatusPolicyDenied
+			}
+			return finalize(receipt.ControlPlaneReceipt{
+				Status:         status,
+				GateSummary:    "INNER_LLM_BLOCKED",
+				ErrorCodes:     []string{errCode},
+				Metrics:        receipt.Metrics{Turns: turnsUsed},
+				NextActionType: receipt.NextActionConfirmPolicy,
+			})
+		}
+
+		plan, parseErr := decodeDocPlan(resp.Content)
+		if parseErr != nil || len(plan.Patches) == 0 {
+			lastErrCode = "DOC_PLAN_INVALID_JSON"
+			continue
+		}
+
+		// Deterministic pre-apply validation: scope & character budget.
+		scopeViolation := false
+		budgetViolation := false
+		totalChars := 0
+		for _, p := range plan.Patches {
+			if !allowedSet[strings.TrimSpace(p.SectionID)] {
+				scopeViolation = true
+				break
+			}
+			totalChars += len([]rune(p.Content))
+			if totalChars > maxOutput {
+				budgetViolation = true
+				break
+			}
+		}
+		if scopeViolation {
+			return finalize(receipt.ControlPlaneReceipt{
+				Status:         receipt.StatusOutOfBoundsReverted,
+				GateSummary:    "SCOPE_VIOLATION_BLOCKED",
+				ErrorCodes:     []string{receipt.CodeOutOfBoundsReverted, "DOC_SECTION_OUT_OF_BOUNDS"},
+				Metrics:        receipt.Metrics{Turns: turnsUsed},
+				NextActionType: receipt.NextActionEscalateInnerBrain,
+			})
+		}
+		if budgetViolation {
+			lastErrCode = "DOC_OUTPUT_BUDGET_EXCEEDED"
+			continue
+		}
+
+		appliedCount := 0
+		var urls []string
+		if meta.URL != "" {
+			urls = append(urls, meta.URL)
+		}
+		for _, p := range plan.Patches {
+			mode := p.Mode
+			if mode == "" {
+				mode = "replace"
+			}
+			res, patchErr := k.Patch(ctx, PatchRequest{
+				DocID:     req.DocID,
+				SectionID: p.SectionID,
+				Mode:      mode,
+				Content:   p.Content,
+			})
+			if patchErr != nil || !res.Applied {
+				return finalize(receipt.ControlPlaneReceipt{
+					Status:         receipt.StatusGateFailed,
+					GateSummary:    "DOC_PATCH_APPLY_FAIL",
+					ErrorCodes:     []string{"DOC_PATCH_FAILED"},
+					Metrics:        receipt.Metrics{Turns: turnsUsed, DiffFilesCount: appliedCount},
+					ArtifactURLs:   urls,
+					NextActionType: receipt.NextActionFixGate,
+				})
+			}
+			appliedCount++
+			if res.URL != "" && (len(urls) == 0 || urls[0] != res.URL) {
+				urls = append(urls, res.URL)
+			}
+		}
+
+		return finalize(receipt.ControlPlaneReceipt{
+			Status:         receipt.StatusOK,
+			GateSummary:    fmt.Sprintf("PASS(sections=%d,chars=%d/%d)", appliedCount, totalChars, maxOutput),
+			ErrorCodes:     []string{},
+			Metrics:        receipt.Metrics{Turns: turnsUsed, DiffFilesCount: appliedCount},
+			ArtifactURLs:   urls,
+			NextActionType: receipt.NextActionNone,
+		})
+	}
+
+	return finalize(receipt.ControlPlaneReceipt{
+		Status:         receipt.StatusBudgetExceeded,
+		GateSummary:    fmt.Sprintf("FAIL(turns=%d/%d)", turnsUsed, maxTurns),
+		ErrorCodes:     []string{receipt.CodeBudgetExceeded, lastErrCode},
+		Metrics:        receipt.Metrics{Turns: turnsUsed},
+		NextActionType: receipt.NextActionEscalateInnerBrain,
+	})
+}
+
+func decodeDocPlan(raw string) (docLLMPlan, error) {
+	cleaned := strings.TrimSpace(raw)
+	cleaned = strings.TrimPrefix(cleaned, "```json")
+	cleaned = strings.TrimPrefix(cleaned, "```")
+	cleaned = strings.TrimSuffix(cleaned, "```")
+	cleaned = strings.TrimSpace(cleaned)
+	var plan docLLMPlan
+	if err := json.Unmarshal([]byte(cleaned), &plan); err != nil {
+		return docLLMPlan{}, err
+	}
+	return plan, nil
+}

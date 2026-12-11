@@ -1,0 +1,73 @@
+{
+  "manifest_version": 1,
+  "id": "asset-kernel",
+  "name": "Asset Kernel",
+  "version": "0.1.0",
+  "description": "Generic two-layer asset kernel (0-LLM deterministic primitives + bounded inner-model execution packets) with ControlPlaneReceipt v1 redaction.",
+  "publisher": "always-day-1",
+  "homepage": "https://github.com/always-day-1/persona-asset-kernel",
+  "tags": [
+    "asset-kernel",
+    "mcp",
+    "governance",
+    "sandbox"
+  ],
+  "engines": {
+    "persona": ">=202611050000"
+  },
+  "contributes": {
+    "mcp_servers": [
+      {
+        "id": "asset_kernel",
+        "title": "Asset Kernel MCP",
+        "command": "persona-asset-kernel",
+        "env": "PERSONA_ASSET_KERNEL_BIN",
+        "args": [
+          "mcp-serve"
+        ],
+        "requires": [
+          "mcp-serve",
+          "asset-kernel"
+        ],
+        "allow": [
+          "doc_outline",
+          "doc_meta",
+          "repo_classify",
+          "repo_tree",
+          "repo_verify_gate"
+        ]
+      }
+    ],
+    "prompts": [
+      {
+        "id": "kernel-routing",
+        "kind": "instructions",
+        "file": "prompts/instructions.md"
+      }
+    ],
+    "skills": [
+      {
+        "id": "asset-kernel-ops",
+        "title": "Asset Kernel Workflow",
+        "dir": "skills/asset-kernel"
+      }
+    ]
+  },
+  "configuration": {
+    "type": "object",
+    "properties": {
+      "config_path": {
+        "type": "string",
+        "title": "External Kernel Config Path",
+        "description": "Path to external YAML/JSON config file injecting document, VCS, and inner-model providers (defaults to ~/.config/persona-asset-kernel/config.yaml or ASSET_KERNEL_CONFIG).",
+        "default": "~/.config/persona-asset-kernel/config.yaml"
+      },
+      "control_plane_mode": {
+        "type": "boolean",
+        "title": "Control Plane Receipt Mode",
+        "description": "When enabled, enforce ControlPlaneReceipt v1 redaction on every packet response and block raw asset slices.",
+        "default": true
+      }
+    }
+  }
+}

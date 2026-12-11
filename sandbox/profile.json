@@ -1,0 +1,40 @@
+{
+  "schema_version": "AssetKernelSandbox.v1",
+  "isolation_model": "mount_namespace_separation",
+  "process_sandbox": {
+    "linux_runtime": "bwrap",
+    "unshare": [
+      "pid",
+      "ipc",
+      "uts"
+    ],
+    "read_only_system_paths": [
+      "/usr",
+      "/bin",
+      "/lib",
+      "/lib64",
+      "/etc/resolv.conf",
+      "/etc/hosts",
+      "/etc/nsswitch.conf",
+      "/etc/ssl",
+      "/etc/ca-certificates",
+      "/etc/ca-certificates.conf"
+    ],
+    "private_tmp": true,
+    "writable_only_configured_worktrees": true,
+    "deny_control_plane_raw_asset_mounts": true
+  },
+  "control_plane_receipt": {
+    "schema": "ControlPlaneReceipt.v1",
+    "max_gate_summary_chars": 160,
+    "disallow_multiline_free_text": true,
+    "disallow_code_or_diff_hunks": true,
+    "block_repo_slice_for_l1_control_plane": true
+  },
+  "resource_limits": {
+    "memory_mb": 1024,
+    "cpu_percent": 100,
+    "packet_max_turns": 3,
+    "gate_timeout_seconds": 300
+  }
+}
