@@ -136,7 +136,12 @@ type docLLMPlan struct {
 }
 
 // ExecPacket executes a bounded inner-model document transformation over explicit
-// allowed_sections and returns a strictly redacted ControlPlaneReceipt v1.
+// allowed_sections and returns a strictly redacted ControlPlaneReceipt. The
+// write is judged on what the provider committed: sections are pinned by id,
+// heading, level and content before the write, read back by the same ids
+// afterwards, and OK requires every patched section to have changed, no new
+// duplicate heading, intact boundaries and protected sections, the contract
+// to hold on the committed bytes, and the artifact digest to be bound.
 func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) receipt.ControlPlaneReceipt {
 	start := time.Now()
 	taskID := strings.TrimSpace(req.TaskID)
@@ -144,11 +149,23 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 		taskID = fmt.Sprintf("doc-%d", start.UnixMilli())
 	}
 
+	var attempts llm.AttemptTally
+	binding := receipt.BindingNone
 	finalize := func(r receipt.ControlPlaneReceipt) receipt.ControlPlaneReceipt {
 		r.SchemaVersion = receipt.SchemaVersion
 		r.TaskID = taskID
 		r.Domain = "doc"
 		r.Metrics.DurationMs = time.Since(start).Milliseconds()
+		if r.Status != receipt.StatusOK && binding == receipt.BindingBound {
+			binding = receipt.BindingNone
+		}
+		r.Audit = &receipt.AuditStatus{
+			Level:           receipt.AuditLevelPacket,
+			Attempts:        attempts.Total,
+			AttemptsOK:      attempts.Total - attempts.Failed,
+			AttemptsError:   attempts.Failed,
+			ArtifactBinding: binding,
+		}
 		for i, u := range r.ArtifactURLs {
 			r.ArtifactURLs[i] = receipt.NormalizeArtifactURL(u)
 		}
@@ -273,6 +290,29 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 	}
 	sort.Strings(sectionUnits)
 
+	// Pin the stable identity of every allowed section before any write and
+	// describe exactly what the model is fed (full section snapshots).
+	pinned := pinSections(outline, sectionContext)
+	inputs := &llm.InputWitness{}
+	keepBlobs := llm.WitnessEnabled()
+	for _, sec := range sectionUnits {
+		text := sectionContext[sec]
+		lines := countLines(text)
+		sum := llm.SHA256Hex([]byte(text))
+		if keepBlobs {
+			inputs.AddBlob([]byte(text))
+		}
+		var ranges [][2]int
+		if lines > 0 {
+			ranges = [][2]int{{1, lines}}
+		}
+		inputs.Entries = append(inputs.Entries, llm.InputWitnessEntry{
+			Path: sec, Mode: "section", WorktreeFileSHA256: sum, SourceBytes: len(text), SourceLines: lines,
+			RawSliceSHA256: sum, RawBytes: len(text), EffectiveStartLine: min(1, lines), EffectiveEndLine: lines,
+			EffectiveBytes: len(text), EffectiveRanges: ranges, EffectiveSliceSHA256: sum,
+		})
+	}
+
 	var lastErrCodes []string
 	var executedTraceTags []string
 	turnsUsed := 0
@@ -280,6 +320,7 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 	for turn := 1; turn <= maxTurns; turn++ {
 		turnsUsed = turn
 		docAudit := llm.NotApplicableSliceAudit()
+		docAudit.Witness = inputs
 		if baseCtxAudit.ArtifactSHA256 != "" {
 			docAudit.ArtifactSHA256 = baseCtxAudit.ArtifactSHA256
 		}
@@ -308,12 +349,16 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 				"never add lines matching must_not, and keep invariant counts (key numbers, links) unchanged.",
 			UserPrompt: string(promptPayload),
 		})
+		attempts.Add(resp, callErr)
 		if callErr != nil {
 			errCode := "INNER_LLM_CALL_FAILED"
 			status := receipt.StatusError
-			if strings.Contains(callErr.Error(), "POLICY_DENIED") {
+			switch {
+			case strings.Contains(callErr.Error(), "POLICY_DENIED"):
 				errCode = "INNER_LLM_POOL_DENIED"
 				status = receipt.StatusPolicyDenied
+			case strings.Contains(callErr.Error(), "AUDIT_WITNESS"):
+				errCode = "AUDIT_WITNESS_FAILED"
 			}
 			return finalize(receipt.ControlPlaneReceipt{
 				Status:         status,
@@ -397,7 +442,25 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 			continue
 		}
 
+		// Re-read right before writing: the base must be exactly what the
+		// model saw, and protected sections are snapshotted for read-back.
+		base, baseErr := k.captureBaseline(ctx, req.DocID, meta.Revision, outline, pinned, allowedSet)
+		if baseErr != nil {
+			code := "DOC_READ_SECTION_FAILED"
+			if errors.Is(baseErr, errBaseChanged) {
+				code = errBaseChanged.Error()
+			}
+			return finalize(receipt.ControlPlaneReceipt{
+				Status:         receipt.StatusError,
+				GateSummary:    "DOC_BASE_CHECK_FAIL",
+				ErrorCodes:     []string{code},
+				Metrics:        receipt.Metrics{Turns: turnsUsed},
+				NextActionType: receipt.NextActionEscalateInnerBrain,
+			})
+		}
+
 		appliedCount := 0
+		patched := map[string]bool{}
 		var urls []string
 		if meta.URL != "" {
 			urls = append(urls, meta.URL)
@@ -424,13 +487,66 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 				})
 			}
 			appliedCount++
+			patched[strings.TrimSpace(p.SectionID)] = true
 			if res.URL != "" && (len(urls) == 0 || urls[0] != res.URL) {
 				urls = append(urls, res.URL)
 			}
 		}
 
-		if artSHA := computeDocArtifactSHA256(req.DocID, sectionUnits, proposed); artSHA != "" {
-			_ = llm.BindTraceArtifacts(executedTraceTags, artSHA)
+		// Read back by the pinned section ids; the artifact digest covers the
+		// committed bytes only, never the proposed text.
+		rb, rbErr := k.readBack(ctx, req.DocID, base, patched, sectionUnits, contract)
+		if rbErr != nil {
+			return finalize(receipt.ControlPlaneReceipt{
+				Status:         receipt.StatusError,
+				GateSummary:    "DOC_READBACK_FAIL",
+				ErrorCodes:     []string{"DOC_READBACK_FAILED"},
+				Metrics:        receipt.Metrics{Turns: turnsUsed, DiffFilesCount: appliedCount},
+				ArtifactURLs:   urls,
+				NextActionType: receipt.NextActionEscalateInnerBrain,
+			})
+		}
+		artSHA := ""
+		if len(rb.codes) == 0 {
+			artSHA = computeDocArtifactSHA256(req.DocID, sectionUnits, committedPatched(rb.committed, patched))
+		}
+		witnessErr := writeDocReadbackWitness(taskID, req.DocID, executedTraceTags, base, rb, patched, sectionUnits, artSHA)
+		if len(rb.codes) > 0 {
+			codes := append([]string{}, rb.codes...)
+			if witnessErr != nil {
+				codes = append(codes, "AUDIT_WITNESS_FAILED")
+			}
+			return finalize(receipt.ControlPlaneReceipt{
+				Status:         receipt.StatusGateFailed,
+				GateSummary:    fmt.Sprintf("READBACK_REJECTED(violations=%d)", len(rb.codes)),
+				ErrorCodes:     codes,
+				Metrics:        receipt.Metrics{Turns: turnsUsed, DiffFilesCount: appliedCount},
+				ArtifactURLs:   urls,
+				NextActionType: receipt.NextActionEscalateInnerBrain,
+			})
+		}
+		auditErr := witnessErr
+		if auditErr == nil {
+			if artSHA == "" {
+				auditErr = errors.New("TRACE_ARTIFACT_BIND_FAILED: empty artifact digest")
+			} else {
+				binding, auditErr = bindDocArtifact(executedTraceTags, artSHA)
+			}
+		}
+		if auditErr != nil {
+			code := "TRACE_ARTIFACT_BIND_FAILED"
+			if witnessErr != nil {
+				code = "AUDIT_WITNESS_FAILED"
+			}
+			binding = receipt.BindingFailed
+			return finalize(receipt.ControlPlaneReceipt{
+				Status:         receipt.StatusError,
+				GateSummary:    "ARTIFACT_AUDIT_FAILED",
+				ErrorCodes:     []string{code},
+				Metrics:        receipt.Metrics{Turns: turnsUsed, DiffFilesCount: appliedCount},
+				ArtifactURLs:   urls,
+				NextActionType: receipt.NextActionEscalateInnerBrain,
+			})
 		}
 
 		return finalize(receipt.ControlPlaneReceipt{
@@ -452,15 +568,47 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 	})
 }
 
-func computeDocArtifactSHA256(docID string, sectionUnits []string, proposed map[string]string) string {
+// committedPatched keeps the read-back bytes of the sections that were patched.
+func committedPatched(committed map[string]string, patched map[string]bool) map[string]string {
+	out := map[string]string{}
+	for sec, text := range committed {
+		if patched[sec] {
+			out[sec] = text
+		}
+	}
+	return out
+}
+
+// bindDocArtifact strictly binds artSHA to the packet's successful trace
+// lines; a disabled trace is reported as such and is not an error.
+func bindDocArtifact(traceTags []string, artSHA string) (string, error) {
+	if _, err := llm.BindTraceArtifactsCount(traceTags, artSHA); err != nil {
+		if errors.Is(err, llm.ErrTraceDisabled) {
+			return receipt.BindingDisabled, nil
+		}
+		return receipt.BindingFailed, err
+	}
+	return receipt.BindingBound, nil
+}
+
+func countLines(s string) int {
+	if s == "" {
+		return 0
+	}
+	return strings.Count(strings.TrimSuffix(s, "\n"), "\n") + 1
+}
+
+// computeDocArtifactSHA256 digests the committed (read-back) bytes of the
+// patched sections, identified by their stable section ids.
+func computeDocArtifactSHA256(docID string, sectionUnits []string, committed map[string]string) string {
 	type secDigest struct {
 		DocID         string `json:"doc_id"`
 		SectionID     string `json:"section_id"`
 		ContentSHA256 string `json:"content_sha256"`
 	}
-	items := make([]secDigest, 0, len(proposed))
+	items := make([]secDigest, 0, len(committed))
 	for _, sec := range sectionUnits {
-		after, ok := proposed[sec]
+		after, ok := committed[sec]
 		if !ok {
 			continue
 		}

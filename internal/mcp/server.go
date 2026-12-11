@@ -743,7 +743,12 @@ func bindReviewReceiptTrace(in reviewReceiptArgs) error {
 			return fmt.Errorf("invalid_arguments: invalid trace_tag %q", tag)
 		}
 	}
-	return llm.BindTraceArtifacts(in.TraceTags, art)
+	// Binding is strict: a disabled trace, a missing trace file or no
+	// successful line for the tags fails the call instead of being ignored.
+	if err := llm.BindTraceArtifacts(in.TraceTags, art); err != nil {
+		return fmt.Errorf("trace_bind_failed: %w", err)
+	}
+	return nil
 }
 
 type sessionSliceAuditKey struct{}

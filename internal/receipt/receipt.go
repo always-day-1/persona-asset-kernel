@@ -64,6 +64,34 @@ type Metrics struct {
 	DiffFilesCount int   `json:"diff_files_count"`
 }
 
+// Audit levels and artifact binding states of AuditStatus.
+const (
+	AuditLevelPacket = "packet"
+	AuditLevelBundle = "bundle"
+
+	BindingBound    = "bound"    // artifact_sha256 bound to >=1 successful trace line
+	BindingDisabled = "disabled" // tracing is off; nothing to bind
+	BindingFailed   = "failed"   // binding was required and failed; never OK
+	BindingNone     = "none"     // no accepted artifact (packet not OK)
+)
+
+// AuditStatus separates attempt, packet and bundle audit state so a failed
+// bundle is never confused with the bound digests of its completed packets.
+// It holds enums and counts only.
+type AuditStatus struct {
+	Level           string `json:"level"`
+	Attempts        int    `json:"attempts"`
+	AttemptsOK      int    `json:"attempts_ok"`
+	AttemptsError   int    `json:"attempts_error"`
+	PacketStatus    string `json:"packet_status,omitempty"`
+	ArtifactBinding string `json:"artifact_binding"`
+	BundleStatus    string `json:"bundle_status,omitempty"`
+	PacketsOK       int    `json:"packets_ok"`
+	PacketsNotOK    int    `json:"packets_not_ok"`
+	PacketsMissing  int    `json:"packets_missing"`
+	PacketsBound    int    `json:"packets_bound"`
+}
+
 // Issue is a structured finding. Only the identifier and severity enum cross
 // the control-plane boundary; titles and bodies stay in-domain.
 type Issue struct {
@@ -93,6 +121,7 @@ type ControlPlaneReceipt struct {
 	Metrics        Metrics        `json:"metrics"`
 	ArtifactURLs   []string       `json:"artifact_urls"`
 	NextActionType string         `json:"next_action_type"`
+	Audit          *AuditStatus   `json:"audit,omitempty"`
 }
 
 // Policy carries deployment-specific limits that are not part of the schema.
@@ -278,6 +307,15 @@ func RedactWithPolicy(in ControlPlaneReceipt, policy Policy) (ControlPlaneReceip
 		out.GateSummary = "REDACTED_BY_CONTROL_PLANE_GATE"
 	}
 
+	if in.Audit != nil {
+		a, ok := normalizeAuditStatus(*in.Audit)
+		// A failed artifact binding can never accompany an OK result.
+		if !ok || (a.ArtifactBinding == BindingFailed && out.Status == StatusOK) {
+			violations = append(violations, "audit_status_invalid")
+		}
+		out.Audit = &a
+	}
+
 	issues, counts, issueViolations := DeriveIssues(in.Issues)
 	violations = append(violations, issueViolations...)
 	if in.SeverityCounts != (SeverityCounts{}) && in.SeverityCounts != counts {
@@ -332,7 +370,48 @@ func RedactWithPolicy(in ControlPlaneReceipt, policy Policy) (ControlPlaneReceip
 			out.NextActionType = NextActionEscalateInnerBrain
 		}
 	}
+	// The audit block always mirrors the final status of its own level.
+	if out.Audit != nil {
+		switch out.Audit.Level {
+		case AuditLevelPacket:
+			out.Audit.PacketStatus = out.Status
+			out.Audit.BundleStatus = ""
+		case AuditLevelBundle:
+			out.Audit.BundleStatus = out.Status
+			out.Audit.PacketStatus = ""
+		}
+	}
 	return out, violations
+}
+
+var validBindings = map[string]bool{BindingBound: true, BindingDisabled: true, BindingFailed: true, BindingNone: true}
+
+func normalizeAuditStatus(a AuditStatus) (AuditStatus, bool) {
+	ok := true
+	if a.Level != AuditLevelPacket && a.Level != AuditLevelBundle {
+		ok = false
+		a.Level = AuditLevelPacket
+	}
+	if !validBindings[a.ArtifactBinding] {
+		ok = false
+		a.ArtifactBinding = BindingNone
+	}
+	if a.PacketStatus != "" && !validStatuses[a.PacketStatus] {
+		ok = false
+	}
+	if a.BundleStatus != "" && !validStatuses[a.BundleStatus] {
+		ok = false
+	}
+	for _, n := range []*int{&a.Attempts, &a.AttemptsOK, &a.AttemptsError, &a.PacketsOK, &a.PacketsNotOK, &a.PacketsMissing, &a.PacketsBound} {
+		if *n < 0 {
+			ok = false
+			*n = 0
+		}
+	}
+	if a.AttemptsOK+a.AttemptsError != a.Attempts {
+		ok = false
+	}
+	return a, ok
 }
 
 // ValidateControlPlaneJSON enforces strict schema compliance (no duplicate or
@@ -363,6 +442,9 @@ func ValidateControlPlaneJSONWithPolicy(raw []byte, policy Policy) error {
 	}
 	if len(clean.Issues) != len(r.Issues) {
 		return errors.New("control-plane receipt violations: issues_not_deduplicated")
+	}
+	if r.Audit != nil && (clean.Audit == nil || *clean.Audit != *r.Audit) {
+		return errors.New("control-plane receipt violations: audit_status_not_derived")
 	}
 	return nil
 }

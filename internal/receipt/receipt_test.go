@@ -223,3 +223,46 @@ func TestNormalizeArtifactURL(t *testing.T) {
 		t.Fatalf("unexpected normalized url %q", got)
 	}
 }
+
+func TestAuditStatusMirrorsLevelAndRejectsInconsistency(t *testing.T) {
+	base := ControlPlaneReceipt{TaskID: "p1", Domain: "repo", Status: StatusOK, GateSummary: "PASS(1/1)", NextActionType: NextActionReviewDraftPR}
+
+	ok := base
+	ok.Audit = &AuditStatus{Level: AuditLevelPacket, Attempts: 3, AttemptsOK: 2, AttemptsError: 1, ArtifactBinding: BindingBound}
+	out, v := RedactForControlPlane(ok)
+	if len(v) != 0 || out.Status != StatusOK || out.Audit.PacketStatus != StatusOK || out.Audit.BundleStatus != "" {
+		t.Fatalf("packet audit must mirror status: %+v %v", out.Audit, v)
+	}
+	raw, _ := json.Marshal(out)
+	if err := ValidateControlPlaneJSON(raw); err != nil {
+		t.Fatalf("valid audit rejected: %v", err)
+	}
+	// A hand-edited packet_status that disagrees with status is rejected.
+	tampered := strings.Replace(string(raw), `"packet_status":"OK"`, `"packet_status":"GATE_FAILED"`, 1)
+	if err := ValidateControlPlaneJSON([]byte(tampered)); err == nil {
+		t.Fatal("audit status not derived from receipt status must be rejected")
+	}
+
+	for name, a := range map[string]AuditStatus{
+		"failed binding on OK": {Level: AuditLevelPacket, ArtifactBinding: BindingFailed},
+		"attempt sum":          {Level: AuditLevelPacket, Attempts: 2, AttemptsOK: 2, AttemptsError: 1, ArtifactBinding: BindingBound},
+		"unknown level":        {Level: "attempt", ArtifactBinding: BindingNone},
+		"unknown binding":      {Level: AuditLevelPacket, ArtifactBinding: "maybe"},
+	} {
+		in := base
+		in.Audit = &a
+		out, v := RedactForControlPlane(in)
+		if len(v) == 0 || out.Status == StatusOK {
+			t.Fatalf("%s: expected violation and non-OK, got %+v %v", name, out, v)
+		}
+	}
+
+	bundle := base
+	bundle.Status = StatusGateFailed
+	bundle.GateSummary = "BUNDLE_INCOMPLETE(missing=0,failed=1)"
+	bundle.Audit = &AuditStatus{Level: AuditLevelBundle, ArtifactBinding: BindingBound, PacketsOK: 1, PacketsNotOK: 1, PacketsBound: 1, PacketStatus: StatusOK}
+	out, v = RedactForControlPlane(bundle)
+	if len(v) != 0 || out.Audit.BundleStatus != StatusGateFailed || out.Audit.PacketStatus != "" || out.Audit.PacketsBound != 1 {
+		t.Fatalf("bundle audit must carry bundle status only: %+v %v", out.Audit, v)
+	}
+}

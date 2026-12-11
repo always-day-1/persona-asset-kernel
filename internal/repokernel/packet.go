@@ -3,6 +3,7 @@ package repokernel
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -90,14 +91,20 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 	bundleID := strings.TrimSpace(req.BundleID)
 
 	var root string
+	var attempts llm.AttemptTally
+	binding := receipt.BindingNone
 	finalize := func(r receipt.ControlPlaneReceipt) receipt.ControlPlaneReceipt {
 		r.SchemaVersion = receipt.SchemaVersion
 		r.TaskID = taskID
 		r.Domain = "repo"
 		r.Metrics.DurationMs = time.Since(start).Milliseconds()
+		if r.Status != receipt.StatusOK && binding == receipt.BindingBound {
+			binding = receipt.BindingNone
+		}
+		r.Audit = packetAudit(attempts, binding)
 		clean, _ := receipt.RedactWithPolicy(r, k.receiptPolicy())
 		if bundleID != "" && root != "" {
-			k.recordBundlePacket(bundleID, root, taskID, clean.Status)
+			k.recordBundlePacket(bundleID, root, taskID, clean.Status, clean.Audit.ArtifactBinding)
 		}
 		return clean
 	}
@@ -280,13 +287,9 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 				"never add lines matching must_not, and keep invariant counts unchanged. Prefer replacements for minimal surgical edits on existing files.",
 			UserPrompt: string(promptPayload),
 		})
+		attempts.Add(resp, callErr)
 		if callErr != nil {
-			errCode := "INNER_LLM_CALL_FAILED"
-			status := receipt.StatusError
-			if strings.Contains(callErr.Error(), "POLICY_DENIED") {
-				errCode = "INNER_LLM_POOL_DENIED"
-				status = receipt.StatusPolicyDenied
-			}
+			status, errCode := classifyLLMError(callErr)
 			return finalize(receipt.ControlPlaneReceipt{
 				Status:         status,
 				GateSummary:    "INNER_LLM_BLOCKED",
@@ -490,8 +493,18 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 		}
 
 		if passedGates == len(gates) && len(contractViolations) == 0 {
-			if artSHA := computeRepoArtifactSHA256(changes); artSHA != "" {
-				_ = llm.BindTraceArtifacts(executedTraceTags, artSHA)
+			// The artifact digest covers the bytes on disk after gates; it is
+			// witnessed and bound before OK, and any failure blocks OK.
+			var bindErr error
+			binding, bindErr = sealRepoArtifact(taskID, executedTraceTags, changes)
+			if bindErr != nil {
+				return finalize(receipt.ControlPlaneReceipt{
+					Status:         receipt.StatusError,
+					GateSummary:    "ARTIFACT_AUDIT_FAILED",
+					ErrorCodes:     []string{auditFailureCode(bindErr)},
+					Metrics:        receipt.Metrics{Turns: turnsUsed, DiffFilesCount: diffFilesCount},
+					NextActionType: receipt.NextActionEscalateInnerBrain,
+				})
 			}
 			return finalize(receipt.ControlPlaneReceipt{
 				Status:         receipt.StatusOK,
@@ -526,83 +539,90 @@ func contractItemCount(c packet.Contract) int {
 	return len(c.MustChange) + len(c.MustNot) + len(c.Invariants)
 }
 
-func loadAllowedFileContextWithAudit(worktree string, allowed []string, hint string, perFileCap, totalCap int) (map[string]string, llm.TraceAudit) {
-	ctxMap := map[string]string{}
-	used := 0
-	keywords := extractHintKeywords(hint)
-	seen := map[string]bool{}
-	var entries []llm.SliceAuditEntry
-	extraTruncated := false
-
-	for _, rel := range allowed {
-		if seen[rel] {
-			continue
-		}
-		seen[rel] = true
-		full, err := safeJoin(worktree, rel)
-		if err != nil {
-			continue
-		}
-		st, err := os.Stat(full)
-		if err != nil || st.IsDir() {
-			continue
-		}
-		if used >= totalCap {
-			extraTruncated = true
-			continue
-		}
-		data, err := os.ReadFile(full)
-		if err != nil {
-			continue
-		}
-		origText := string(data)
-		origLines := countTextLines(origText)
-		text := origText
-		mode := "full"
-		truncated := false
-		if len(text) > perFileCap {
-			text = extractRelevantWindows(text, keywords, perFileCap)
-			mode = "window"
-			truncated = true
-		}
-		if used+len(text) > totalCap {
-			rem := totalCap - used
-			if rem <= 0 {
-				extraTruncated = true
-				continue
-			}
-			text = text[:rem]
-			if mode == "full" {
-				mode = "budget_truncated"
-			}
-			truncated = true
-		}
-		ctxMap[rel] = text
-		used += len(text)
-		startLine := 0
-		endLine := 0
-		if origLines > 0 {
-			startLine = 1
-			endLine = origLines
-		}
-		entries = append(entries, llm.SliceAuditEntry{
-			Path:        rel,
-			Mode:        mode,
-			StartLine:   startLine,
-			EndLine:     endLine,
-			Truncated:   truncated,
-			SliceSHA256: llm.SHA256Hex([]byte(text)),
-		})
-	}
-	return ctxMap, llm.BuildSliceAudit(entries, extraTruncated)
-}
-
 func countTextLines(s string) int {
 	if s == "" {
 		return 0
 	}
 	norm := strings.ReplaceAll(s, "\r\n", "\n")
 	return len(strings.Split(strings.TrimSuffix(norm, "\n"), "\n"))
+}
+
+// sealRepoArtifact digests the accepted worktree changes, persists an
+// in-domain read-back record when the witness directory is set, and strictly
+// binds the digest to the packet's successful trace lines.
+func sealRepoArtifact(taskID string, traceTags []string, changes []packet.Change) (string, error) {
+	artSHA := computeRepoArtifactSHA256(changes)
+	if artSHA == "" {
+		return receipt.BindingFailed, errors.New("TRACE_ARTIFACT_BIND_FAILED: empty artifact digest")
+	}
+	if llm.WitnessEnabled() {
+		type fileRec struct {
+			Path        string `json:"path"`
+			AfterExists bool   `json:"after_exists"`
+			AfterSHA256 string `json:"after_sha256"`
+		}
+		w := &llm.InputWitness{}
+		files := make([]fileRec, 0, len(changes))
+		for _, ch := range changes {
+			fr := fileRec{Path: ch.Path, AfterExists: ch.AfterExists}
+			if ch.AfterExists {
+				fr.AfterSHA256 = w.AddBlob([]byte(ch.After))
+			}
+			files = append(files, fr)
+		}
+		sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+		if _, err := llm.WriteWitnessRecord("repo_artifact", taskID, map[string]any{
+			"schema":          "AssetKernelArtifactReadback.v1",
+			"task_id":         taskID,
+			"trace_tags":      traceTags,
+			"artifact_sha256": artSHA,
+			"files":           files,
+		}, w.Blobs); err != nil {
+			return receipt.BindingFailed, err
+		}
+	}
+	return bindArtifact(traceTags, artSHA)
+}
+
+// bindArtifact strictly binds artSHA to traceTags and reports the binding
+// state; a disabled trace is not an error.
+func bindArtifact(traceTags []string, artSHA string) (string, error) {
+	if _, err := llm.BindTraceArtifactsCount(traceTags, artSHA); err != nil {
+		if errors.Is(err, llm.ErrTraceDisabled) {
+			return receipt.BindingDisabled, nil
+		}
+		return receipt.BindingFailed, fmt.Errorf("TRACE_ARTIFACT_BIND_FAILED: %w", err)
+	}
+	return receipt.BindingBound, nil
+}
+
+func auditFailureCode(err error) string {
+	if strings.Contains(err.Error(), "AUDIT_WITNESS") {
+		return "AUDIT_WITNESS_FAILED"
+	}
+	return "TRACE_ARTIFACT_BIND_FAILED"
+}
+
+// classifyLLMError maps an inner-LLM call error to a receipt status and code.
+func classifyLLMError(err error) (string, string) {
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "POLICY_DENIED"):
+		return receipt.StatusPolicyDenied, "INNER_LLM_POOL_DENIED"
+	case strings.Contains(msg, "AUDIT_WITNESS"):
+		return receipt.StatusError, "AUDIT_WITNESS_FAILED"
+	}
+	return receipt.StatusError, "INNER_LLM_CALL_FAILED"
+}
+
+func packetAudit(t llm.AttemptTally, binding string) *receipt.AuditStatus {
+	return &receipt.AuditStatus{
+		Level:           receipt.AuditLevelPacket,
+		Attempts:        t.Total,
+		AttemptsOK:      t.Total - t.Failed,
+		AttemptsError:   t.Failed,
+		ArtifactBinding: binding,
+	}
 }
 
 // computeRepoArtifactSHA256 produces a deterministic SHA-256 over the final
@@ -650,53 +670,6 @@ func extractHintKeywords(hint string) []string {
 		}
 	}
 	return out
-}
-
-func extractRelevantWindows(text string, keywords []string, maxBytes int) string {
-	lines := strings.Split(text, "\n")
-	n := len(lines)
-	keep := make([]bool, n)
-	// Always keep head and tail for structural framing.
-	for i := 0; i < min(40, n); i++ {
-		keep[i] = true
-	}
-	for i := max(0, n-40); i < n; i++ {
-		keep[i] = true
-	}
-	for i, line := range lines {
-		for _, kw := range keywords {
-			if strings.Contains(line, kw) {
-				lo := max(0, i-25)
-				hi := min(n-1, i+45)
-				for j := lo; j <= hi; j++ {
-					keep[j] = true
-				}
-				break
-			}
-		}
-	}
-	var sb strings.Builder
-	sb.WriteString("/* LARGE FILE SLICED BY KERNEL TO RELEVANT WINDOWS; USE TARGETED replacements */\n")
-	inGap := false
-	for i, line := range lines {
-		if !keep[i] {
-			if !inGap {
-				inGap = true
-			}
-			continue
-		}
-		if inGap {
-			sb.WriteString("\n... [omitted lines] ...\n")
-			inGap = false
-		}
-		if sb.Len()+len(line)+1 > maxBytes {
-			sb.WriteString("\n... [truncated at budget] ...\n")
-			break
-		}
-		sb.WriteString(line)
-		sb.WriteByte('\n')
-	}
-	return sb.String()
 }
 
 func decodeRepoPlan(raw string) (repoLLMPlan, error) {

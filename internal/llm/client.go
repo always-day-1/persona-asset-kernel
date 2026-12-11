@@ -51,7 +51,34 @@ type CompletionResponse struct {
 	DurationMs   int64      `json:"duration_ms,omitempty"`
 	// Audit identifies the upstream exchange for independent reconciliation.
 	Audit CallAudit `json:"-"`
+	// Attempts and FailedAttempts count the attempts made by this call.
+	Attempts       int `json:"-"`
+	FailedAttempts int `json:"-"`
 }
+
+// AttemptTally accumulates the attempts (HTTP retries included) made by the
+// inner-LLM calls of one packet.
+type AttemptTally struct{ Total, Failed int }
+
+// Add counts the attempts of one Complete call. Clients that do not report
+// attempts are counted as exactly one attempt.
+func (t *AttemptTally) Add(resp CompletionResponse, err error) {
+	n, f := resp.Attempts, resp.FailedAttempts
+	if n <= 0 {
+		n, f = 1, 0
+		if err != nil {
+			f = 1
+		}
+	}
+	t.Total += n
+	t.Failed += f
+}
+
+// Attempt status values written to every trace line.
+const (
+	AttemptStatusOK    = "ok"
+	AttemptStatusError = "error"
+)
 
 // CallAudit is recorded for every attempt so trace lines can be reconciled
 // with gateway logs: the gateway request id, the upstream response id,
@@ -69,6 +96,11 @@ type CallAudit struct {
 	SliceCount          int
 	AnyTruncated        bool
 	ArtifactSHA256      string
+
+	RawSliceManifestSHA256       string
+	EffectiveSliceManifestSHA256 string
+	TruncationReason             string
+	WitnessSHA256                string
 }
 
 // Client invokes ONLY whitelisted inner_llm pools declared in config.
@@ -117,21 +149,53 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 		maxTokens = 2048
 	}
 
+	switch pool.Kind {
+	case "openai_compatible", "anthropic_messages", "command":
+	default:
+		return CompletionResponse{}, fmt.Errorf("unsupported inner_llm pool kind %q", pool.Kind)
+	}
+
 	resolvedAudit := ResolveTraceAudit(ctx, req)
+	witnessDir := WitnessDir()
+	var witnessErr error
+	if witnessDir != "" {
+		witnessErr = prepareAttemptWitness(witnessDir, req, resolvedAudit)
+	}
 	start := time.Now()
 	var (
-		resp CompletionResponse
-		err  error
+		resp     CompletionResponse
+		err      error
+		attempts int
+		failed   int
 	)
 	const maxAttempts = 3
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		attemptStart := time.Now()
+		attempts = attempt
 		audit := &CallAudit{
-			SliceAudit:          resolvedAudit.SliceAudit,
-			SliceManifestSHA256: resolvedAudit.SliceManifestSHA256,
-			SliceCount:          resolvedAudit.SliceCount,
-			AnyTruncated:        resolvedAudit.AnyTruncated,
-			ArtifactSHA256:      resolvedAudit.ArtifactSHA256,
+			SliceAudit:                   resolvedAudit.SliceAudit,
+			SliceManifestSHA256:          resolvedAudit.SliceManifestSHA256,
+			SliceCount:                   resolvedAudit.SliceCount,
+			AnyTruncated:                 resolvedAudit.AnyTruncated,
+			ArtifactSHA256:               resolvedAudit.ArtifactSHA256,
+			RawSliceManifestSHA256:       resolvedAudit.RawSliceManifestSHA256,
+			EffectiveSliceManifestSHA256: resolvedAudit.EffectiveSliceManifestSHA256,
+			TruncationReason:             resolvedAudit.TruncationReason,
+		}
+		// The witness is written before any byte leaves the process; when it
+		// cannot be written the attempt fails closed and nothing is sent.
+		if witnessDir != "" && witnessErr == nil {
+			audit.WitnessSHA256, witnessErr = writeAttemptWitness(witnessDir, attemptWitnessInput{
+				tag: req.TraceTag, attempt: attempt, pool: poolName, model: pool.Model,
+				kind: pool.Kind, maxTokens: maxTokens, req: req, audit: resolvedAudit,
+			})
+		}
+		if witnessErr != nil {
+			resp = CompletionResponse{Audit: *audit}
+			err = fmt.Errorf("AUDIT_WITNESS_WRITE_FAILED: %w", witnessErr)
+			failed++
+			recordLLMTrace(traceRecord{tag: req.TraceTag, attempt: attempt, pool: poolName, model: pool.Model, kind: pool.Kind, duration: time.Since(attemptStart), resp: resp, err: err})
+			break
 		}
 		ctxA := withAudit(callCtx, audit)
 		switch pool.Kind {
@@ -141,10 +205,11 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 			resp, err = r.callAnthropicMessages(ctxA, poolName, pool, req, maxTokens)
 		case "command":
 			resp, err = r.callCommand(ctxA, poolName, pool, req, maxTokens)
-		default:
-			return CompletionResponse{}, fmt.Errorf("unsupported inner_llm pool kind %q", pool.Kind)
 		}
 		resp.Audit = *audit
+		if err != nil {
+			failed++
+		}
 		recordLLMTrace(traceRecord{
 			tag:      req.TraceTag,
 			attempt:  attempt,
@@ -167,6 +232,8 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 		}
 	}
 	resp.DurationMs = time.Since(start).Milliseconds()
+	resp.Attempts = attempts
+	resp.FailedAttempts = failed
 	return resp, err
 }
 
@@ -270,12 +337,19 @@ func recordLLMTrace(t traceRecord) {
 		upID = ""
 	}
 	normAudit := NormalizeTraceAudit(TraceAudit{
-		SliceAudit:          a.SliceAudit,
-		SliceManifestSHA256: a.SliceManifestSHA256,
-		SliceCount:          a.SliceCount,
-		AnyTruncated:        a.AnyTruncated,
-		ArtifactSHA256:      a.ArtifactSHA256,
+		SliceAudit:                   a.SliceAudit,
+		SliceManifestSHA256:          a.SliceManifestSHA256,
+		SliceCount:                   a.SliceCount,
+		AnyTruncated:                 a.AnyTruncated,
+		ArtifactSHA256:               a.ArtifactSHA256,
+		RawSliceManifestSHA256:       a.RawSliceManifestSHA256,
+		EffectiveSliceManifestSHA256: a.EffectiveSliceManifestSHA256,
+		TruncationReason:             a.TruncationReason,
 	})
+	attemptStatus := AttemptStatusOK
+	if t.err != nil {
+		attemptStatus = AttemptStatusError
+	}
 	rec := map[string]any{
 		"ts":                    time.Now().UTC().Format(time.RFC3339Nano),
 		"trace_tag":             t.tag,
@@ -301,6 +375,12 @@ func recordLLMTrace(t traceRecord) {
 		"slice_count":           normAudit.SliceCount,
 		"any_truncated":         normAudit.AnyTruncated,
 		"artifact_sha256":       normAudit.ArtifactSHA256,
+		// Input-manifest extension (metadata only, zero plaintext).
+		"raw_slice_manifest_sha256":       normAudit.RawSliceManifestSHA256,
+		"effective_slice_manifest_sha256": normAudit.EffectiveSliceManifestSHA256,
+		"truncation_reason":               normAudit.TruncationReason,
+		"witness_sha256":                  normalizeSHA256Hex(a.WitnessSHA256),
+		"attempt_status":                  attemptStatus,
 	}
 	if t.err != nil {
 		rec["error"] = t.err.Error()

@@ -26,22 +26,40 @@ import (
 	"github.com/always-day-1/persona-asset-kernel/internal/tier"
 )
 
-type stubDoc struct{}
+// stubDoc is an in-memory provider whose patches really persist, so the
+// doc kernel's read-back sees committed bytes.
+type stubDoc struct {
+	mu       sync.Mutex
+	sections map[string]string
+}
 
-func (stubDoc) Outline(ctx context.Context, docID string) ([]dockernel.OutlineNode, error) {
+func newStubDoc() *stubDoc {
+	return &stubDoc{sections: map[string]string{"s1": "Original section text."}}
+}
+
+func (*stubDoc) Outline(ctx context.Context, docID string) ([]dockernel.OutlineNode, error) {
 	return []dockernel.OutlineNode{{SectionID: "s1", Level: 1, Heading: "Intro"}}, nil
 }
-func (stubDoc) Meta(ctx context.Context, docID string) (dockernel.DocMeta, error) {
+func (*stubDoc) Meta(ctx context.Context, docID string) (dockernel.DocMeta, error) {
 	return dockernel.DocMeta{DocID: docID, Title: "Spec", DocType: "docx", URL: "https://docs.internal.example.com/" + docID}, nil
 }
-func (stubDoc) Move(ctx context.Context, docID, targetFolder string) (dockernel.MoveResult, error) {
+func (*stubDoc) Move(ctx context.Context, docID, targetFolder string) (dockernel.MoveResult, error) {
 	return dockernel.MoveResult{DocID: docID, TargetFolder: targetFolder, Moved: true}, nil
 }
-func (stubDoc) Patch(ctx context.Context, req dockernel.PatchRequest) (dockernel.PatchResult, error) {
+func (d *stubDoc) Patch(ctx context.Context, req dockernel.PatchRequest) (dockernel.PatchResult, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if req.Mode == "append" {
+		d.sections[req.SectionID] += "\n" + req.Content
+	} else {
+		d.sections[req.SectionID] = req.Content
+	}
 	return dockernel.PatchResult{DocID: req.DocID, SectionID: req.SectionID, Applied: true}, nil
 }
-func (stubDoc) ReadSection(ctx context.Context, docID, sectionID string) (string, error) {
-	return "Original section text.", nil
+func (d *stubDoc) ReadSection(ctx context.Context, docID, sectionID string) (string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.sections[sectionID], nil
 }
 
 type stubLLM struct{}
@@ -57,7 +75,7 @@ func (stubLLM) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Com
 func newTestServer() *Server {
 	cfg := config.Default()
 	cfg.Domains.ControlledHosts = []string{"git.internal.example.com"}
-	docK := dockernel.New(cfg, stubDoc{}, stubLLM{})
+	docK := dockernel.New(cfg, newStubDoc(), stubLLM{})
 	repoK := repokernel.New(cfg, nil, stubLLM{})
 	return NewServer(cfg, docK, repoK)
 }
@@ -432,6 +450,30 @@ func TestReviewReceiptDerivesSeverityFromIssues(t *testing.T) {
 	}
 }
 
+// review_receipt binding is strict: a requested binding that cannot reach a
+// successful trace line fails the call instead of being silently ignored.
+func TestReviewReceiptBindingFailureIsAnError(t *testing.T) {
+	srv := newTestServer()
+	art := strings.Repeat("ab", 32)
+	call := func() string {
+		line := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"review_receipt","arguments":{"task_id":"R2-r1","issues":[],"artifact_sha256":"` + art + `","trace_tags":["R2-r1/synth"]}}}`
+		raw, _ := json.Marshal(srv.HandleMessage(context.Background(), tier.L2, []byte(line)))
+		return string(raw)
+	}
+	t.Setenv("ASSET_KERNEL_LLM_TRACE_FILE", "")
+	if out := call(); !strings.Contains(out, "trace_bind_failed") || !strings.Contains(out, "TRACE_DISABLED") || strings.Contains(out, "structuredContent") {
+		t.Fatalf("disabled trace must fail the binding call, got %s", out)
+	}
+	tracePath := filepath.Join(t.TempDir(), "trace.jsonl")
+	if err := os.WriteFile(tracePath, []byte(`{"trace_tag":"R2-r1/synth","attempt_status":"error","error":"status 502","artifact_sha256":""}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ASSET_KERNEL_LLM_TRACE_FILE", tracePath)
+	if out := call(); !strings.Contains(out, "TRACE_BIND_NO_MATCH") {
+		t.Fatalf("no successful trace line must fail the binding call, got %s", out)
+	}
+}
+
 func TestStrictDecodeAcceptsContractFields(t *testing.T) {
 	var in repokernel.RepoExecPacketRequest
 	raw := json.RawMessage(`{"intent":"x","worktree":"/w","allowed_paths":["a"],"must_change":[{"id":"m","path":"a"}],"must_not":[{"id":"n","pattern":"s"}],"invariants":[{"id":"i","paths":["a"],"literal":"1"}],"executable_gates":[{"id":"g","command":"make lint","byproduct_globs":["*.tmp"]}],"bundle_id":"b"}`)
@@ -505,7 +547,7 @@ func TestMCPTraceAuditEndToEndAcrossDualSockets(t *testing.T) {
 		},
 	}
 	router := llm.NewRouter(cfg.InnerLLM)
-	srv := NewServer(cfg, dockernel.New(cfg, stubDoc{}, router), repokernel.New(cfg, nil, router))
+	srv := NewServer(cfg, dockernel.New(cfg, newStubDoc(), router), repokernel.New(cfg, nil, router))
 
 	l1Path, l2Path, stop := startDualSockets(t, srv)
 	defer stop()

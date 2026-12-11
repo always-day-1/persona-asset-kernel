@@ -20,8 +20,14 @@ var bundleIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`)
 type bundleState struct {
 	root     string
 	baseline *wtSnapshot
-	packets  map[string]string // task_id -> final receipt status
+	packets  map[string]packetLedger // task_id -> final packet state
 	closed   bool
+}
+
+// packetLedger is the last receipt status and artifact binding of a packet.
+type packetLedger struct {
+	status  string
+	binding string
 }
 
 func (k *Kernel) openBundle(ctx context.Context, bundleID, root string) error {
@@ -46,15 +52,15 @@ func (k *Kernel) openBundle(ctx context.Context, bundleID, root string) error {
 		}
 		return nil
 	}
-	k.bundles[bundleID] = &bundleState{root: root, baseline: snap, packets: map[string]string{}}
+	k.bundles[bundleID] = &bundleState{root: root, baseline: snap, packets: map[string]packetLedger{}}
 	return nil
 }
 
-func (k *Kernel) recordBundlePacket(bundleID, root, taskID, status string) {
+func (k *Kernel) recordBundlePacket(bundleID, root, taskID, status, binding string) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if b, ok := k.bundles[bundleID]; ok && b.root == root {
-		b.packets[taskID] = status
+		b.packets[taskID] = packetLedger{status: status, binding: binding}
 	}
 }
 
@@ -69,11 +75,15 @@ type BundleCloseRequest struct {
 func (k *Kernel) CloseBundle(ctx context.Context, req BundleCloseRequest) receipt.ControlPlaneReceipt {
 	start := time.Now()
 	taskID := "bundle-" + req.BundleID
+	// Bundle audit counts packets by their own final state, so a failed
+	// bundle still shows which packets completed and carry bound digests.
+	audit := &receipt.AuditStatus{Level: receipt.AuditLevelBundle, ArtifactBinding: receipt.BindingNone}
 	finalize := func(r receipt.ControlPlaneReceipt) receipt.ControlPlaneReceipt {
 		r.SchemaVersion = receipt.SchemaVersion
 		r.TaskID = taskID
 		r.Domain = "repo"
 		r.Metrics.DurationMs = time.Since(start).Milliseconds()
+		r.Audit = audit
 		clean, _ := receipt.RedactWithPolicy(r, k.receiptPolicy())
 		return clean
 	}
@@ -97,25 +107,55 @@ func (k *Kernel) CloseBundle(ctx context.Context, req BundleCloseRequest) receip
 
 	k.mu.Lock()
 	b, ok := k.bundles[req.BundleID]
-	var missing, failed int
+	var missing, failed, disabled int
 	if ok && b.root == root {
 		for _, id := range req.RequiredPackets {
-			status, seen := b.packets[strings.TrimSpace(id)]
+			led, seen := b.packets[strings.TrimSpace(id)]
 			switch {
 			case !seen:
 				missing++
-			case status != receipt.StatusOK:
+			case led.status != receipt.StatusOK:
 				failed++
+			default:
+				audit.PacketsOK++
+			}
+			if seen && led.status == receipt.StatusOK {
+				switch led.binding {
+				case receipt.BindingBound:
+					audit.PacketsBound++
+				case receipt.BindingDisabled:
+					disabled++
+				}
 			}
 		}
 	}
 	k.mu.Unlock()
+	audit.PacketsMissing = missing
+	audit.PacketsNotOK = failed
+	switch {
+	case audit.PacketsOK == 0:
+	case audit.PacketsBound == audit.PacketsOK:
+		audit.ArtifactBinding = receipt.BindingBound
+	case disabled == audit.PacketsOK:
+		audit.ArtifactBinding = receipt.BindingDisabled
+	default:
+		// OK packets disagree on binding (e.g. trace toggled mid-bundle).
+		audit.ArtifactBinding = receipt.BindingFailed
+	}
 	if !ok || root == "" || b.root != root {
 		return finalize(receipt.ControlPlaneReceipt{
 			Status:         receipt.StatusPolicyDenied,
 			GateSummary:    "BUNDLE_UNKNOWN",
 			ErrorCodes:     []string{"BUNDLE_UNKNOWN"},
 			NextActionType: receipt.NextActionConfirmPolicy,
+		})
+	}
+	if audit.ArtifactBinding == receipt.BindingFailed {
+		return finalize(receipt.ControlPlaneReceipt{
+			Status:         receipt.StatusError,
+			GateSummary:    "BUNDLE_AUDIT_INCOMPLETE",
+			ErrorCodes:     []string{"BUNDLE_ARTIFACT_BINDING_INCONSISTENT"},
+			NextActionType: receipt.NextActionEscalateInnerBrain,
 		})
 	}
 	if missing > 0 || failed > 0 {

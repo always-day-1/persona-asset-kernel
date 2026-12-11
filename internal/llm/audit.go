@@ -40,6 +40,11 @@ type SliceAuditEntry struct {
 
 // TraceAudit binds input slice manifest metadata and final artifact digest to
 // every trace record written for an inner-LLM call.
+//
+// The first five fields are the original per-call contract and keep their
+// digest algorithm. The input-manifest fields extend it: raw_slice_manifest
+// covers the slices cut from each file version before budget trimming, and
+// effective_slice_manifest covers exactly the bytes that reached the model.
 type TraceAudit struct {
 	SliceAudit          string            `json:"slice_audit"`
 	SliceManifestSHA256 string            `json:"slice_manifest_sha256"`
@@ -47,6 +52,11 @@ type TraceAudit struct {
 	AnyTruncated        bool              `json:"any_truncated"`
 	Slices              []SliceAuditEntry `json:"-"`
 	ArtifactSHA256      string            `json:"artifact_sha256"`
+
+	RawSliceManifestSHA256       string        `json:"raw_slice_manifest_sha256"`
+	EffectiveSliceManifestSHA256 string        `json:"effective_slice_manifest_sha256"`
+	TruncationReason             string        `json:"truncation_reason"`
+	Witness                      *InputWitness `json:"-"`
 }
 
 // SHA256Hex returns the lowercase 64-character hex SHA-256 digest of b.
@@ -149,12 +159,27 @@ func BuildSliceAudit(entries []SliceAuditEntry, extraTruncated bool) TraceAudit 
 //   - "attached" requires a valid 64-hex slice_manifest_sha256 and slice_count > 0
 //   - "not_applicable" clears slice_manifest_sha256, slice_count, and any_truncated
 //   - artifact_sha256 is accepted only when it is a valid 64-hex digest
+//   - input-manifest fields are recomputed from the witness when present,
+//     otherwise accepted only as 64-hex digests / known reason tokens
 func NormalizeTraceAudit(ta TraceAudit) TraceAudit {
-	art := normalizeSHA256Hex(ta.ArtifactSHA256)
+	out := normalizeSliceFields(ta)
+	out.ArtifactSHA256 = normalizeSHA256Hex(ta.ArtifactSHA256)
+	if ta.Witness != nil && len(ta.Witness.Entries) > 0 {
+		out.RawSliceManifestSHA256 = ComputeRawSliceManifestSHA256(ta.Witness.Entries)
+		out.EffectiveSliceManifestSHA256 = ComputeEffectiveSliceManifestSHA256(ta.Witness.Entries)
+		out.TruncationReason = AggregateTruncationReason(ta.Witness.Entries)
+	} else {
+		out.RawSliceManifestSHA256 = normalizeSHA256Hex(ta.RawSliceManifestSHA256)
+		out.EffectiveSliceManifestSHA256 = normalizeSHA256Hex(ta.EffectiveSliceManifestSHA256)
+		out.TruncationReason = normalizeTruncationReason(ta.TruncationReason)
+	}
+	out.Witness = ta.Witness
+	return out
+}
+
+func normalizeSliceFields(ta TraceAudit) TraceAudit {
 	if len(ta.Slices) > 0 {
-		out := BuildSliceAudit(ta.Slices, ta.AnyTruncated)
-		out.ArtifactSHA256 = art
-		return out
+		return BuildSliceAudit(ta.Slices, ta.AnyTruncated)
 	}
 	mode := strings.ToLower(strings.TrimSpace(ta.SliceAudit))
 	manifest := normalizeSHA256Hex(ta.SliceManifestSHA256)
@@ -164,16 +189,9 @@ func NormalizeTraceAudit(ta TraceAudit) TraceAudit {
 			SliceManifestSHA256: manifest,
 			SliceCount:          ta.SliceCount,
 			AnyTruncated:        ta.AnyTruncated,
-			ArtifactSHA256:      art,
 		}
 	}
-	return TraceAudit{
-		SliceAudit:          SliceAuditNotApplicable,
-		SliceManifestSHA256: "",
-		SliceCount:          0,
-		AnyTruncated:        false,
-		ArtifactSHA256:      art,
-	}
+	return NotApplicableSliceAudit()
 }
 
 type traceAuditKey struct{}
@@ -218,24 +236,44 @@ func ResolveTraceAudit(ctx context.Context, req CompletionRequest) TraceAudit {
 		if strings.TrimSpace(override.ArtifactSHA256) != "" {
 			merged.ArtifactSHA256 = override.ArtifactSHA256
 		}
+		if override.Witness != nil || strings.TrimSpace(override.EffectiveSliceManifestSHA256) != "" {
+			merged.Witness = override.Witness
+			merged.RawSliceManifestSHA256 = override.RawSliceManifestSHA256
+			merged.EffectiveSliceManifestSHA256 = override.EffectiveSliceManifestSHA256
+			merged.TruncationReason = override.TruncationReason
+		}
 	}
 	return NormalizeTraceAudit(merged)
 }
 
+// ErrTraceDisabled is returned by the binding functions when
+// ASSET_KERNEL_LLM_TRACE_FILE is unset. Kernels record the binding as
+// "disabled"; explicit callers (review_receipt) treat it as an error.
+var ErrTraceDisabled = errors.New("TRACE_DISABLED")
+
 // BindTraceArtifact binds artifactSHA256 to all successful trace lines matching traceTag.
 func BindTraceArtifact(traceTag, artifactSHA256 string) error {
-	if strings.TrimSpace(traceTag) == "" {
-		return nil
-	}
 	return BindTraceArtifacts([]string{traceTag}, artifactSHA256)
 }
 
-// BindTraceArtifacts atomically binds artifactSHA256 to all successful trace lines
-// in $ASSET_KERNEL_LLM_TRACE_FILE whose trace_tag is in traceTags.
+// BindTraceArtifacts strictly binds artifactSHA256 to all successful trace
+// lines whose trace_tag is in traceTags. See BindTraceArtifactsCount.
 func BindTraceArtifacts(traceTags []string, artifactSHA256 string) error {
+	_, err := BindTraceArtifactsCount(traceTags, artifactSHA256)
+	return err
+}
+
+// BindTraceArtifactsCount atomically binds artifactSHA256 to every successful
+// trace line in $ASSET_KERNEL_LLM_TRACE_FILE whose trace_tag is in traceTags
+// and returns how many lines now carry it. It fails when the digest or tag
+// list is invalid, tracing is disabled (ErrTraceDisabled), the trace file is
+// missing or unreadable, a trace line is corrupt, or no successful line ends
+// up bound to the digest. Lines already bound to another digest (an earlier
+// run that reused the tag) are left untouched and not counted.
+func BindTraceArtifactsCount(traceTags []string, artifactSHA256 string) (int, error) {
 	digest := normalizeSHA256Hex(artifactSHA256)
 	if digest == "" {
-		return errors.New("artifact_sha256 must be a 64-character hex SHA-256 digest")
+		return 0, errors.New("TRACE_BIND_INVALID: artifact_sha256 must be a 64-character hex SHA-256 digest")
 	}
 	tagSet := make(map[string]bool, len(traceTags))
 	for _, t := range traceTags {
@@ -244,11 +282,11 @@ func BindTraceArtifacts(traceTags []string, artifactSHA256 string) error {
 		}
 	}
 	if len(tagSet) == 0 {
-		return nil
+		return 0, errors.New("TRACE_BIND_INVALID: no trace_tags to bind")
 	}
 	tracePath := strings.TrimSpace(os.Getenv("ASSET_KERNEL_LLM_TRACE_FILE"))
 	if tracePath == "" {
-		return nil
+		return 0, ErrTraceDisabled
 	}
 
 	traceMu.Lock()
@@ -256,12 +294,10 @@ func BindTraceArtifacts(traceTags []string, artifactSHA256 string) error {
 
 	raw, err := os.ReadFile(tracePath)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
+		return 0, fmt.Errorf("TRACE_BIND_READ_FAILED: %w", err)
 	}
 	lines := bytes.Split(raw, []byte("\n"))
+	matched := 0
 	changed := false
 	var out bytes.Buffer
 	for i, line := range lines {
@@ -274,51 +310,80 @@ func BindTraceArtifacts(traceTags []string, artifactSHA256 string) error {
 			continue
 		}
 		var rec map[string]any
-		if err := json.Unmarshal(trimmed, &rec); err == nil {
-			tag, _ := rec["trace_tag"].(string)
-			_, hasErr := rec["error"]
-			if tagSet[tag] && !hasErr {
-				if cur, _ := rec["artifact_sha256"].(string); cur != digest {
-					rec["artifact_sha256"] = digest
-					if updated, mErr := json.Marshal(rec); mErr == nil {
-						out.Write(updated)
-						out.WriteByte('\n')
-						changed = true
-						continue
-					}
-				}
-			}
+		if err := json.Unmarshal(trimmed, &rec); err != nil {
+			return 0, fmt.Errorf("TRACE_BIND_CORRUPT_LINE: line %d: %w", i+1, err)
 		}
-		out.Write(line)
+		tag, _ := rec["trace_tag"].(string)
+		if !tagSet[tag] || !traceLineSucceeded(rec) {
+			out.Write(line)
+			out.WriteByte('\n')
+			continue
+		}
+		cur, _ := rec["artifact_sha256"].(string)
+		switch {
+		case cur == digest:
+			matched++
+			out.Write(line)
+			out.WriteByte('\n')
+			continue
+		case cur != "":
+			// Bound by an earlier run that reused the tag: never rewrite history.
+			out.Write(line)
+			out.WriteByte('\n')
+			continue
+		}
+		rec["artifact_sha256"] = digest
+		updated, mErr := json.Marshal(rec)
+		if mErr != nil {
+			return 0, fmt.Errorf("TRACE_BIND_ENCODE_FAILED: %w", mErr)
+		}
+		out.Write(updated)
 		out.WriteByte('\n')
+		matched++
+		changed = true
+	}
+	if matched == 0 {
+		return 0, errors.New("TRACE_BIND_NO_MATCH: no successful trace line for the given trace_tags")
 	}
 	if !changed {
-		return nil
+		return matched, nil
 	}
 
 	dir := filepath.Dir(tracePath)
 	tmp, err := os.CreateTemp(dir, ".llm-trace-*.tmp")
 	if err != nil {
-		return fmt.Errorf("create temp trace file: %w", err)
+		return 0, fmt.Errorf("TRACE_BIND_WRITE_FAILED: %w", err)
 	}
 	tmpPath := tmp.Name()
-	if err := tmp.Chmod(0o600); err != nil {
+	fail := func(err error) (int, error) {
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
-		return err
+		return 0, fmt.Errorf("TRACE_BIND_WRITE_FAILED: %w", err)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		return fail(err)
 	}
 	if _, err := tmp.Write(out.Bytes()); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
+		return fail(err)
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpPath)
-		return err
+		return 0, fmt.Errorf("TRACE_BIND_WRITE_FAILED: %w", err)
 	}
 	if err := os.Rename(tmpPath, tracePath); err != nil {
 		_ = os.Remove(tmpPath)
-		return err
+		return 0, fmt.Errorf("TRACE_BIND_WRITE_FAILED: %w", err)
 	}
-	return nil
+	return matched, nil
+}
+
+// traceLineSucceeded reports whether a trace line records a successful
+// attempt. Lines written before attempt_status existed fall back to the
+// absence of "error".
+func traceLineSucceeded(rec map[string]any) bool {
+	if st, ok := rec["attempt_status"].(string); ok {
+		return st == AttemptStatusOK
+	}
+	_, hasErr := rec["error"]
+	return !hasErr
 }
