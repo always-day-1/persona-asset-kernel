@@ -1,12 +1,12 @@
 # persona-asset-kernel
 
-Generic two-layer Asset Kernel extension for Persona: **0-LLM deterministic primitives** + **bounded inner-model execution packets**, guarded by a strict **ControlPlaneReceipt v1** redaction boundary.
+Generic two-layer Asset Kernel extension for Persona: **0-LLM deterministic primitives** + **bounded inner-model execution packets**, guarded by transport-bound caller tiers and a strict **ControlPlaneReceipt v2** redaction boundary.
 
 ## Architecture Overview
 
 `persona-asset-kernel` aligns tier numbering with asset-classification depth from outside in:
 
-- **L1 Control Plane (Outermost Master Brain)**: Orchestrates goals, physically isolated from high-classification asset bodies, and consumes only structured `ControlPlaneReceipt.v1` receipts.
+- **L1 Control Plane (Outermost Master Brain)**: Orchestrates goals, physically isolated from high-classification asset bodies, and consumes only structured `ControlPlaneReceipt.v2` receipts.
 - **L2 Optional Domain Reasoner (Detachable Middle Layer)**: Authorized in-domain reasoning model engaged on demand for ambiguous or exploratory tasks. Routine bounded tasks support direct **`L1 -> L3`** two-layer execution without requiring L2.
 - **L3 Asset Kernel (Innermost Layer — this plugin)**: Exposes deterministic 0-LLM primitives plus short-session bounded execution packets (`max_turns <= 3`) backed exclusively by whitelisted `inner_llm` pools and pluggable `doc_provider` / `vcs_provider` adapters.
 
@@ -32,45 +32,102 @@ See [`config.example.yaml`](config.example.yaml) for the complete schema coverin
 - `inner_llm.pools` whitelisted endpoints (`openai_compatible` or `command`)
 - `gates.allowed_commands` and named `gates.presets`
 
+## Transport-Bound Caller Tiers
+
+The caller tier is **never** read from request arguments. It is bound to the transport a session arrives on:
+
+| Transport | Tier | Tools routed |
+|---|---|---|
+| `$RUNTIME_DIR/l1.sock` (`--l1-socket`, mode `0600`) | L1 control plane | every tool except `repo_slice` and `review_receipt` |
+| `$RUNTIME_DIR/l2.sock` (`--l2-socket`, mode `0600`) | L2 domain reasoner | all tools, including `repo_slice` |
+| stdio | `--stdio-tier` (default `L1`) | as above for the chosen tier |
+
+- `tools/list` on L1 does not list `repo_slice`; calling it returns JSON-RPC error `-32001` with `data.reason = "tier_method_forbidden"`.
+- Any argument named `caller_tier` (or `tier`) is rejected with `-32002 tier_claim_forbidden`; all tool arguments are decoded strictly (unknown fields fail).
+- Sockets are created in a `0700` runtime directory, chmod `0600`, and on Linux peers with a different uid are dropped (`SO_PEERCRED`).
+- Give the L1 sandbox only `l1.sock`; mount `l2.sock` only into authorized in-domain sessions.
+
 ## Exposed MCP Tools
 
-| Domain | Layer | Tool | Behavior |
-|---|---|---|---|
-| Document | 0-LLM | `doc_outline` | Fetch heading tree and section IDs via `doc_provider` |
-| Document | 0-LLM | `doc_meta` | Fetch canonical title, type, folder, revision, and URL |
-| Document | 0-LLM | `doc_move` | Move a document to a target folder |
-| Document | 0-LLM | `doc_patch` | Patch a single bounded section (`replace` or `append`) |
-| Document | Bounded LLM | `doc_exec_packet` | Rewrite/organize explicit `allowed_sections` under char & turn caps; emits `ControlPlaneReceipt.v1` |
-| Repository | 0-LLM | `repo_classify` | Classify worktree against `controlled_hosts` / `controlled_paths` via `git remote -v` + realpath |
-| Repository | 0-LLM | `repo_tree` | Bounded directory listing (skipping `.git`) |
-| Repository | 0-LLM | `repo_slice` | Structural file/line/symbol slice restricted to `caller_tier=L2` (optional domain reasoner); blocked in L1 control-plane mode |
-| Repository | 0-LLM | `repo_verify_gate` | Run whitelisted test/lint/formal verification commands and populate raw `exit_code` & `rule_codes` directly |
-| Repository | 0-LLM | `repo_draft_pr` | Open a draft PR/MR via `vcs_provider` |
-| Repository | Bounded LLM | `repo_exec_packet` | Execute scoped edits (`allowed_paths[]`, `max_turns <= 3`), validate `git diff --name-only`, auto-revert out-of-bounds files (`OUT_OF_BOUNDS_REVERTED`), enforce `required_gates[]` before `OK`, and emit `ControlPlaneReceipt.v1` |
+| Domain | Layer | Tool | Tiers | Behavior |
+|---|---|---|---|---|
+| Document | 0-LLM | `doc_outline` / `doc_meta` / `doc_move` / `doc_patch` | L1, L2 | Provider-backed deterministic primitives |
+| Document | Bounded LLM | `doc_exec_packet` | L1, L2 | Section-scoped rewrite under an acceptance contract; checked before any write |
+| Repository | 0-LLM | `repo_classify` / `repo_tree` / `repo_draft_pr` | L1, L2 | Classification, bounded listing, draft PR |
+| Repository | 0-LLM | `repo_verify_gate` | L1, L2 | Whitelisted command, raw `exit_code` + `rule_codes`, byproducts cleaned |
+| Repository | 0-LLM | `repo_slice` | L2 | `lines` / `symbol` / `const` / `callers` slices with audit fields |
+| Repository | Bounded LLM | `repo_exec_packet` | L1, L2 | Scoped edits under an acceptance contract with auto-revert |
+| Repository | 0-LLM | `repo_bundle_close` | L1, L2 | Cross-packet joint gates and invariants |
+| Review | 0-LLM | `review_receipt` | L2 | Receipt whose severity counts derive from structured issues |
 
-## ControlPlaneReceipt v1 Boundary
+## Symbol and Call-Chain Slices (`repo_slice`)
 
-Every execution packet response is validated by `receipt.RedactForControlPlane()`:
+| `mode` | Input | Returns |
+|---|---|---|
+| `lines` | `file`, `start_line`, `end_line` | the line range |
+| `symbol` | `symbol` (`Func`, `Type.Method`, `Class.method`), optional `file` / `subpath` | the complete definition: Go func/method/type (with doc comment), Python `def`/`class` (with decorators), TLA+ operator; brace languages best-effort |
+| `const` | `symbol` | Go `const`/`var` block, Python assignment (multi-line literals), TLA+ `CONSTANTS` declaration or nullary operator |
+| `callers` | `symbol`, optional `subpath`, `max_results` (≤20) | the enclosing definition of every call site |
+
+Every slice reports `resolved_path`, `start_line`, `end_line`, `truncated`, `next_start_line` (when truncated), `def_end_line`, and `slice_sha256` — the SHA-256 of the raw source lines `start_line..end_line`, each newline-terminated, so `sed -n 'START,ENDp' FILE | sha256sum` reproduces it. Slices always end on a line boundary; a definition larger than `max_symbol_slice_bytes` is returned with `truncated: true` and a continuation line instead of a silent cut. Without `file`, the definition is located across tracked files and other matches are listed in `candidates`.
+
+## Acceptance Contracts (Execution Packets)
+
+`repo_exec_packet` (and, without gates, `doc_exec_packet`) accept an acceptance contract:
 
 ```json
 {
-  "schema_version": "ControlPlaneReceipt.v1",
-  "task_id": "task-001",
-  "domain": "repo",
-  "status": "OK",
-  "gate_summary": "PASS(2/2)",
-  "error_codes": [],
-  "metrics": {
-    "duration_ms": 42,
-    "turns": 1,
-    "diff_files_count": 1
-  },
-  "artifact_urls": [],
-  "next_action_type": "REVIEW_DRAFT_PR"
+  "task_id": "d1-r4",
+  "bundle_id": "dr-rewrite",
+  "intent": "replace the git backup step with incremental snapshots",
+  "worktree": "/srv/work/docs",
+  "allowed_paths": ["runbook/backup.md"],
+  "must_change": [{"id": "step", "path": "runbook/backup.md", "pattern": "incremental"}],
+  "must_not": [{"id": "zero-creds", "pattern": "(?i)credential|token|\\.ssh"}],
+  "invariants": [
+    {"id": "totals", "paths": ["runbook/*.md"], "literal": "72=35/32/5"},
+    {"id": "links", "paths": ["runbook/**"], "pattern": "\\]\\(https://", "mode": "non_decreasing"}
+  ],
+  "executable_gates": [
+    {"id": "lint", "command": "make lint", "byproduct_globs": ["build/*.tmp"]}
+  ]
 }
 ```
 
-Any attempt to smuggle multiline text, code fences, diff hunks (`@@`, `diff --git`), source code declarations, credentials, oversized free text (`>160` chars), or extra JSON keys is deterministically blocked and flagged with `CONTROL_PLANE_LEAK_BLOCKED`.
+- The packet delta is measured against a snapshot taken when the packet starts, so earlier packets of a bundle and pre-existing local edits are never attributed to it.
+- `must_not` is a hard deny over lines the packet **added** (or, with `path_glob` only, over touching matching paths); the whole delta is reverted.
+- `invariants` count `literal` / `pattern` occurrences over `paths` before and after (`preserve`, `non_decreasing`, `exact`).
+- `executable_gates` run with `PYTHONDONTWRITEBYTECODE=1`, a private `PYTHONPYCACHEPREFIX` and `TMPDIR`; paths matching `gates.byproduct_globs` or the gate's `byproduct_globs` are removed afterwards and never trigger an out-of-bounds revert. Any other change outside `allowed_paths` made by a gate is reverted and fails the gate (`GATE_SIDE_EFFECT_REVERTED`).
+- `OK` requires every gate, `must_change` and invariant to pass. Violations surface as error codes such as `MUST_NOT_HIT:ZERO_CREDS`, `INVARIANT_BROKEN:TOTALS`, `MUST_CHANGE_UNMET:STEP`.
+- `repo_bundle_close {bundle_id, worktree, required_packets, joint_gates, invariants}` requires every listed packet to have finished `OK`, then runs the joint gates and checks invariants against the bundle baseline.
+
+## ControlPlaneReceipt v2 Boundary
+
+```json
+{
+  "schema_version": "ControlPlaneReceipt.v2",
+  "task_id": "R1-r2",
+  "domain": "review",
+  "status": "OK",
+  "title_alias": "review R1",
+  "gate_summary": "REVIEW_DONE(issues=3)",
+  "error_codes": [],
+  "issues": [{"issue_id": "SharedLoadLock", "severity": "P0"}, {"issue_id": "EditDelete", "severity": "P1"}],
+  "severity_counts": {"p0": 1, "p1": 1, "p2": 0, "p3": 0},
+  "metrics": {"duration_ms": 42, "turns": 1, "diff_files_count": 0},
+  "artifact_urls": [],
+  "next_action_type": "FIX_GATE"
+}
+```
+
+- `severity_counts` is always derived from `issues[]` deduplicated by `issue_id` (a repeated id keeps its most severe level). Supplied counts that disagree are a violation; severity tokens such as `P0=1` in `gate_summary` are rejected.
+- `gate_summary` must match `TOKEN` or `TOKEN(args)` (≤128 chars); `title_alias` is a short ASCII public alias.
+- `artifact_urls` accept only `https` URLs without userinfo, query, fragment or percent-escapes, optionally restricted to `receipt.allowed_artifact_hosts`.
+- Strict validation rejects unknown fields, duplicate JSON keys and `v1` receipts; any violation adds `CONTROL_PLANE_LEAK_BLOCKED` and prevents `OK`.
+
+## Inner-Model Audit Trace
+
+Set `ASSET_KERNEL_LLM_TRACE_FILE=/path/llm_trace.jsonl` to append one line per inner-model **attempt** with `ts` (RFC3339), `trace_tag` (`task_id/turn-N`), `attempt`, `pool`, `model`, `http_status`, `request_id` (gateway `x-request-id`), `upstream_id` (response `id`), `request_sha256`, `response_sha256` (exact bytes received), token usage and `content_sha256`. Prompts and completions are never written.
 
 ## Build, Install & Verify
 
@@ -90,9 +147,10 @@ make install-local
 # Validate external config
 persona-asset-kernel validate-config --config ~/.config/persona-asset-kernel/config.yaml
 
-# Run MCP server over stdio (default) or Unix socket
-persona-asset-kernel mcp-serve
-persona-asset-kernel mcp-serve --socket /tmp/persona-asset-kernel.sock
+# Run MCP server over stdio (L1 by default) or tier-bound Unix sockets
+persona-asset-kernel mcp-serve --stdio-tier L1
+persona-asset-kernel mcp-serve --runtime-dir "$RUNTIME_DIR"     # l1.sock + l2.sock
+persona-asset-kernel mcp-serve --l1-socket /run/ak/l1.sock --l2-socket /run/ak/l2.sock
 ```
 
 ## Persona Extension Packaging

@@ -6,7 +6,14 @@ version: 1
 control_plane_mode: true
 default_max_turns: 3
 max_slice_bytes: 16384
+# Budget for repo_slice symbol/const/callers modes so complete definitions are
+# returned instead of being cut mid-body (truncation is always explicit).
+max_symbol_slice_bytes: 65536
 max_diff_lines: 300
+
+# Caller tiers are bound to transports, never to request arguments:
+#   persona-asset-kernel mcp-serve --runtime-dir "$RUNTIME_DIR"
+#     -> $RUNTIME_DIR/l1.sock (L1, no repo_slice) and $RUNTIME_DIR/l2.sock (L2)
 
 domains:
   controlled_hosts:
@@ -61,3 +68,19 @@ gates:
   presets:
     go_test: "go test ./..."
     go_vet: "go vet ./..."
+  # Cache/build outputs any gate may create. They are removed after each run
+  # and never count as packet changes. Packets may add per-gate byproduct_globs.
+  byproduct_globs:
+    - "__pycache__"
+    - "*.pyc"
+    - ".pytest_cache"
+    - ".coverage"
+    - "coverage.out"
+    - "htmlcov"
+
+receipt:
+  # Optional allowlist for receipt artifact URL hosts (https only; query,
+  # fragment, userinfo and percent-escapes are always rejected).
+  allowed_artifact_hosts:
+    - "git.internal.example.com"
+    - "docs.internal.example.com"

@@ -1,7 +1,6 @@
 package repokernel
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -11,28 +10,48 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
 	"github.com/always-day-1/persona-asset-kernel/internal/llm"
+	"github.com/always-day-1/persona-asset-kernel/internal/packet"
 )
 
 type Kernel struct {
 	cfg *config.Config
 	vcs VCSProvider
 	llm llm.Client
+
+	mu      sync.Mutex
+	bundles map[string]*bundleState
+	wtLocks map[string]*sync.Mutex
 }
 
 func New(cfg *config.Config, vcs VCSProvider, llmClient llm.Client) *Kernel {
 	return &Kernel{
-		cfg: cfg,
-		vcs: vcs,
-		llm: llmClient,
+		cfg:     cfg,
+		vcs:     vcs,
+		llm:     llmClient,
+		bundles: map[string]*bundleState{},
+		wtLocks: map[string]*sync.Mutex{},
 	}
+}
+
+// lockWorktree serializes packet work on one worktree root.
+func (k *Kernel) lockWorktree(root string) func() {
+	k.mu.Lock()
+	l, ok := k.wtLocks[root]
+	if !ok {
+		l = &sync.Mutex{}
+		k.wtLocks[root] = l
+	}
+	k.mu.Unlock()
+	l.Lock()
+	return l.Unlock
 }
 
 type ClassifyResult struct {
@@ -205,169 +224,105 @@ func (k *Kernel) Tree(ctx context.Context, req TreeRequest) (TreeResult, error) 
 	}, nil
 }
 
-type SliceRequest struct {
-	Worktree   string `json:"worktree"`
-	File       string `json:"file"`
-	StartLine  int    `json:"start_line,omitempty"`
-	EndLine    int    `json:"end_line,omitempty"`
-	Symbol     string `json:"symbol,omitempty"`
-	CallerTier string `json:"caller_tier,omitempty"` // L1 (control plane, denied) | L2 (optional domain reasoner) | L3 (kernel)
-}
-
-type SliceResult struct {
-	Audience  string `json:"audience"`
-	File      string `json:"file"`
-	StartLine int    `json:"start_line"`
-	EndLine   int    `json:"end_line"`
-	Truncated bool   `json:"truncated"`
-	Content   string `json:"content"`
-}
-
-// Slice is a 0-LLM structural file/symbol/line-range slicer strictly restricted
-// to L2 optional domain-reasoning or L3 kernel consumers (blocked for L1 control plane).
-func (k *Kernel) Slice(ctx context.Context, req SliceRequest) (SliceResult, error) {
-	tier := strings.ToUpper(strings.TrimSpace(req.CallerTier))
-	if tier == "L1" || (k.cfg.ControlPlaneMode && tier != "L2" && tier != "L3") {
-		return SliceResult{}, errors.New("POLICY_DENIED: repo_slice is restricted to L2/L3 in-domain consumers and blocked for L1 control plane")
-	}
-	if strings.TrimSpace(req.Worktree) == "" || strings.TrimSpace(req.File) == "" {
-		return SliceResult{}, errors.New("worktree and file are required")
-	}
-	base, err := filepath.Abs(req.Worktree)
-	if err != nil {
-		return SliceResult{}, err
-	}
-	fullPath, err := safeJoin(base, req.File)
-	if err != nil {
-		return SliceResult{}, err
-	}
-	f, err := os.Open(fullPath)
-	if err != nil {
-		return SliceResult{}, err
-	}
-	defer f.Close()
-
-	var allLines []string
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for sc.Scan() {
-		allLines = append(allLines, sc.Text())
-	}
-	if err := sc.Err(); err != nil {
-		return SliceResult{}, err
-	}
-	total := len(allLines)
-	if total == 0 {
-		return SliceResult{Audience: "L2_L3_DOMAIN_ONLY", File: filepath.ToSlash(req.File)}, nil
-	}
-
-	startLine := req.StartLine
-	endLine := req.EndLine
-	if strings.TrimSpace(req.Symbol) != "" {
-		symRe := regexp.MustCompile(`\b(func|type|class|def|function|const|var)\b.*\b` + regexp.QuoteMeta(strings.TrimSpace(req.Symbol)) + `\b`)
-		found := -1
-		for idx, line := range allLines {
-			if symRe.MatchString(line) {
-				found = idx + 1
-				break
-			}
-		}
-		if found < 0 {
-			return SliceResult{}, fmt.Errorf("SYMBOL_NOT_FOUND: %s", req.Symbol)
-		}
-		startLine = found
-		if endLine <= 0 {
-			endLine = min(total, found+60)
-		}
-	}
-	if startLine <= 0 {
-		startLine = 1
-	}
-	if endLine <= 0 || endLine > total {
-		endLine = min(total, startLine+120)
-	}
-	if startLine > total {
-		startLine = total
-	}
-	if endLine < startLine {
-		endLine = startLine
-	}
-
-	maxBytes := k.cfg.MaxSliceBytes
-	if maxBytes <= 0 {
-		maxBytes = 16384
-	}
-	var buf strings.Builder
-	truncated := false
-	actualEnd := startLine - 1
-	for ln := startLine; ln <= endLine; ln++ {
-		formatted := fmt.Sprintf("%d: %s\n", ln, allLines[ln-1])
-		if buf.Len()+len(formatted) > maxBytes {
-			truncated = true
-			break
-		}
-		buf.WriteString(formatted)
-		actualEnd = ln
-	}
-	return SliceResult{
-		Audience:  "L2_L3_DOMAIN_ONLY",
-		File:      filepath.ToSlash(req.File),
-		StartLine: startLine,
-		EndLine:   max(startLine, actualEnd),
-		Truncated: truncated,
-		Content:   buf.String(),
-	}, nil
-}
-
 type VerifyGateRequest struct {
-	Worktree       string `json:"worktree"`
-	Gate           string `json:"gate"` // preset name or direct allowed command string
-	TimeoutSeconds int    `json:"timeout_seconds,omitempty"`
+	Worktree       string   `json:"worktree"`
+	Gate           string   `json:"gate"` // preset name or direct allowed command string
+	TimeoutSeconds int      `json:"timeout_seconds,omitempty"`
+	ByproductGlobs []string `json:"byproduct_globs,omitempty"`
 }
 
 type VerifyGateResult struct {
-	Gate       string   `json:"gate"`
-	Passed     bool     `json:"passed"`
-	ExitCode   int      `json:"exit_code"`
-	RuleCodes  []string `json:"rule_codes"`
-	DurationMs int64    `json:"duration_ms"`
+	Gate                string   `json:"gate"`
+	Passed              bool     `json:"passed"`
+	ExitCode            int      `json:"exit_code"`
+	RuleCodes           []string `json:"rule_codes"`
+	DurationMs          int64    `json:"duration_ms"`
+	ByproductsCleaned   int      `json:"byproducts_cleaned"`
+	SideEffectsReverted int      `json:"side_effects_reverted,omitempty"`
 }
 
 // VerifyGate executes a deterministic verification command directly (0-LLM),
-// populating exit_code and structured rule_codes directly from the OS exit status.
+// populating exit_code and structured rule_codes directly from the OS exit
+// status. Declared and default byproducts created by the run are removed.
 func (k *Kernel) VerifyGate(ctx context.Context, req VerifyGateRequest) (VerifyGateResult, error) {
-	res, _, err := k.verifyGateInternal(ctx, req)
+	if strings.TrimSpace(req.Worktree) == "" || strings.TrimSpace(req.Gate) == "" {
+		return VerifyGateResult{}, errors.New("worktree and gate are required")
+	}
+	for _, g := range req.ByproductGlobs {
+		if err := packet.ValidateGate(packet.ExecutableGate{ID: "gate", Command: req.Gate, ByproductGlobs: []string{g}}); err != nil {
+			return VerifyGateResult{}, err
+		}
+	}
+	res, _, err := k.runGate(ctx, gateRun{
+		worktree:       req.Worktree,
+		gate:           req.Gate,
+		timeoutSeconds: req.TimeoutSeconds,
+		byproducts:     req.ByproductGlobs,
+	})
 	return res, err
 }
 
-func (k *Kernel) verifyGateInternal(ctx context.Context, req VerifyGateRequest) (VerifyGateResult, string, error) {
-	if strings.TrimSpace(req.Worktree) == "" || strings.TrimSpace(req.Gate) == "" {
-		return VerifyGateResult{}, "", errors.New("worktree and gate are required")
-	}
-	rawCmd := strings.TrimSpace(req.Gate)
+// gateRun describes one isolated gate execution.
+type gateRun struct {
+	worktree       string
+	gate           string
+	timeoutSeconds int
+	byproducts     []string
+	// enforceScope reverts and fails on non-byproduct changes outside allowed.
+	enforceScope bool
+	allowed      []string
+}
+
+func (k *Kernel) runGate(ctx context.Context, run gateRun) (VerifyGateResult, string, error) {
+	rawCmd := strings.TrimSpace(run.gate)
 	if preset, ok := k.cfg.Gates.Presets[rawCmd]; ok {
 		rawCmd = strings.TrimSpace(preset)
 	}
 	argv, err := parseSafeCommand(rawCmd, k.cfg.Gates.AllowedCommands)
 	if err != nil {
 		return VerifyGateResult{
-			Gate:      req.Gate,
+			Gate:      run.gate,
 			Passed:    false,
 			ExitCode:  126,
 			RuleCodes: []string{"GATE_COMMAND_DENIED"},
 		}, "", err
 	}
 
-	timeout := time.Duration(req.TimeoutSeconds) * time.Second
+	timeout := time.Duration(run.timeoutSeconds) * time.Second
 	if timeout <= 0 {
 		timeout = 180 * time.Second
 	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	// Snapshot the repository root before the run so byproducts can be told
+	// apart from edits. Outside git, isolation is limited to env redirection.
+	var pre *wtSnapshot
+	snapErr := errors.New("not a git worktree")
+	if abs, err := filepath.Abs(run.worktree); err == nil {
+		if top := gitTopLevel(ctx, abs); top != "" {
+			if resolved, err := filepath.EvalSymlinks(top); err == nil {
+				top = resolved
+			}
+			pre, snapErr = takeSnapshot(ctx, top)
+		}
+	}
+
+	scratch, err := os.MkdirTemp("", "asset-kernel-gate-")
+	if err != nil {
+		return VerifyGateResult{}, "", err
+	}
+	defer os.RemoveAll(scratch)
+
 	start := time.Now()
 	cmd := exec.CommandContext(runCtx, argv[0], argv[1:]...)
-	cmd.Dir = req.Worktree
+	cmd.Dir = run.worktree
+	// Route interpreter caches and temp files outside the worktree.
+	cmd.Env = append(os.Environ(),
+		"PYTHONDONTWRITEBYTECODE=1",
+		"PYTHONPYCACHEPREFIX="+filepath.Join(scratch, "pycache"),
+		"TMPDIR="+scratch,
+	)
 	var combined bytes.Buffer
 	cmd.Stdout = &combined
 	cmd.Stderr = &combined
@@ -391,13 +346,44 @@ func (k *Kernel) verifyGateInternal(ctx context.Context, req VerifyGateRequest) 
 		codes = classifyGateFailureCodes(argv[0], exitCode, combined.String())
 	}
 
-	return VerifyGateResult{
-		Gate:       req.Gate,
+	res := VerifyGateResult{
+		Gate:       run.gate,
 		Passed:     exitCode == 0,
 		ExitCode:   exitCode,
 		RuleCodes:  codes,
 		DurationMs: elapsed,
-	}, combined.String(), nil
+	}
+	if snapErr == nil {
+		globs := append(append([]string{}, k.cfg.Gates.ByproductGlobs...), run.byproducts...)
+		changed, _ := deltaSince(ctx, pre)
+		var byproducts, sideEffects []string
+		for _, rel := range changed {
+			switch {
+			case matchesAnyGlob(globs, rel):
+				byproducts = append(byproducts, rel)
+			case run.enforceScope && !pathAllowed(rel, run.allowed):
+				sideEffects = append(sideEffects, rel)
+			}
+		}
+		restorePaths(ctx, pre, byproducts)
+		restorePaths(ctx, pre, sideEffects)
+		res.ByproductsCleaned = len(byproducts)
+		res.SideEffectsReverted = len(sideEffects)
+		if len(sideEffects) > 0 {
+			res.Passed = false
+			res.RuleCodes = append(res.RuleCodes, packet.CodeGateSideEffect)
+		}
+	}
+	return res, combined.String(), nil
+}
+
+func matchesAnyGlob(globs []string, rel string) bool {
+	for _, g := range globs {
+		if strings.TrimSpace(g) != "" && packet.MatchGlob(g, rel) {
+			return true
+		}
+	}
+	return false
 }
 
 // DraftPR delegates opening a draft PR/MR to the pluggable VCSProvider (0-LLM).

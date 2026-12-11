@@ -25,16 +25,30 @@
     "deny_control_plane_raw_asset_mounts": true
   },
   "control_plane_receipt": {
-    "schema": "ControlPlaneReceipt.v1",
-    "max_gate_summary_chars": 160,
+    "schema": "ControlPlaneReceipt.v2",
+    "max_gate_summary_chars": 128,
+    "gate_summary_grammar": "TOKEN or TOKEN(args), no severity tokens",
+    "severity_counts_derived_from_issue_ids": true,
+    "artifact_urls": "https only, no userinfo/query/fragment/percent-escapes",
     "disallow_multiline_free_text": true,
-    "disallow_code_or_diff_hunks": true,
-    "block_repo_slice_for_l1_control_plane": true
+    "disallow_code_or_diff_hunks": true
   },
   "resource_limits": {
     "memory_mb": 1024,
     "cpu_percent": 100,
     "packet_max_turns": 3,
     "gate_timeout_seconds": 300
+  },
+  "transport": {
+    "caller_tier_source": "transport_binding",
+    "l1_socket": "$RUNTIME_DIR/l1.sock",
+    "l2_socket": "$RUNTIME_DIR/l2.sock",
+    "socket_mode": "0600",
+    "runtime_dir_mode": "0700",
+    "l1_hidden_tools": [
+      "repo_slice",
+      "review_receipt"
+    ],
+    "reject_caller_tier_arguments": true
   }
 }

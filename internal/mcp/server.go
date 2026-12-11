@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,31 +10,61 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
 	"github.com/always-day-1/persona-asset-kernel/internal/dockernel"
+	"github.com/always-day-1/persona-asset-kernel/internal/receipt"
 	"github.com/always-day-1/persona-asset-kernel/internal/repokernel"
+	"github.com/always-day-1/persona-asset-kernel/internal/tier"
 )
 
 const (
 	ServerName      = "persona-asset-kernel"
-	ServerVersion   = "0.1.0"
+	ServerVersion   = "0.2.0"
 	ProtocolVersion = "2024-11-05"
 )
 
+// JSON-RPC error codes returned for transport-bound tier violations.
+const (
+	CodeTierMethodForbidden = -32001
+	CodeTierClaimForbidden  = -32002
+	CodeInvalidArguments    = -32602
+	CodeUnknownTool         = -32601
+
+	ReasonTierMethodForbidden = "tier_method_forbidden"
+	ReasonTierClaimForbidden  = "tier_claim_forbidden"
+)
+
 type Server struct {
-	cfg  *config.Config
-	docs *dockernel.Kernel
-	repo *repokernel.Kernel
+	cfg   *config.Config
+	docs  *dockernel.Kernel
+	repo  *repokernel.Kernel
+	tools []toolDef
+}
+
+// toolHandler receives the tier bound to the session transport, never a tier
+// claimed by the request payload.
+type toolHandler func(ctx context.Context, caller tier.Tier, args json.RawMessage) (any, error)
+
+type toolDef struct {
+	name    string
+	tiers   []tier.Tier
+	spec    map[string]any
+	handler toolHandler
 }
 
 func NewServer(cfg *config.Config, docs *dockernel.Kernel, repo *repokernel.Kernel) *Server {
-	return &Server{
+	s := &Server{
 		cfg:  cfg,
 		docs: docs,
 		repo: repo,
 	}
+	s.tools = s.buildTools()
+	return s
 }
 
 type rpcRequest struct {
@@ -51,12 +82,14 @@ type rpcResponse struct {
 }
 
 type rpcError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
+	Code    int            `json:"code"`
+	Message string         `json:"message"`
+	Data    map[string]any `json:"data,omitempty"`
 }
 
 // ServeStdio serves newline-delimited JSON-RPC 2.0 MCP requests over reader/writer.
-func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error {
+// The session tier is chosen by the operator that spawned the process.
+func (s *Server) ServeStdio(ctx context.Context, caller tier.Tier, r io.Reader, w io.Writer) error {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
 	enc := json.NewEncoder(w)
@@ -69,7 +102,7 @@ func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error
 		if line == "" {
 			continue
 		}
-		resp := s.HandleMessage(ctx, []byte(line))
+		resp := s.HandleMessage(ctx, caller, []byte(line))
 		if resp == nil {
 			continue
 		}
@@ -80,40 +113,142 @@ func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error
 	return sc.Err()
 }
 
-// ServeUnixSocket serves newline-delimited JSON-RPC 2.0 MCP sessions over a Unix socket.
-func (s *Server) ServeUnixSocket(ctx context.Context, socketPath string) error {
-	_ = os.Remove(socketPath)
-	ln, err := net.Listen("unix", socketPath)
-	if err != nil {
-		return fmt.Errorf("listen unix %s: %w", socketPath, err)
-	}
-	_ = os.Chmod(socketPath, 0o600)
-	defer func() {
-		_ = ln.Close()
-		_ = os.Remove(socketPath)
-	}()
-
-	go func() {
-		<-ctx.Done()
-		_ = ln.Close()
-	}()
-
-	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
-				return nil
-			}
-			return err
-		}
-		go func(c net.Conn) {
-			defer c.Close()
-			_ = s.ServeStdio(ctx, c, c)
-		}(conn)
-	}
+// TierListener is a Unix socket whose sessions are all bound to one tier.
+type TierListener struct {
+	Tier tier.Tier
+	Path string
+	ln   net.Listener
 }
 
-func (s *Server) HandleMessage(ctx context.Context, raw []byte) *rpcResponse {
+// ListenUnix creates a 0600 Unix socket bound to the given tier. The parent
+// directory is created with 0700 when missing. An existing non-socket file at
+// the path is never removed.
+func ListenUnix(socketPath string, bound tier.Tier) (*TierListener, error) {
+	if bound != tier.L1 && bound != tier.L2 {
+		return nil, fmt.Errorf("unsupported socket tier %q", bound)
+	}
+	if strings.TrimSpace(socketPath) == "" {
+		return nil, errors.New("socket path is required")
+	}
+	socketPath = filepath.Clean(socketPath)
+	if err := os.MkdirAll(filepath.Dir(socketPath), 0o700); err != nil {
+		return nil, fmt.Errorf("create socket dir: %w", err)
+	}
+	if st, err := os.Lstat(socketPath); err == nil {
+		if st.Mode()&os.ModeSocket == 0 {
+			return nil, fmt.Errorf("refusing to replace non-socket file %s", socketPath)
+		}
+		if err := os.Remove(socketPath); err != nil {
+			return nil, fmt.Errorf("remove stale socket %s: %w", socketPath, err)
+		}
+	}
+	ln, err := net.Listen("unix", socketPath)
+	if err != nil {
+		return nil, fmt.Errorf("listen unix %s: %w", socketPath, err)
+	}
+	if err := os.Chmod(socketPath, 0o600); err != nil {
+		_ = ln.Close()
+		return nil, fmt.Errorf("chmod socket %s: %w", socketPath, err)
+	}
+	if st, err := os.Stat(socketPath); err != nil || st.Mode().Perm() != 0o600 {
+		_ = ln.Close()
+		return nil, fmt.Errorf("socket %s does not have mode 0600", socketPath)
+	}
+	return &TierListener{Tier: bound, Path: socketPath, ln: ln}, nil
+}
+
+// ServeUnixSocket serves one tier-bound Unix socket until ctx is cancelled.
+func (s *Server) ServeUnixSocket(ctx context.Context, socketPath string, bound tier.Tier) error {
+	tl, err := ListenUnix(socketPath, bound)
+	if err != nil {
+		return err
+	}
+	return s.ServeListeners(ctx, tl)
+}
+
+// ServeListeners serves every tier-bound listener concurrently. It returns when
+// ctx is cancelled or any listener fails, closing all listeners, open sessions
+// and socket files before returning.
+func (s *Server) ServeListeners(ctx context.Context, listeners ...*TierListener) error {
+	if len(listeners) == 0 {
+		return errors.New("no listeners")
+	}
+	seenPath := map[string]bool{}
+	for _, tl := range listeners {
+		if seenPath[tl.Path] {
+			return fmt.Errorf("socket path %s bound twice", tl.Path)
+		}
+		seenPath[tl.Path] = true
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		connMu sync.Mutex
+		conns  = map[net.Conn]struct{}{}
+		wg     sync.WaitGroup
+	)
+	errCh := make(chan error, len(listeners))
+	for _, tl := range listeners {
+		wg.Add(1)
+		go func(tl *TierListener) {
+			defer wg.Done()
+			for {
+				conn, err := tl.ln.Accept()
+				if err != nil {
+					if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+						errCh <- nil
+					} else {
+						errCh <- err
+					}
+					return
+				}
+				if err := checkPeer(conn); err != nil {
+					_ = conn.Close()
+					continue
+				}
+				connMu.Lock()
+				conns[conn] = struct{}{}
+				connMu.Unlock()
+				wg.Add(1)
+				go func(c net.Conn) {
+					defer wg.Done()
+					defer func() {
+						connMu.Lock()
+						delete(conns, c)
+						connMu.Unlock()
+						_ = c.Close()
+					}()
+					_ = s.ServeStdio(ctx, tl.Tier, c, c)
+				}(conn)
+			}
+		}(tl)
+	}
+
+	var firstErr error
+	select {
+	case <-ctx.Done():
+	case firstErr = <-errCh:
+	}
+	cancel()
+	for _, tl := range listeners {
+		_ = tl.ln.Close()
+	}
+	connMu.Lock()
+	for c := range conns {
+		_ = c.Close()
+	}
+	connMu.Unlock()
+	wg.Wait()
+	for _, tl := range listeners {
+		_ = os.Remove(tl.Path)
+	}
+	return firstErr
+}
+
+// HandleMessage dispatches one JSON-RPC message for a session bound to caller.
+func (s *Server) HandleMessage(ctx context.Context, caller tier.Tier, raw []byte) *rpcResponse {
 	var req rpcRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return &rpcResponse{
@@ -152,10 +287,10 @@ func (s *Server) HandleMessage(ctx context.Context, raw []byte) *rpcResponse {
 		return &rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Result:  map[string]any{"tools": s.toolSpecs()},
+			Result:  map[string]any{"tools": s.ToolSpecs(caller)},
 		}
 	case "tools/call":
-		return s.handleToolCall(ctx, req.ID, req.Params)
+		return s.handleToolCall(ctx, caller, req.ID, req.Params)
 	default:
 		return &rpcResponse{
 			JSONRPC: "2.0",
@@ -165,23 +300,34 @@ func (s *Server) HandleMessage(ctx context.Context, raw []byte) *rpcResponse {
 	}
 }
 
-func (s *Server) handleToolCall(ctx context.Context, id json.RawMessage, params json.RawMessage) *rpcResponse {
+func (s *Server) handleToolCall(ctx context.Context, caller tier.Tier, id json.RawMessage, params json.RawMessage) *rpcResponse {
 	var call struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
 	}
 	if err := json.Unmarshal(params, &call); err != nil {
-		return &rpcResponse{
-			JSONRPC: "2.0",
-			ID:      id,
-			Error:   &rpcError{Code: -32602, Message: "invalid tools/call params"},
-		}
+		return rpcErr(id, CodeInvalidArguments, "invalid tools/call params", nil)
 	}
-	if len(call.Arguments) == 0 {
+	if len(call.Arguments) == 0 || string(call.Arguments) == "null" {
 		call.Arguments = json.RawMessage("{}")
 	}
 
-	resObj, err := s.dispatchTool(ctx, call.Name, call.Arguments)
+	def, ok := s.lookupTool(call.Name)
+	if !ok {
+		return rpcErr(id, CodeUnknownTool, "unknown tool: "+call.Name, nil)
+	}
+	if !slices.Contains(def.tiers, caller) {
+		return rpcErr(id, CodeTierMethodForbidden,
+			fmt.Sprintf("%s: tool %q is not routed on the %s transport", ReasonTierMethodForbidden, def.name, caller),
+			map[string]any{"reason": ReasonTierMethodForbidden, "tier": string(caller), "tool": def.name})
+	}
+	if claimsTier(call.Arguments) {
+		return rpcErr(id, CodeTierClaimForbidden,
+			ReasonTierClaimForbidden+": caller tier is bound to the transport and must not appear in arguments",
+			map[string]any{"reason": ReasonTierClaimForbidden, "tier": string(caller), "tool": def.name})
+	}
+
+	resObj, err := def.handler(ctx, caller, call.Arguments)
 	if err != nil {
 		return &rpcResponse{
 			JSONRPC: "2.0",
@@ -197,11 +343,7 @@ func (s *Server) handleToolCall(ctx context.Context, id json.RawMessage, params 
 
 	payload, err := json.Marshal(resObj)
 	if err != nil {
-		return &rpcResponse{
-			JSONRPC: "2.0",
-			ID:      id,
-			Error:   &rpcError{Code: -32603, Message: "marshal tool output failed"},
-		}
+		return rpcErr(id, -32603, "marshal tool output failed", nil)
 	}
 	return &rpcResponse{
 		JSONRPC: "2.0",
@@ -216,258 +358,342 @@ func (s *Server) handleToolCall(ctx context.Context, id json.RawMessage, params 
 	}
 }
 
-func (s *Server) dispatchTool(ctx context.Context, name string, args json.RawMessage) (any, error) {
-	switch name {
-	case "doc_outline":
-		var in struct {
-			DocID string `json:"doc_id"`
-		}
-		if err := json.Unmarshal(args, &in); err != nil {
-			return nil, err
-		}
-		nodes, err := s.docs.Outline(ctx, in.DocID)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{"doc_id": in.DocID, "outline": nodes}, nil
-
-	case "doc_meta":
-		var in struct {
-			DocID string `json:"doc_id"`
-		}
-		if err := json.Unmarshal(args, &in); err != nil {
-			return nil, err
-		}
-		return s.docs.Meta(ctx, in.DocID)
-
-	case "doc_move":
-		var in struct {
-			DocID        string `json:"doc_id"`
-			TargetFolder string `json:"target_folder"`
-		}
-		if err := json.Unmarshal(args, &in); err != nil {
-			return nil, err
-		}
-		return s.docs.Move(ctx, in.DocID, in.TargetFolder)
-
-	case "doc_patch":
-		var in dockernel.PatchRequest
-		if err := json.Unmarshal(args, &in); err != nil {
-			return nil, err
-		}
-		return s.docs.Patch(ctx, in)
-
-	case "doc_exec_packet":
-		var in dockernel.DocExecPacketRequest
-		if err := json.Unmarshal(args, &in); err != nil {
-			return nil, err
-		}
-		return s.docs.ExecPacket(ctx, in), nil
-
-	case "repo_classify":
-		var in struct {
-			Path string `json:"path"`
-		}
-		if err := json.Unmarshal(args, &in); err != nil {
-			return nil, err
-		}
-		return s.repo.Classify(ctx, in.Path)
-
-	case "repo_tree":
-		var in repokernel.TreeRequest
-		if err := json.Unmarshal(args, &in); err != nil {
-			return nil, err
-		}
-		return s.repo.Tree(ctx, in)
-
-	case "repo_slice":
-		var in repokernel.SliceRequest
-		if err := json.Unmarshal(args, &in); err != nil {
-			return nil, err
-		}
-		return s.repo.Slice(ctx, in)
-
-	case "repo_verify_gate":
-		var in repokernel.VerifyGateRequest
-		if err := json.Unmarshal(args, &in); err != nil {
-			return nil, err
-		}
-		return s.repo.VerifyGate(ctx, in)
-
-	case "repo_draft_pr":
-		var in repokernel.DraftPRRequest
-		if err := json.Unmarshal(args, &in); err != nil {
-			return nil, err
-		}
-		return s.repo.DraftPR(ctx, in)
-
-	case "repo_exec_packet":
-		var in repokernel.RepoExecPacketRequest
-		if err := json.Unmarshal(args, &in); err != nil {
-			return nil, err
-		}
-		return s.repo.ExecPacket(ctx, in), nil
-
-	default:
-		return nil, fmt.Errorf("unknown tool: %s", name)
+func rpcErr(id json.RawMessage, code int, msg string, data map[string]any) *rpcResponse {
+	return &rpcResponse{
+		JSONRPC: "2.0",
+		ID:      id,
+		Error:   &rpcError{Code: code, Message: msg, Data: data},
 	}
 }
 
-func (s *Server) toolSpecs() []map[string]any {
-	return []map[string]any{
+// claimsTier reports whether top-level arguments try to self-declare a tier.
+func claimsTier(args json.RawMessage) bool {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(args, &top); err != nil {
+		return false
+	}
+	for k := range top {
+		norm := strings.ToLower(strings.NewReplacer("-", "_", " ", "").Replace(k))
+		if norm == "caller_tier" || norm == "tier" || norm == "callertier" {
+			return true
+		}
+	}
+	return false
+}
+
+// decodeArgs decodes tool arguments strictly: unknown fields are rejected so
+// no legacy field can silently influence policy.
+func decodeArgs(raw json.RawMessage, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return fmt.Errorf("invalid_arguments: %v", err)
+	}
+	if dec.More() {
+		return errors.New("invalid_arguments: trailing data")
+	}
+	return nil
+}
+
+func (s *Server) lookupTool(name string) (toolDef, bool) {
+	for _, t := range s.tools {
+		if t.name == name {
+			return t, true
+		}
+	}
+	return toolDef{}, false
+}
+
+// ToolSpecs lists only the tools routed on the caller's transport.
+func (s *Server) ToolSpecs(caller tier.Tier) []map[string]any {
+	var out []map[string]any
+	for _, t := range s.tools {
+		if slices.Contains(t.tiers, caller) {
+			out = append(out, t.spec)
+		}
+	}
+	return out
+}
+
+func (s *Server) receiptPolicy() receipt.Policy {
+	return receipt.Policy{AllowedArtifactHosts: s.cfg.Receipt.AllowedArtifactHosts}
+}
+
+var (
+	controlAndDomain = []tier.Tier{tier.L1, tier.L2}
+	domainOnly       = []tier.Tier{tier.L2}
+)
+
+func obj(required []string, props map[string]any) map[string]any {
+	return map[string]any{
+		"type":                 "object",
+		"required":             required,
+		"properties":           props,
+		"additionalProperties": false,
+	}
+}
+
+var (
+	strT    = map[string]any{"type": "string"}
+	intT    = map[string]any{"type": "integer"}
+	strList = map[string]any{"type": "array", "items": strT}
+	objList = map[string]any{"type": "array", "items": map[string]any{"type": "object"}}
+)
+
+func spec(name, desc string, schema map[string]any) map[string]any {
+	return map[string]any{"name": name, "description": desc, "inputSchema": schema}
+}
+
+func (s *Server) buildTools() []toolDef {
+	contractProps := map[string]any{
+		"must_change":      objList,
+		"must_not":         objList,
+		"invariants":       objList,
+		"executable_gates": objList,
+	}
+	repoPacketProps := map[string]any{
+		"task_id":            strT,
+		"bundle_id":          strT,
+		"intent":             strT,
+		"worktree":           strT,
+		"allowed_paths":      strList,
+		"spec_ref":           strT,
+		"required_gates":     strList,
+		"max_turns":          intT,
+		"forbidden_patterns": strList,
+		"max_diff_lines":     intT,
+		"pool":               strT,
+	}
+	for k, v := range contractProps {
+		repoPacketProps[k] = v
+	}
+	docPacketProps := map[string]any{
+		"task_id":          strT,
+		"doc_id":           strT,
+		"intent":           strT,
+		"allowed_sections": strList,
+		"max_output_chars": intT,
+		"max_turns":        intT,
+		"pool":             strT,
+		"must_change":      objList,
+		"must_not":         objList,
+		"invariants":       objList,
+	}
+
+	return []toolDef{
 		{
-			"name":        "doc_outline",
-			"description": "0-LLM deterministic primitive: fetch document heading outline and section IDs via configured doc_provider.",
-			"inputSchema": map[string]any{
-				"type":     "object",
-				"required": []string{"doc_id"},
-				"properties": map[string]any{
-					"doc_id": map[string]any{"type": "string"},
-				},
+			name:  "doc_outline",
+			tiers: controlAndDomain,
+			spec: spec("doc_outline", "0-LLM deterministic primitive: fetch document heading outline and section IDs via configured doc_provider.",
+				obj([]string{"doc_id"}, map[string]any{"doc_id": strT})),
+			handler: func(ctx context.Context, _ tier.Tier, args json.RawMessage) (any, error) {
+				var in struct {
+					DocID string `json:"doc_id"`
+				}
+				if err := decodeArgs(args, &in); err != nil {
+					return nil, err
+				}
+				nodes, err := s.docs.Outline(ctx, in.DocID)
+				if err != nil {
+					return nil, err
+				}
+				return map[string]any{"doc_id": in.DocID, "outline": nodes}, nil
 			},
 		},
 		{
-			"name":        "doc_meta",
-			"description": "0-LLM deterministic primitive: fetch document canonical metadata (title, type, folder, revision, url).",
-			"inputSchema": map[string]any{
-				"type":     "object",
-				"required": []string{"doc_id"},
-				"properties": map[string]any{
-					"doc_id": map[string]any{"type": "string"},
-				},
+			name:  "doc_meta",
+			tiers: controlAndDomain,
+			spec: spec("doc_meta", "0-LLM deterministic primitive: fetch document canonical metadata (title, type, folder, revision, url).",
+				obj([]string{"doc_id"}, map[string]any{"doc_id": strT})),
+			handler: func(ctx context.Context, _ tier.Tier, args json.RawMessage) (any, error) {
+				var in struct {
+					DocID string `json:"doc_id"`
+				}
+				if err := decodeArgs(args, &in); err != nil {
+					return nil, err
+				}
+				return s.docs.Meta(ctx, in.DocID)
 			},
 		},
 		{
-			"name":        "doc_move",
-			"description": "0-LLM deterministic primitive: move a document into a target folder via configured doc_provider.",
-			"inputSchema": map[string]any{
-				"type":     "object",
-				"required": []string{"doc_id", "target_folder"},
-				"properties": map[string]any{
-					"doc_id":        map[string]any{"type": "string"},
-					"target_folder": map[string]any{"type": "string"},
-				},
+			name:  "doc_move",
+			tiers: controlAndDomain,
+			spec: spec("doc_move", "0-LLM deterministic primitive: move a document into a target folder via configured doc_provider.",
+				obj([]string{"doc_id", "target_folder"}, map[string]any{"doc_id": strT, "target_folder": strT})),
+			handler: func(ctx context.Context, _ tier.Tier, args json.RawMessage) (any, error) {
+				var in struct {
+					DocID        string `json:"doc_id"`
+					TargetFolder string `json:"target_folder"`
+				}
+				if err := decodeArgs(args, &in); err != nil {
+					return nil, err
+				}
+				return s.docs.Move(ctx, in.DocID, in.TargetFolder)
 			},
 		},
 		{
-			"name":        "doc_patch",
-			"description": "0-LLM deterministic primitive: patch a single named section of a document with bounded content.",
-			"inputSchema": map[string]any{
-				"type":     "object",
-				"required": []string{"doc_id", "section_id", "content"},
-				"properties": map[string]any{
-					"doc_id":     map[string]any{"type": "string"},
-					"section_id": map[string]any{"type": "string"},
+			name:  "doc_patch",
+			tiers: controlAndDomain,
+			spec: spec("doc_patch", "0-LLM deterministic primitive: patch a single named section of a document with bounded content.",
+				obj([]string{"doc_id", "section_id", "content"}, map[string]any{
+					"doc_id":     strT,
+					"section_id": strT,
 					"mode":       map[string]any{"type": "string", "enum": []string{"replace", "append"}},
-					"content":    map[string]any{"type": "string"},
-				},
+					"content":    strT,
+				})),
+			handler: func(ctx context.Context, _ tier.Tier, args json.RawMessage) (any, error) {
+				var in dockernel.PatchRequest
+				if err := decodeArgs(args, &in); err != nil {
+					return nil, err
+				}
+				return s.docs.Patch(ctx, in)
 			},
 		},
 		{
-			"name":        "doc_exec_packet",
-			"description": "Bounded inner-LLM execution packet over explicit allowed_sections with word/char caps; returns ControlPlaneReceipt v1.",
-			"inputSchema": map[string]any{
-				"type":     "object",
-				"required": []string{"doc_id", "intent", "allowed_sections"},
-				"properties": map[string]any{
-					"task_id":          map[string]any{"type": "string"},
-					"doc_id":           map[string]any{"type": "string"},
-					"intent":           map[string]any{"type": "string"},
-					"allowed_sections": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"max_output_chars": map[string]any{"type": "integer"},
-					"max_turns":        map[string]any{"type": "integer"},
-					"pool":             map[string]any{"type": "string"},
-				},
+			name:  "doc_exec_packet",
+			tiers: controlAndDomain,
+			spec: spec("doc_exec_packet", "Bounded inner-LLM execution packet over explicit allowed_sections with char caps and an acceptance contract (must_change, must_not, invariants); returns a ControlPlaneReceipt.",
+				obj([]string{"doc_id", "intent", "allowed_sections"}, docPacketProps)),
+			handler: func(ctx context.Context, _ tier.Tier, args json.RawMessage) (any, error) {
+				var in dockernel.DocExecPacketRequest
+				if err := decodeArgs(args, &in); err != nil {
+					return nil, err
+				}
+				return s.docs.ExecPacket(ctx, in), nil
 			},
 		},
 		{
-			"name":        "repo_classify",
-			"description": "0-LLM deterministic primitive: classify a local path/worktree against controlled repo hosts and path prefixes.",
-			"inputSchema": map[string]any{
-				"type":     "object",
-				"required": []string{"path"},
-				"properties": map[string]any{
-					"path": map[string]any{"type": "string"},
-				},
+			name:  "repo_classify",
+			tiers: controlAndDomain,
+			spec: spec("repo_classify", "0-LLM deterministic primitive: classify a local path/worktree against controlled repo hosts and path prefixes.",
+				obj([]string{"path"}, map[string]any{"path": strT})),
+			handler: func(ctx context.Context, _ tier.Tier, args json.RawMessage) (any, error) {
+				var in struct {
+					Path string `json:"path"`
+				}
+				if err := decodeArgs(args, &in); err != nil {
+					return nil, err
+				}
+				return s.repo.Classify(ctx, in.Path)
 			},
 		},
 		{
-			"name":        "repo_tree",
-			"description": "0-LLM deterministic primitive: list bounded repository tree entries.",
-			"inputSchema": map[string]any{
-				"type":     "object",
-				"required": []string{"worktree"},
-				"properties": map[string]any{
-					"worktree":    map[string]any{"type": "string"},
-					"subpath":     map[string]any{"type": "string"},
-					"max_depth":   map[string]any{"type": "integer"},
-					"max_entries": map[string]any{"type": "integer"},
-				},
+			name:  "repo_tree",
+			tiers: controlAndDomain,
+			spec: spec("repo_tree", "0-LLM deterministic primitive: list bounded repository tree entries.",
+				obj([]string{"worktree"}, map[string]any{"worktree": strT, "subpath": strT, "max_depth": intT, "max_entries": intT})),
+			handler: func(ctx context.Context, _ tier.Tier, args json.RawMessage) (any, error) {
+				var in repokernel.TreeRequest
+				if err := decodeArgs(args, &in); err != nil {
+					return nil, err
+				}
+				return s.repo.Tree(ctx, in)
 			},
 		},
 		{
-			"name":        "repo_slice",
-			"description": "0-LLM deterministic primitive: slice file lines or symbol body strictly for L2 optional domain-reasoning / L3 kernel consumers (blocked in L1 control-plane mode).",
-			"inputSchema": map[string]any{
-				"type":     "object",
-				"required": []string{"worktree", "file"},
-				"properties": map[string]any{
-					"worktree":    map[string]any{"type": "string"},
-					"file":        map[string]any{"type": "string"},
-					"start_line":  map[string]any{"type": "integer"},
-					"end_line":    map[string]any{"type": "integer"},
-					"symbol":      map[string]any{"type": "string"},
-					"caller_tier": map[string]any{"type": "string", "enum": []string{"L1", "L2", "L3"}},
-				},
+			name:  "repo_slice",
+			tiers: domainOnly,
+			spec: spec("repo_slice",
+				"0-LLM deterministic source slice for the L2 transport only. mode=lines (default), symbol (full Go func/type/const block, Python def/class, TLA+ operator), const (constant declaration), or callers (enclosing definitions of call sites). Returns resolved_path, start_line, end_line, truncated, next_start_line and slice_sha256 (SHA-256 of the raw source lines).",
+				obj([]string{"worktree"}, map[string]any{
+					"worktree":    strT,
+					"file":        strT,
+					"mode":        map[string]any{"type": "string", "enum": []string{"lines", "symbol", "const", "callers"}},
+					"symbol":      strT,
+					"start_line":  intT,
+					"end_line":    intT,
+					"subpath":     strT,
+					"max_results": intT,
+				})),
+			handler: func(ctx context.Context, caller tier.Tier, args json.RawMessage) (any, error) {
+				var in repokernel.SliceRequest
+				if err := decodeArgs(args, &in); err != nil {
+					return nil, err
+				}
+				return s.repo.Slice(ctx, caller, in)
 			},
 		},
 		{
-			"name":        "repo_verify_gate",
-			"description": "0-LLM deterministic primitive: run whitelisted test/lint/verification command and return raw exit_code + rule_codes.",
-			"inputSchema": map[string]any{
-				"type":     "object",
-				"required": []string{"worktree", "gate"},
-				"properties": map[string]any{
-					"worktree":        map[string]any{"type": "string"},
-					"gate":            map[string]any{"type": "string"},
-					"timeout_seconds": map[string]any{"type": "integer"},
-				},
+			name:  "repo_verify_gate",
+			tiers: controlAndDomain,
+			spec: spec("repo_verify_gate", "0-LLM deterministic primitive: run whitelisted test/lint/verification command and return raw exit_code + rule_codes; declared byproduct paths are cleaned after the run.",
+				obj([]string{"worktree", "gate"}, map[string]any{"worktree": strT, "gate": strT, "timeout_seconds": intT, "byproduct_globs": strList})),
+			handler: func(ctx context.Context, _ tier.Tier, args json.RawMessage) (any, error) {
+				var in repokernel.VerifyGateRequest
+				if err := decodeArgs(args, &in); err != nil {
+					return nil, err
+				}
+				return s.repo.VerifyGate(ctx, in)
 			},
 		},
 		{
-			"name":        "repo_draft_pr",
-			"description": "0-LLM deterministic primitive: open a draft pull/merge request via configured vcs_provider.",
-			"inputSchema": map[string]any{
-				"type":     "object",
-				"required": []string{"worktree", "title"},
-				"properties": map[string]any{
-					"worktree":    map[string]any{"type": "string"},
-					"repo_slug":   map[string]any{"type": "string"},
-					"base_branch": map[string]any{"type": "string"},
-					"head_branch": map[string]any{"type": "string"},
-					"title":       map[string]any{"type": "string"},
-					"description": map[string]any{"type": "string"},
-				},
+			name:  "repo_draft_pr",
+			tiers: controlAndDomain,
+			spec: spec("repo_draft_pr", "0-LLM deterministic primitive: open a draft pull/merge request via configured vcs_provider.",
+				obj([]string{"worktree", "title"}, map[string]any{
+					"worktree":    strT,
+					"repo_slug":   strT,
+					"base_branch": strT,
+					"head_branch": strT,
+					"title":       strT,
+					"description": strT,
+				})),
+			handler: func(ctx context.Context, _ tier.Tier, args json.RawMessage) (any, error) {
+				var in repokernel.DraftPRRequest
+				if err := decodeArgs(args, &in); err != nil {
+					return nil, err
+				}
+				return s.repo.DraftPR(ctx, in)
 			},
 		},
 		{
-			"name":        "repo_exec_packet",
-			"description": "Bounded inner-LLM execution packet with allowed_paths git-diff check, auto-revert on OOB (OUT_OF_BOUNDS_REVERTED), mandatory verification gates, and ControlPlaneReceipt v1 output.",
-			"inputSchema": map[string]any{
-				"type":     "object",
-				"required": []string{"intent", "worktree", "allowed_paths", "required_gates"},
-				"properties": map[string]any{
-					"task_id":            map[string]any{"type": "string"},
-					"intent":             map[string]any{"type": "string"},
-					"worktree":           map[string]any{"type": "string"},
-					"allowed_paths":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"spec_ref":           map[string]any{"type": "string"},
-					"required_gates":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"max_turns":          map[string]any{"type": "integer"},
-					"forbidden_patterns": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"max_diff_lines":     map[string]any{"type": "integer"},
-					"pool":               map[string]any{"type": "string"},
-				},
+			name:  "repo_exec_packet",
+			tiers: controlAndDomain,
+			spec: spec("repo_exec_packet", "Bounded inner-LLM execution packet governed by an acceptance contract: allowed_paths delta check with auto-revert, must_change, must_not (diff hard-deny), invariants (conservation counts), executable_gates with byproduct isolation, optional bundle_id for joint gates; returns a ControlPlaneReceipt.",
+				obj([]string{"intent", "worktree", "allowed_paths"}, repoPacketProps)),
+			handler: func(ctx context.Context, _ tier.Tier, args json.RawMessage) (any, error) {
+				var in repokernel.RepoExecPacketRequest
+				if err := decodeArgs(args, &in); err != nil {
+					return nil, err
+				}
+				return s.repo.ExecPacket(ctx, in), nil
+			},
+		},
+		{
+			name:  "repo_bundle_close",
+			tiers: controlAndDomain,
+			spec: spec("repo_bundle_close", "Cross-packet joint gate: verify every required packet of a bundle passed, then run joint_gates and joint invariants against the bundle base revision; returns a ControlPlaneReceipt.",
+				obj([]string{"bundle_id", "worktree", "required_packets"}, map[string]any{
+					"bundle_id":        strT,
+					"worktree":         strT,
+					"required_packets": strList,
+					"joint_gates":      objList,
+					"invariants":       objList,
+				})),
+			handler: func(ctx context.Context, _ tier.Tier, args json.RawMessage) (any, error) {
+				var in repokernel.BundleCloseRequest
+				if err := decodeArgs(args, &in); err != nil {
+					return nil, err
+				}
+				return s.repo.CloseBundle(ctx, in), nil
+			},
+		},
+		{
+			name:  "review_receipt",
+			tiers: domainOnly,
+			spec: spec("review_receipt", "Build a review ControlPlaneReceipt whose P0-P3 counts are derived only from deduplicated structured issues (issue_id + severity enum); free-text titles are not accepted.",
+				obj([]string{"task_id", "issues"}, map[string]any{
+					"task_id":       strT,
+					"title_alias":   strT,
+					"issues":        objList,
+					"artifact_urls": strList,
+				})),
+			handler: func(ctx context.Context, _ tier.Tier, args json.RawMessage) (any, error) {
+				var in receipt.ReviewReceiptRequest
+				if err := decodeArgs(args, &in); err != nil {
+					return nil, err
+				}
+				return receipt.BuildReviewReceipt(in, s.receiptPolicy()), nil
 			},
 		},
 	}

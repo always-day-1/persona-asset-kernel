@@ -15,15 +15,24 @@ const (
 )
 
 type Config struct {
-	Version          int             `json:"version"`
-	ControlPlaneMode bool            `json:"control_plane_mode"`
-	DefaultMaxTurns  int             `json:"default_max_turns"`
-	MaxSliceBytes    int             `json:"max_slice_bytes"`
-	MaxDiffLines     int             `json:"max_diff_lines"`
-	Domains          DomainsConfig   `json:"domains"`
-	Providers        ProvidersConfig `json:"providers"`
-	InnerLLM         InnerLLMConfig  `json:"inner_llm"`
-	Gates            GatesConfig     `json:"gates"`
+	Version          int  `json:"version"`
+	ControlPlaneMode bool `json:"control_plane_mode"`
+	DefaultMaxTurns  int  `json:"default_max_turns"`
+	MaxSliceBytes    int  `json:"max_slice_bytes"`
+	// MaxSymbolSliceBytes is the budget for symbol/const/callers slices so a
+	// complete definition is returned instead of being cut mid-body.
+	MaxSymbolSliceBytes int             `json:"max_symbol_slice_bytes"`
+	MaxDiffLines        int             `json:"max_diff_lines"`
+	Domains             DomainsConfig   `json:"domains"`
+	Providers           ProvidersConfig `json:"providers"`
+	InnerLLM            InnerLLMConfig  `json:"inner_llm"`
+	Gates               GatesConfig     `json:"gates"`
+	Receipt             ReceiptConfig   `json:"receipt"`
+}
+
+type ReceiptConfig struct {
+	// AllowedArtifactHosts restricts receipt artifact URL hosts when non-empty.
+	AllowedArtifactHosts []string `json:"allowed_artifact_hosts"`
 }
 
 type DomainsConfig struct {
@@ -64,22 +73,33 @@ type LLMPoolConfig struct {
 type GatesConfig struct {
 	AllowedCommands []string          `json:"allowed_commands"`
 	Presets         map[string]string `json:"presets"`
+	// ByproductGlobs are cache/build outputs every gate may create; they are
+	// removed after each run and never count as packet changes.
+	ByproductGlobs []string `json:"byproduct_globs"`
+}
+
+// DefaultByproductGlobs covers common interpreter, test and coverage caches.
+var DefaultByproductGlobs = []string{
+	"__pycache__", "*.pyc", "*.pyo", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+	".coverage", ".coverage.*", "coverage.out", "coverage.xml", "htmlcov", "*.test", "*.prof",
 }
 
 // Default returns a safe generic baseline configuration with no private endpoints.
 func Default() *Config {
 	return &Config{
-		Version:          1,
-		ControlPlaneMode: true,
-		DefaultMaxTurns:  HardMaxTurns,
-		MaxSliceBytes:    16384,
-		MaxDiffLines:     300,
+		Version:             1,
+		ControlPlaneMode:    true,
+		DefaultMaxTurns:     HardMaxTurns,
+		MaxSliceBytes:       16384,
+		MaxSymbolSliceBytes: 65536,
+		MaxDiffLines:        300,
 		Domains: DomainsConfig{
 			OpenHosts: []string{"github.com"},
 		},
 		Gates: GatesConfig{
 			AllowedCommands: []string{"go", "pytest", "python3", "npm", "make", "sh"},
 			Presets:         map[string]string{},
+			ByproductGlobs:  append([]string(nil), DefaultByproductGlobs...),
 		},
 		InnerLLM: InnerLLMConfig{
 			Pools: map[string]LLMPoolConfig{},
@@ -153,6 +173,12 @@ func (c *Config) NormalizeAndValidate() error {
 	}
 	if c.MaxSliceBytes <= 0 {
 		c.MaxSliceBytes = 16384
+	}
+	if c.MaxSymbolSliceBytes < c.MaxSliceBytes {
+		c.MaxSymbolSliceBytes = max(c.MaxSliceBytes, 65536)
+	}
+	for i, h := range c.Receipt.AllowedArtifactHosts {
+		c.Receipt.AllowedArtifactHosts[i] = strings.ToLower(strings.TrimSpace(h))
 	}
 	if c.MaxDiffLines <= 0 {
 		c.MaxDiffLines = 300

@@ -70,3 +70,20 @@ inner_llm:
 		t.Fatalf("expected error for unknown default_pool")
 	}
 }
+
+func TestExampleConfigContractDefaults(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "config.example.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := ParseBytes(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MaxSymbolSliceBytes != 65536 || len(cfg.Gates.ByproductGlobs) != 6 || len(cfg.Receipt.AllowedArtifactHosts) != 2 {
+		t.Fatalf("unexpected contract defaults: %+v %+v %+v", cfg.MaxSymbolSliceBytes, cfg.Gates.ByproductGlobs, cfg.Receipt)
+	}
+	if def := Default(); len(def.Gates.ByproductGlobs) == 0 || def.MaxSymbolSliceBytes < def.MaxSliceBytes {
+		t.Fatalf("defaults must include byproduct globs and a symbol budget")
+	}
+}

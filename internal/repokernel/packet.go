@@ -8,26 +8,29 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
 	"github.com/always-day-1/persona-asset-kernel/internal/llm"
+	"github.com/always-day-1/persona-asset-kernel/internal/packet"
 	"github.com/always-day-1/persona-asset-kernel/internal/receipt"
 )
 
 type RepoExecPacketRequest struct {
 	TaskID            string   `json:"task_id"`
+	BundleID          string   `json:"bundle_id,omitempty"`
 	Intent            string   `json:"intent"`
 	Worktree          string   `json:"worktree"`
 	AllowedPaths      []string `json:"allowed_paths"`
 	SpecRef           string   `json:"spec_ref,omitempty"`
-	RequiredGates     []string `json:"required_gates"`
+	RequiredGates     []string `json:"required_gates,omitempty"`
 	MaxTurns          int      `json:"max_turns,omitempty"`
 	ForbiddenPatterns []string `json:"forbidden_patterns,omitempty"`
 	MaxDiffLines      int      `json:"max_diff_lines,omitempty"`
 	Pool              string   `json:"pool,omitempty"`
+
+	packet.Contract
 }
 
 type textReplacement struct {
@@ -43,25 +46,58 @@ type repoLLMPlan struct {
 	} `json:"edits"`
 }
 
-// ExecPacket executes a bounded inner-model code change inside a git worktree:
-// - Enforces short stateless sessions (max_turns <= 3)
-// - Runs git diff --name-only and untracked checks after edits
-// - Automatically reverts out-of-bounds paths and reports OUT_OF_BOUNDS_REVERTED
-// - Runs every required gate deterministically; strictly forbids OK on any gate failure
-// - Returns a strictly redacted ControlPlaneReceipt v1.
+func (k *Kernel) receiptPolicy() receipt.Policy {
+	return receipt.Policy{AllowedArtifactHosts: k.cfg.Receipt.AllowedArtifactHosts}
+}
+
+func violationCodes(vs []packet.Violation) []string {
+	out := make([]string, 0, len(vs))
+	for _, v := range vs {
+		out = append(out, v.ErrorCode())
+	}
+	return out
+}
+
+// packetGates merges legacy required_gates with contract executable_gates.
+func packetGates(req RepoExecPacketRequest) []packet.ExecutableGate {
+	var gates []packet.ExecutableGate
+	for i, g := range req.RequiredGates {
+		if strings.TrimSpace(g) == "" {
+			continue
+		}
+		gates = append(gates, packet.ExecutableGate{ID: fmt.Sprintf("required-%d", i+1), Command: g})
+	}
+	return append(gates, req.ExecutableGates...)
+}
+
+// ExecPacket executes a bounded inner-model code change inside a git worktree
+// under an acceptance contract:
+//   - short stateless sessions (max_turns <= 3)
+//   - the packet delta is measured against a snapshot taken at packet start,
+//     so earlier packets of a bundle and pre-existing edits are not attributed
+//   - out-of-bounds paths are reverted (OUT_OF_BOUNDS_REVERTED)
+//   - must_not patterns over added lines are a hard deny with full revert
+//   - executable gates run with byproduct isolation; must_change and
+//     invariants are checked after gates; OK only when every check passes
+//   - the result is a strictly redacted ControlPlaneReceipt.
 func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) receipt.ControlPlaneReceipt {
 	start := time.Now()
 	taskID := strings.TrimSpace(req.TaskID)
 	if taskID == "" {
 		taskID = fmt.Sprintf("repo-%d", start.UnixMilli())
 	}
+	bundleID := strings.TrimSpace(req.BundleID)
 
+	var root string
 	finalize := func(r receipt.ControlPlaneReceipt) receipt.ControlPlaneReceipt {
-		r.SchemaVersion = receipt.SchemaVersionV1
+		r.SchemaVersion = receipt.SchemaVersion
 		r.TaskID = taskID
 		r.Domain = "repo"
 		r.Metrics.DurationMs = time.Since(start).Milliseconds()
-		clean, _ := receipt.RedactForControlPlane(r)
+		clean, _ := receipt.RedactWithPolicy(r, k.receiptPolicy())
+		if bundleID != "" && root != "" {
+			k.recordBundlePacket(bundleID, root, taskID, clean.Status)
+		}
 		return clean
 	}
 
@@ -81,6 +117,33 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 			NextActionType: receipt.NextActionConfirmPolicy,
 		})
 	}
+	contract, cErr := req.Contract.Compile()
+	if cErr != nil {
+		return finalize(receipt.ControlPlaneReceipt{
+			Status:         receipt.StatusPolicyDenied,
+			GateSummary:    "CONTRACT_INVALID",
+			ErrorCodes:     []string{packet.CodeContractInvalid},
+			NextActionType: receipt.NextActionConfirmPolicy,
+		})
+	}
+	gates := packetGates(req)
+	if len(gates) == 0 {
+		return finalize(receipt.ControlPlaneReceipt{
+			Status:         receipt.StatusPolicyDenied,
+			GateSummary:    "MISSING_GATES",
+			ErrorCodes:     []string{"EXECUTABLE_GATES_REQUIRED"},
+			NextActionType: receipt.NextActionConfirmPolicy,
+		})
+	}
+	if bundleID != "" && !bundleIDPattern.MatchString(bundleID) {
+		bundleID = ""
+		return finalize(receipt.ControlPlaneReceipt{
+			Status:         receipt.StatusPolicyDenied,
+			GateSummary:    "CONTRACT_INVALID",
+			ErrorCodes:     []string{packet.CodeContractInvalid, "BUNDLE_ID_INVALID"},
+			NextActionType: receipt.NextActionConfirmPolicy,
+		})
+	}
 	if k.llm == nil {
 		return finalize(receipt.ControlPlaneReceipt{
 			Status:         receipt.StatusPolicyDenied,
@@ -91,12 +154,41 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 	}
 
 	worktreeAbs, err := filepath.Abs(req.Worktree)
-	if err != nil || gitTopLevel(ctx, worktreeAbs) == "" {
+	if err == nil {
+		root = gitTopLevel(ctx, worktreeAbs)
+	}
+	if root == "" {
 		return finalize(receipt.ControlPlaneReceipt{
 			Status:         receipt.StatusError,
 			GateSummary:    "NOT_A_GIT_WORKTREE",
 			ErrorCodes:     []string{"INVALID_GIT_WORKTREE"},
 			NextActionType: receipt.NextActionConfirmPolicy,
+		})
+	}
+	if resolved, rErr := filepath.EvalSymlinks(root); rErr == nil {
+		root = resolved
+	}
+	unlock := k.lockWorktree(root)
+	defer unlock()
+
+	if bundleID != "" {
+		if bErr := k.openBundle(ctx, bundleID, root); bErr != nil {
+			return finalize(receipt.ControlPlaneReceipt{
+				Status:         receipt.StatusPolicyDenied,
+				GateSummary:    "BUNDLE_WORKTREE_MISMATCH",
+				ErrorCodes:     []string{"BUNDLE_WORKTREE_MISMATCH"},
+				NextActionType: receipt.NextActionConfirmPolicy,
+			})
+		}
+	}
+
+	snap, err := takeSnapshot(ctx, root)
+	if err != nil {
+		return finalize(receipt.ControlPlaneReceipt{
+			Status:         receipt.StatusError,
+			GateSummary:    "GIT_DIFF_CHECK_FAILED",
+			ErrorCodes:     []string{"GIT_DIFF_FAILED"},
+			NextActionType: receipt.NextActionEscalateInnerBrain,
 		})
 	}
 
@@ -138,6 +230,17 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 		forbiddenRegexes = append(forbiddenRegexes, re)
 	}
 
+	gateIDs := make([]string, 0, len(gates))
+	for _, g := range gates {
+		gateIDs = append(gateIDs, g.ID)
+	}
+	contractBrief := map[string]any{
+		"must_change": req.MustChange,
+		"must_not":    req.MustNot,
+		"invariants":  req.Invariants,
+		"gates":       gateIDs,
+	}
+
 	var prevErrorCodes []string
 	var lastGateSummary string
 	var lastGateExcerpt string
@@ -146,24 +249,26 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 
 	for turn := 1; turn <= maxTurns; turn++ {
 		turnsUsed = turn
-		fileContext := loadAllowedFileContext(worktreeAbs, allowedNorm, req.Intent+" "+req.SpecRef, 24576, 114688)
+		fileContext := loadAllowedFileContext(root, allowedNorm, req.Intent+" "+req.SpecRef, 24576, 114688)
 		promptPayload, _ := json.Marshal(map[string]any{
 			"intent":               req.Intent,
 			"spec_ref":             req.SpecRef,
 			"allowed_paths":        allowedNorm,
 			"files":                fileContext,
-			"required_gates":       req.RequiredGates,
+			"acceptance_contract":  contractBrief,
 			"previous_error_codes": prevErrorCodes,
 			"previous_gate_output": lastGateExcerpt,
 			"turn":                 turn,
 			"max_turns":            maxTurns,
 		})
 		resp, callErr := k.llm.Complete(ctx, llm.CompletionRequest{
-			Pool: req.Pool,
+			Pool:     req.Pool,
+			TraceTag: fmt.Sprintf("%s/turn-%d", taskID, turn),
 			SystemPrompt: "You are a bounded code executor inside an asset kernel. " +
 				"Return ONLY JSON matching {\"edits\":[{\"path\":\"rel/path\",\"content\":\"full file content\"}]} " +
 				"OR targeted search-replace {\"edits\":[{\"path\":\"rel/path\",\"replacements\":[{\"old\":\"exact old text\",\"new\":\"new text\"}]}]}. " +
-				"Modify ONLY files within allowed_paths. Prefer replacements for minimal surgical edits on existing files.",
+				"Modify ONLY files within allowed_paths. Satisfy every acceptance_contract item: change each must_change path, " +
+				"never add lines matching must_not, and keep invariant counts unchanged. Prefer replacements for minimal surgical edits on existing files.",
 			UserPrompt: string(promptPayload),
 		})
 		if callErr != nil {
@@ -192,8 +297,10 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 		// Apply proposed edits inside worktree (preventing path traversal).
 		replacementFailed := false
 		for _, ed := range plan.Edits {
-			fullPath, jErr := safeJoin(worktreeAbs, ed.Path)
+			fullPath, jErr := safeJoin(root, ed.Path)
 			if jErr != nil {
+				delta, _ := deltaSince(ctx, snap)
+				restorePaths(ctx, snap, delta)
 				return finalize(receipt.ControlPlaneReceipt{
 					Status:         receipt.StatusOutOfBoundsReverted,
 					GateSummary:    "PATH_TRAVERSAL_BLOCKED",
@@ -251,8 +358,8 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 			continue
 		}
 
-		// Deterministic post-edit check: git diff --name-only + untracked files.
-		trackedChanged, untracked, diffErr := gitChangedFiles(ctx, worktreeAbs)
+		// Deterministic post-edit check on the packet delta.
+		delta, diffErr := deltaSince(ctx, snap)
 		if diffErr != nil {
 			return finalize(receipt.ControlPlaneReceipt{
 				Status:         receipt.StatusError,
@@ -263,59 +370,61 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 			})
 		}
 
-		var outTracked, outUntracked []string
-		for _, f := range trackedChanged {
+		var outOfBounds []string
+		for _, f := range delta {
 			if !pathAllowed(f, allowedNorm) {
-				outTracked = append(outTracked, f)
+				outOfBounds = append(outOfBounds, f)
 			}
 		}
-		for _, f := range untracked {
-			if !pathAllowed(f, allowedNorm) {
-				outUntracked = append(outUntracked, f)
+		if len(outOfBounds) > 0 {
+			restorePaths(ctx, snap, outOfBounds)
+			remaining, _ := deltaSince(ctx, snap)
+			return finalize(receipt.ControlPlaneReceipt{
+				Status:         receipt.StatusOutOfBoundsReverted,
+				GateSummary:    fmt.Sprintf("REVERTED(oob=%d)", len(outOfBounds)),
+				ErrorCodes:     []string{receipt.CodeOutOfBoundsReverted},
+				Metrics:        receipt.Metrics{Turns: turnsUsed, DiffFilesCount: len(remaining)},
+				NextActionType: receipt.NextActionEscalateInnerBrain,
+			})
+		}
+		diffFilesCount = len(delta)
+		changes := changesSince(ctx, snap, delta)
+
+		// Legacy forbidden_patterns: whole-content deny on changed files.
+		for _, ch := range changes {
+			for _, re := range forbiddenRegexes {
+				if ch.AfterExists && re.MatchString(ch.After) {
+					restorePaths(ctx, snap, delta)
+					return finalize(receipt.ControlPlaneReceipt{
+						Status:         receipt.StatusPolicyDenied,
+						GateSummary:    "FORBIDDEN_PATTERN_REVERTED",
+						ErrorCodes:     []string{"FORBIDDEN_PATTERN_BLOCKED"},
+						Metrics:        receipt.Metrics{Turns: turnsUsed, DiffFilesCount: 0},
+						NextActionType: receipt.NextActionEscalateInnerBrain,
+					})
+				}
 			}
 		}
 
-		if len(outTracked) > 0 || len(outUntracked) > 0 {
-			_ = revertFiles(ctx, worktreeAbs, outTracked, outUntracked)
-			remainingTracked, remainingUntracked, _ := gitChangedFiles(ctx, worktreeAbs)
+		// must_not: hard deny over added lines, full revert.
+		if vs := contract.CheckMustNot(changes); len(vs) > 0 {
+			restorePaths(ctx, snap, delta)
 			return finalize(receipt.ControlPlaneReceipt{
-				Status:         receipt.StatusOutOfBoundsReverted,
-				GateSummary:    fmt.Sprintf("REVERTED(oob=%d)", len(outTracked)+len(outUntracked)),
-				ErrorCodes:     []string{receipt.CodeOutOfBoundsReverted},
-				Metrics:        receipt.Metrics{Turns: turnsUsed, DiffFilesCount: len(remainingTracked) + len(remainingUntracked)},
+				Status:         receipt.StatusPolicyDenied,
+				GateSummary:    fmt.Sprintf("MUST_NOT_REVERTED(hits=%d)", len(vs)),
+				ErrorCodes:     violationCodes(vs),
+				Metrics:        receipt.Metrics{Turns: turnsUsed, DiffFilesCount: 0},
 				NextActionType: receipt.NextActionEscalateInnerBrain,
 			})
 		}
 
-		allChanged := append([]string{}, trackedChanged...)
-		allChanged = append(allChanged, untracked...)
-		diffFilesCount = len(allChanged)
-
-		// Check forbidden patterns on modified allowed files.
-		if len(forbiddenRegexes) > 0 {
-			for _, rel := range allChanged {
-				data, rErr := os.ReadFile(filepath.Join(worktreeAbs, filepath.FromSlash(rel)))
-				if rErr != nil {
-					continue
-				}
-				for _, re := range forbiddenRegexes {
-					if re.Match(data) {
-						_ = revertFiles(ctx, worktreeAbs, trackedChanged, untracked)
-						return finalize(receipt.ControlPlaneReceipt{
-							Status:         receipt.StatusPolicyDenied,
-							GateSummary:    "FORBIDDEN_PATTERN_REVERTED",
-							ErrorCodes:     []string{"FORBIDDEN_PATTERN_BLOCKED"},
-							Metrics:        receipt.Metrics{Turns: turnsUsed, DiffFilesCount: 0},
-							NextActionType: receipt.NextActionEscalateInnerBrain,
-						})
-					}
-				}
-			}
-		}
-
-		// Check diff line budget.
+		// Diff line budget over the packet delta.
 		if maxDiffLines > 0 {
-			if lines := gitDiffLineCount(ctx, worktreeAbs); lines > maxDiffLines {
+			lines := 0
+			for _, ch := range changes {
+				lines += packet.LineDelta(ch.Before, ch.After)
+			}
+			if lines > maxDiffLines {
 				return finalize(receipt.ControlPlaneReceipt{
 					Status:         receipt.StatusBudgetExceeded,
 					GateSummary:    fmt.Sprintf("DIFF_LIMIT_EXCEEDED(%d/%d)", lines, maxDiffLines),
@@ -326,14 +435,18 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 			}
 		}
 
-		// Run all required deterministic verification gates.
+		// Executable gates with byproduct isolation.
 		passedGates := 0
 		var failedCodes []string
 		var gateNotes []string
-		for _, gate := range req.RequiredGates {
-			gRes, rawOut, _ := k.verifyGateInternal(ctx, VerifyGateRequest{
-				Worktree: worktreeAbs,
-				Gate:     gate,
+		for _, gate := range gates {
+			gRes, rawOut, _ := k.runGate(ctx, gateRun{
+				worktree:       root,
+				gate:           gate.Command,
+				timeoutSeconds: gate.TimeoutSeconds,
+				byproducts:     gate.ByproductGlobs,
+				enforceScope:   true,
+				allowed:        allowedNorm,
 			})
 			if gRes.Passed && gRes.ExitCode == 0 {
 				passedGates++
@@ -344,27 +457,49 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 					excerpt = excerpt[len(excerpt)-1500:]
 				}
 				if excerpt != "" {
-					gateNotes = append(gateNotes, fmt.Sprintf("[%s exit=%d]\n%s", gate, gRes.ExitCode, excerpt))
+					gateNotes = append(gateNotes, fmt.Sprintf("[%s exit=%d]\n%s", gate.ID, gRes.ExitCode, excerpt))
 				}
 			}
 		}
 
-		if passedGates == len(req.RequiredGates) {
+		// Contract checks on the final state (gates may legitimately format).
+		delta, _ = deltaSince(ctx, snap)
+		diffFilesCount = len(delta)
+		changes = changesSince(ctx, snap, delta)
+		contractViolations := contract.CheckMustChange(changes)
+		contractViolations = append(contractViolations, contract.CheckInvariants(newRepoSnapshotView(ctx, snap, delta))...)
+		if vs := contract.CheckMustNot(changes); len(vs) > 0 {
+			restorePaths(ctx, snap, delta)
+			return finalize(receipt.ControlPlaneReceipt{
+				Status:         receipt.StatusPolicyDenied,
+				GateSummary:    fmt.Sprintf("MUST_NOT_REVERTED(hits=%d)", len(vs)),
+				ErrorCodes:     violationCodes(vs),
+				Metrics:        receipt.Metrics{Turns: turnsUsed, DiffFilesCount: 0},
+				NextActionType: receipt.NextActionEscalateInnerBrain,
+			})
+		}
+
+		if passedGates == len(gates) && len(contractViolations) == 0 {
 			return finalize(receipt.ControlPlaneReceipt{
 				Status:         receipt.StatusOK,
-				GateSummary:    fmt.Sprintf("PASS(%d/%d)", passedGates, len(req.RequiredGates)),
+				GateSummary:    fmt.Sprintf("PASS(gates=%d/%d,contract=%d)", passedGates, len(gates), contractItemCount(req.Contract)),
 				ErrorCodes:     []string{},
 				Metrics:        receipt.Metrics{Turns: turnsUsed, DiffFilesCount: diffFilesCount},
 				NextActionType: receipt.NextActionReviewDraftPR,
 			})
 		}
 
-		lastGateSummary = fmt.Sprintf("FAIL(%d/%d)", passedGates, len(req.RequiredGates))
-		prevErrorCodes = append([]string{receipt.CodeGateFailed}, failedCodes...)
+		lastGateSummary = fmt.Sprintf("FAIL(gates=%d/%d,contract_violations=%d)", passedGates, len(gates), len(contractViolations))
+		prevErrorCodes = nil
+		if passedGates < len(gates) {
+			prevErrorCodes = append(prevErrorCodes, receipt.CodeGateFailed)
+		}
+		prevErrorCodes = append(prevErrorCodes, failedCodes...)
+		prevErrorCodes = append(prevErrorCodes, violationCodes(contractViolations)...)
 		lastGateExcerpt = strings.Join(gateNotes, "\n---\n")
 	}
 
-	// Never return OK when required gates did not pass.
+	// Never return OK when gates or contract checks did not pass.
 	return finalize(receipt.ControlPlaneReceipt{
 		Status:         receipt.StatusGateFailed,
 		GateSummary:    lastGateSummary,
@@ -372,6 +507,10 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 		Metrics:        receipt.Metrics{Turns: turnsUsed, DiffFilesCount: diffFilesCount},
 		NextActionType: receipt.NextActionFixGate,
 	})
+}
+
+func contractItemCount(c packet.Contract) int {
+	return len(c.MustChange) + len(c.MustNot) + len(c.Invariants)
 }
 
 func loadAllowedFileContext(worktree string, allowed []string, hint string, perFileCap, totalCap int) map[string]string {
@@ -536,8 +675,8 @@ func gitChangedFiles(ctx context.Context, worktree string) (tracked []string, un
 	// git diff --name-only covers unstaged tracked changes; --cached covers staged tracked changes.
 	seenTracked := map[string]bool{}
 	for _, args := range [][]string{
-		{"-C", worktree, "diff", "--name-only"},
-		{"-C", worktree, "diff", "--cached", "--name-only"},
+		{"-C", worktree, "-c", "core.quotePath=false", "diff", "--name-only"},
+		{"-C", worktree, "-c", "core.quotePath=false", "diff", "--cached", "--name-only"},
 	} {
 		out, cmdErr := exec.CommandContext(ctx, "git", args...).Output()
 		if cmdErr != nil {
@@ -551,7 +690,7 @@ func gitChangedFiles(ctx context.Context, worktree string) (tracked []string, un
 			}
 		}
 	}
-	out, cmdErr := exec.CommandContext(ctx, "git", "-C", worktree, "ls-files", "--others", "--exclude-standard").Output()
+	out, cmdErr := exec.CommandContext(ctx, "git", "-C", worktree, "-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard").Output()
 	if cmdErr != nil {
 		return nil, nil, cmdErr
 	}
@@ -562,38 +701,4 @@ func gitChangedFiles(ctx context.Context, worktree string) (tracked []string, un
 		}
 	}
 	return tracked, untracked, nil
-}
-
-func revertFiles(ctx context.Context, worktree string, tracked, untracked []string) error {
-	if len(tracked) > 0 {
-		args := append([]string{"-C", worktree, "checkout", "--"}, tracked...)
-		_ = exec.CommandContext(ctx, "git", args...).Run()
-	}
-	for _, rel := range untracked {
-		if full, err := safeJoin(worktree, rel); err == nil {
-			_ = os.Remove(full)
-		}
-	}
-	return nil
-}
-
-func gitDiffLineCount(ctx context.Context, worktree string) int {
-	out, err := exec.CommandContext(ctx, "git", "-C", worktree, "diff", "--numstat").Output()
-	if err != nil {
-		return 0
-	}
-	total := 0
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
-			continue
-		}
-		if a, err := strconv.Atoi(fields[0]); err == nil {
-			total += a
-		}
-		if d, err := strconv.Atoi(fields[1]); err == nil {
-			total += d
-		}
-	}
-	return total
 }

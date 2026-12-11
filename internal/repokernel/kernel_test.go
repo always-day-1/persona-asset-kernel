@@ -12,6 +12,7 @@ import (
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
 	"github.com/always-day-1/persona-asset-kernel/internal/llm"
 	"github.com/always-day-1/persona-asset-kernel/internal/receipt"
+	"github.com/always-day-1/persona-asset-kernel/internal/tier"
 )
 
 type mockVCS struct {
@@ -48,7 +49,8 @@ func initTempGitGoRepo(t *testing.T, remoteURL string) string {
 			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
 		}
 	}
-	runGit("init", "-b", "main")
+	runGit("init")
+	runGit("symbolic-ref", "HEAD", "refs/heads/main")
 	runGit("config", "user.name", "test-user")
 	runGit("config", "user.email", "test@example.com")
 	if remoteURL != "" {
@@ -113,22 +115,20 @@ func TestRepoClassifyTreeSliceAndVerifyGate(t *testing.T) {
 		t.Fatalf("Tree failed: %+v err=%v", tree, err)
 	}
 
-	// repo_slice must block L1 control plane and succeed for L2 domain reasoner.
-	if _, err := k.Slice(context.Background(), SliceRequest{
-		Worktree:   controlledDir,
-		File:       "calc/calc.go",
-		Symbol:     "Add",
-		CallerTier: "L1",
-	}); err == nil {
-		t.Fatalf("expected repo_slice to block L1 control plane caller")
+	// repo_slice must block the L1 tier bound by the transport and serve L2.
+	if _, err := k.Slice(context.Background(), tier.L1, SliceRequest{
+		Worktree: controlledDir,
+		File:     "calc/calc.go",
+		Symbol:   "Add",
+	}); err == nil || !strings.Contains(err.Error(), "tier_method_forbidden") {
+		t.Fatalf("expected repo_slice to block L1 control plane caller, got %v", err)
 	}
-	sl, err := k.Slice(context.Background(), SliceRequest{
-		Worktree:   controlledDir,
-		File:       "calc/calc.go",
-		Symbol:     "Add",
-		CallerTier: "L2",
+	sl, err := k.Slice(context.Background(), tier.L2, SliceRequest{
+		Worktree: controlledDir,
+		File:     "calc/calc.go",
+		Symbol:   "Add",
 	})
-	if err != nil || !strings.Contains(sl.Content, "func Add") {
+	if err != nil || !strings.Contains(sl.Content, "func Add") || sl.EndLine != 5 || sl.Truncated {
 		t.Fatalf("L2 repo_slice failed: %+v err=%v", sl, err)
 	}
 
@@ -268,7 +268,7 @@ func TestRepoExecPacketHappyPathPassesGate(t *testing.T) {
 	if r.Status != receipt.StatusOK {
 		t.Fatalf("expected OK, got %+v", r)
 	}
-	if r.GateSummary != "PASS(1/1)" || r.Metrics.DiffFilesCount != 1 {
+	if r.GateSummary != "PASS(gates=1/1,contract=0)" || r.Metrics.DiffFilesCount != 1 {
 		t.Fatalf("unexpected receipt details: %+v", r)
 	}
 	raw, _ := json.Marshal(r)

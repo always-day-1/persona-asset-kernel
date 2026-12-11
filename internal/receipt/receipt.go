@@ -5,12 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 )
 
-const SchemaVersionV1 = "ControlPlaneReceipt.v1"
+// SchemaVersion is the only receipt schema accepted by the control plane.
+// v2 adds structured issues with derived severity counts, a strict gate_summary
+// grammar, an optional public title alias, and reference-only artifact URLs.
+const SchemaVersion = "ControlPlaneReceipt.v2"
 
 const (
 	StatusOK                  = "OK"
@@ -37,9 +42,18 @@ const (
 )
 
 const (
+	SeverityP0 = "P0"
+	SeverityP1 = "P1"
+	SeverityP2 = "P2"
+	SeverityP3 = "P3"
+)
+
+const (
 	MaxTaskIDChars      = 96
-	MaxGateSummaryChars = 160
+	MaxGateSummaryChars = 128
+	MaxTitleAliasChars  = 64
 	MaxErrorCodes       = 16
+	MaxIssues           = 64
 	MaxArtifactURLs     = 16
 	MaxArtifactURLLen   = 256
 )
@@ -50,23 +64,48 @@ type Metrics struct {
 	DiffFilesCount int   `json:"diff_files_count"`
 }
 
-// ControlPlaneReceipt is the strict v1 schema returned to the L1 control plane.
+// Issue is a structured finding. Only the identifier and severity enum cross
+// the control-plane boundary; titles and bodies stay in-domain.
+type Issue struct {
+	IssueID  string `json:"issue_id"`
+	Severity string `json:"severity"`
+}
+
+// SeverityCounts is always derived from deduplicated Issues by the kernel.
+type SeverityCounts struct {
+	P0 int `json:"p0"`
+	P1 int `json:"p1"`
+	P2 int `json:"p2"`
+	P3 int `json:"p3"`
+}
+
+// ControlPlaneReceipt is the strict schema returned to the L1 control plane.
 type ControlPlaneReceipt struct {
-	SchemaVersion  string   `json:"schema_version"`
-	TaskID         string   `json:"task_id"`
-	Domain         string   `json:"domain"`
-	Status         string   `json:"status"`
-	GateSummary    string   `json:"gate_summary"`
-	ErrorCodes     []string `json:"error_codes"`
-	Metrics        Metrics  `json:"metrics"`
-	ArtifactURLs   []string `json:"artifact_urls"`
-	NextActionType string   `json:"next_action_type"`
+	SchemaVersion  string         `json:"schema_version"`
+	TaskID         string         `json:"task_id"`
+	Domain         string         `json:"domain"`
+	Status         string         `json:"status"`
+	TitleAlias     string         `json:"title_alias,omitempty"`
+	GateSummary    string         `json:"gate_summary"`
+	ErrorCodes     []string       `json:"error_codes"`
+	Issues         []Issue        `json:"issues"`
+	SeverityCounts SeverityCounts `json:"severity_counts"`
+	Metrics        Metrics        `json:"metrics"`
+	ArtifactURLs   []string       `json:"artifact_urls"`
+	NextActionType string         `json:"next_action_type"`
+}
+
+// Policy carries deployment-specific limits that are not part of the schema.
+type Policy struct {
+	// AllowedArtifactHosts restricts artifact URL hosts when non-empty.
+	AllowedArtifactHosts []string
 }
 
 var (
 	validDomains = map[string]bool{
-		"doc":  true,
-		"repo": true,
+		"doc":    true,
+		"repo":   true,
+		"review": true,
 	}
 	validStatuses = map[string]bool{
 		StatusOK:                  true,
@@ -83,8 +122,18 @@ var (
 		NextActionEscalateInnerBrain: true,
 		NextActionConfirmPolicy:      true,
 	}
+	severityRank = map[string]int{SeverityP0: 0, SeverityP1: 1, SeverityP2: 2, SeverityP3: 3}
+
 	taskIDPattern    = regexp.MustCompile(`^[A-Za-z0-9._:/-]{1,96}$`)
 	errorCodePattern = regexp.MustCompile(`^[A-Z][A-Z0-9_:-]{1,63}$`)
+	issueIDPattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,47}$`)
+	// gate_summary is a machine token with an optional compact argument list,
+	// e.g. PASS(2/2), REVERTED(oob=1), FAIL(turns=3/3).
+	gateSummaryPattern = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,47}(\([A-Za-z0-9_=/,.:+-]{0,72}\))?$`)
+	// Severity counts must come from issues, never from summaries.
+	severityTokenPattern = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9])P[0-3]\s*[=:]`)
+	titleAliasPattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 _.:#()/-]{0,63}$`)
+	urlPathPattern       = regexp.MustCompile(`^[A-Za-z0-9._~/-]*$`)
 
 	// Forbidden leakage patterns: code snippets, diff hunks, doc body prose, credentials.
 	leakPatterns = []*regexp.Regexp{
@@ -107,22 +156,77 @@ func ContainsLeak(s string) bool {
 			return true
 		}
 	}
-	// Block prose-like long sentences or multi-sentence document excerpts.
-	if len(s) > MaxGateSummaryChars {
-		return true
-	}
-	return false
+	return len(s) > MaxGateSummaryChars
 }
 
-// RedactForControlPlane deterministically validates and redacts a ControlPlaneReceipt
-// before crossing the boundary to the L1 control plane. Any leak violation is stripped, logged in violations,
-// tagged with CONTROL_PLANE_LEAK_BLOCKED, and prevents status OK.
+// ValidGateSummary reports whether s satisfies the strict gate_summary grammar.
+func ValidGateSummary(s string) bool {
+	return len(s) <= MaxGateSummaryChars && gateSummaryPattern.MatchString(s) &&
+		!severityTokenPattern.MatchString(s) && !ContainsLeak(s)
+}
+
+// DeriveIssues validates and deduplicates issues by issue_id. A repeated
+// issue_id keeps its most severe classification. Invalid entries are dropped
+// and reported.
+func DeriveIssues(in []Issue) ([]Issue, SeverityCounts, []string) {
+	var violations []string
+	byID := map[string]int{}
+	out := []Issue{}
+	for _, raw := range in {
+		id := strings.TrimSpace(raw.IssueID)
+		sev := strings.ToUpper(strings.TrimSpace(raw.Severity))
+		if !issueIDPattern.MatchString(id) || ContainsLeak(id) {
+			violations = append(violations, "issue_id_invalid")
+			continue
+		}
+		if _, ok := severityRank[sev]; !ok {
+			violations = append(violations, "issue_severity_invalid")
+			continue
+		}
+		if idx, ok := byID[id]; ok {
+			if severityRank[sev] < severityRank[out[idx].Severity] {
+				out[idx].Severity = sev
+			}
+			continue
+		}
+		if len(out) >= MaxIssues {
+			violations = append(violations, "issues_truncated")
+			break
+		}
+		byID[id] = len(out)
+		out = append(out, Issue{IssueID: id, Severity: sev})
+	}
+	var counts SeverityCounts
+	for _, is := range out {
+		switch is.Severity {
+		case SeverityP0:
+			counts.P0++
+		case SeverityP1:
+			counts.P1++
+		case SeverityP2:
+			counts.P2++
+		case SeverityP3:
+			counts.P3++
+		}
+	}
+	return out, counts, violations
+}
+
+// RedactForControlPlane applies RedactWithPolicy with an empty policy.
 func RedactForControlPlane(in ControlPlaneReceipt) (ControlPlaneReceipt, []string) {
+	return RedactWithPolicy(in, Policy{})
+}
+
+// RedactWithPolicy deterministically validates and redacts a receipt before it
+// crosses to the L1 control plane. Any violation is stripped, listed, tagged
+// with CONTROL_PLANE_LEAK_BLOCKED, and prevents status OK.
+func RedactWithPolicy(in ControlPlaneReceipt, policy Policy) (ControlPlaneReceipt, []string) {
 	out := ControlPlaneReceipt{
-		SchemaVersion:  SchemaVersionV1,
+		SchemaVersion:  SchemaVersion,
 		TaskID:         strings.TrimSpace(in.TaskID),
 		Domain:         strings.TrimSpace(in.Domain),
 		Status:         strings.TrimSpace(in.Status),
+		TitleAlias:     strings.TrimSpace(in.TitleAlias),
 		GateSummary:    strings.TrimSpace(in.GateSummary),
 		ErrorCodes:     []string{},
 		Metrics:        in.Metrics,
@@ -158,12 +262,29 @@ func RedactForControlPlane(in ControlPlaneReceipt) (ControlPlaneReceipt, []strin
 		out.NextActionType = NextActionEscalateInnerBrain
 	}
 
-	if out.GateSummary == "" {
+	if out.TitleAlias != "" && (!titleAliasPattern.MatchString(out.TitleAlias) || ContainsLeak(out.TitleAlias)) {
+		violations = append(violations, "title_alias_blocked")
+		out.TitleAlias = ""
+	}
+
+	switch {
+	case out.GateSummary == "":
 		out.GateSummary = "NONE"
-	} else if ContainsLeak(out.GateSummary) {
+	case severityTokenPattern.MatchString(out.GateSummary):
+		violations = append(violations, "gate_summary_severity_forbidden")
+		out.GateSummary = "REDACTED_BY_CONTROL_PLANE_GATE"
+	case !ValidGateSummary(out.GateSummary):
 		violations = append(violations, "gate_summary_leak_blocked")
 		out.GateSummary = "REDACTED_BY_CONTROL_PLANE_GATE"
 	}
+
+	issues, counts, issueViolations := DeriveIssues(in.Issues)
+	violations = append(violations, issueViolations...)
+	if in.SeverityCounts != (SeverityCounts{}) && in.SeverityCounts != counts {
+		violations = append(violations, "severity_counts_not_derived")
+	}
+	out.Issues = issues
+	out.SeverityCounts = counts
 
 	seenCode := map[string]bool{}
 	for _, code := range in.ErrorCodes {
@@ -171,7 +292,8 @@ func RedactForControlPlane(in ControlPlaneReceipt) (ControlPlaneReceipt, []strin
 		if c == "" {
 			continue
 		}
-		if len(out.ErrorCodes) >= MaxErrorCodes {
+		// One slot stays reserved for CONTROL_PLANE_LEAK_BLOCKED.
+		if len(out.ErrorCodes) >= MaxErrorCodes-1 {
 			violations = append(violations, "error_codes_truncated")
 			break
 		}
@@ -194,7 +316,7 @@ func RedactForControlPlane(in ControlPlaneReceipt) (ControlPlaneReceipt, []strin
 			violations = append(violations, "artifact_urls_truncated")
 			break
 		}
-		if !isSafeArtifactURL(uStr) {
+		if !IsSafeArtifactURL(uStr, policy) {
 			violations = append(violations, "artifact_url_blocked")
 			continue
 		}
@@ -213,45 +335,159 @@ func RedactForControlPlane(in ControlPlaneReceipt) (ControlPlaneReceipt, []strin
 	return out, violations
 }
 
-// ValidateControlPlaneJSON enforces strict schema compliance (no extra fields like
-// body/diff/content/stdout) and verifies zero redaction violations.
+// ValidateControlPlaneJSON enforces strict schema compliance (no duplicate or
+// extra fields such as body/diff/content/stdout) and verifies zero violations.
 func ValidateControlPlaneJSON(raw []byte) error {
+	return ValidateControlPlaneJSONWithPolicy(raw, Policy{})
+}
+
+func ValidateControlPlaneJSONWithPolicy(raw []byte, policy Policy) error {
+	if err := rejectDuplicateKeys(raw); err != nil {
+		return err
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var r ControlPlaneReceipt
 	if err := dec.Decode(&r); err != nil {
 		return fmt.Errorf("strict control-plane receipt decode failed: %w", err)
 	}
-	if r.SchemaVersion != SchemaVersionV1 {
+	if r.SchemaVersion != SchemaVersion {
 		return fmt.Errorf("unexpected schema_version %q", r.SchemaVersion)
 	}
-	_, violations := RedactForControlPlane(r)
+	clean, violations := RedactWithPolicy(r, policy)
 	if len(violations) > 0 {
 		return errors.New("control-plane receipt violations: " + strings.Join(violations, ","))
+	}
+	if clean.SeverityCounts != r.SeverityCounts {
+		return errors.New("control-plane receipt violations: severity_counts_not_derived")
+	}
+	if len(clean.Issues) != len(r.Issues) {
+		return errors.New("control-plane receipt violations: issues_not_deduplicated")
 	}
 	return nil
 }
 
-func isSafeArtifactURL(raw string) bool {
-	if len(raw) > MaxArtifactURLLen || strings.ContainsAny(raw, " \t\r\n") {
+// ReviewReceiptRequest is the only accepted input for review receipts.
+type ReviewReceiptRequest struct {
+	TaskID       string   `json:"task_id"`
+	TitleAlias   string   `json:"title_alias,omitempty"`
+	Issues       []Issue  `json:"issues"`
+	ArtifactURLs []string `json:"artifact_urls,omitempty"`
+}
+
+// BuildReviewReceipt derives a review receipt from structured issues only.
+func BuildReviewReceipt(req ReviewReceiptRequest, policy Policy) ControlPlaneReceipt {
+	issues, counts, _ := DeriveIssues(req.Issues)
+	next := NextActionNone
+	if counts.P0+counts.P1 > 0 {
+		next = NextActionFixGate
+	}
+	out, _ := RedactWithPolicy(ControlPlaneReceipt{
+		TaskID:         req.TaskID,
+		Domain:         "review",
+		Status:         StatusOK,
+		TitleAlias:     req.TitleAlias,
+		GateSummary:    fmt.Sprintf("REVIEW_DONE(issues=%d)", len(issues)),
+		Issues:         req.Issues,
+		ArtifactURLs:   req.ArtifactURLs,
+		NextActionType: next,
+	}, policy)
+	return out
+}
+
+// NormalizeArtifactURL reduces a kernel-generated link to a reference: it
+// drops userinfo, query and fragment. Links supplied by callers are not
+// normalized; they must already pass IsSafeArtifactURL.
+func NormalizeArtifactURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return ""
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	return u.String()
+}
+
+// IsSafeArtifactURL accepts only https references without userinfo, query,
+// fragment, percent-escapes or free-text path characters.
+func IsSafeArtifactURL(raw string, policy Policy) bool {
+	if len(raw) > MaxArtifactURLLen || strings.ContainsAny(raw, " \t\r\n?#@%\\") {
 		return false
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
 		return false
 	}
-	if u.Scheme != "https" && u.Scheme != "http" {
+	if u.Scheme != "https" || u.Host == "" || u.User != nil || u.Opaque != "" {
 		return false
 	}
-	if u.Host == "" {
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "" {
 		return false
 	}
-	if u.User != nil {
+	if !urlPathPattern.MatchString(u.Path) {
 		return false
 	}
-	// Reject raw text smuggled in query or fragment.
-	if len(u.RawQuery) > 128 || len(u.Fragment) > 64 {
+	for _, seg := range strings.Split(u.Path, "/") {
+		if len(seg) > 64 || seg == ".." {
+			return false
+		}
+	}
+	if len(policy.AllowedArtifactHosts) > 0 && !slices.Contains(policy.AllowedArtifactHosts, strings.ToLower(u.Hostname())) {
 		return false
 	}
 	return true
+}
+
+func rejectDuplicateKeys(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	var walk func() error
+	walk = func() error {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		delim, ok := tok.(json.Delim)
+		if !ok {
+			return nil
+		}
+		switch delim {
+		case '{':
+			seen := map[string]bool{}
+			for dec.More() {
+				keyTok, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				key, _ := keyTok.(string)
+				if seen[key] {
+					return fmt.Errorf("strict control-plane receipt decode failed: duplicate key %q", key)
+				}
+				seen[key] = true
+				if err := walk(); err != nil {
+					return err
+				}
+			}
+			_, err = dec.Token()
+			return err
+		case '[':
+			for dec.More() {
+				if err := walk(); err != nil {
+					return err
+				}
+			}
+			_, err = dec.Token()
+			return err
+		}
+		return nil
+	}
+	if err := walk(); err != nil {
+		if errors.Is(err, io.EOF) {
+			return errors.New("strict control-plane receipt decode failed: empty input")
+		}
+		return err
+	}
+	return nil
 }

@@ -9,6 +9,7 @@ import (
 
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
 	"github.com/always-day-1/persona-asset-kernel/internal/llm"
+	"github.com/always-day-1/persona-asset-kernel/internal/packet"
 	"github.com/always-day-1/persona-asset-kernel/internal/receipt"
 )
 
@@ -150,5 +151,60 @@ func TestDocExecPacketBoundedAndOOBBlocked(t *testing.T) {
 	}
 	if len(prov2.patched) != 0 || prov2.sections["sec_secret"] != "Do not touch." {
 		t.Fatalf("out-of-bounds patch was mistakenly applied")
+	}
+}
+
+func TestDocExecPacketAcceptanceContract(t *testing.T) {
+	ctx := context.Background()
+	newProv := func() *mockDocProvider {
+		p := newTestDocProvider()
+		p.sections["sec_summary"] = "Totals: 72=35/32/5. Source: https://example.com/a.\nOld backup via git."
+		return p
+	}
+	contract := func(req *DocExecPacketRequest) {
+		req.MustChange = []packet.MustChange{{ID: "backup", Path: "sec_summary", Pattern: "snapshot"}}
+		req.MustNot = []packet.MustNot{{ID: "zero-creds", Pattern: `(?i)credential|token`}}
+		req.Invariants = []packet.Invariant{
+			{ID: "totals", Paths: []string{"sec_*"}, Literal: "72=35/32/5"},
+			{ID: "links", Paths: []string{"sec_summary"}, Pattern: `https://`},
+		}
+	}
+	plan := func(content string) *mockLLM {
+		return &mockLLM{fn: func(req llm.CompletionRequest) (llm.CompletionResponse, error) {
+			b, _ := json.Marshal(map[string]any{"patches": []map[string]string{{"section_id": "sec_summary", "content": content}}})
+			return llm.CompletionResponse{Content: string(b)}, nil
+		}}
+	}
+
+	// Happy path keeps numbers and links.
+	prov := newProv()
+	req := DocExecPacketRequest{TaskID: "d2", DocID: "doc_100", Intent: "refresh", AllowedSections: []string{"sec_summary"}, MaxOutputChars: 400}
+	contract(&req)
+	r := New(config.Default(), prov, plan("Totals: 72=35/32/5. Source: https://example.com/a.\nIncremental snapshot with checksum.")).ExecPacket(ctx, req)
+	if r.Status != receipt.StatusOK || len(prov.patched) != 1 {
+		t.Fatalf("expected OK, got %+v", r)
+	}
+
+	// must_not blocks before any provider write.
+	prov = newProv()
+	r = New(config.Default(), prov, plan("Totals: 72=35/32/5. Source: https://example.com/a.\nSnapshot includes credential files.")).ExecPacket(ctx, req)
+	if r.Status != receipt.StatusPolicyDenied || len(prov.patched) != 0 || r.ErrorCodes[0] != "MUST_NOT_HIT:ZERO_CREDS" {
+		t.Fatalf("expected must_not deny without write, got %+v patched=%d", r, len(prov.patched))
+	}
+
+	// Broken invariants are retried and never written.
+	prov = newProv()
+	req.MaxTurns = 2
+	r = New(config.Default(), prov, plan("Totals: 72=36/31/5.\nIncremental snapshot.")).ExecPacket(ctx, req)
+	if r.Status != receipt.StatusBudgetExceeded || len(prov.patched) != 0 {
+		t.Fatalf("expected no write on broken invariants, got %+v", r)
+	}
+	codes := strings.Join(r.ErrorCodes, ",")
+	if !strings.Contains(codes, "INVARIANT_BROKEN:TOTALS") || !strings.Contains(codes, "INVARIANT_BROKEN:LINKS") {
+		t.Fatalf("missing invariant codes: %v", r.ErrorCodes)
+	}
+	raw, _ := json.Marshal(r)
+	if err := receipt.ValidateControlPlaneJSON(raw); err != nil {
+		t.Fatalf("receipt invalid: %v", err)
 	}
 }

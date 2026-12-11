@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
 	"github.com/always-day-1/persona-asset-kernel/internal/llm"
+	"github.com/always-day-1/persona-asset-kernel/internal/packet"
 	"github.com/always-day-1/persona-asset-kernel/internal/receipt"
 )
 
@@ -94,6 +96,35 @@ type DocExecPacketRequest struct {
 	MaxOutputChars  int      `json:"max_output_chars,omitempty"`
 	MaxTurns        int      `json:"max_turns,omitempty"`
 	Pool            string   `json:"pool,omitempty"`
+
+	// Acceptance contract over section ids (units are allowed_sections).
+	MustChange []packet.MustChange `json:"must_change,omitempty"`
+	MustNot    []packet.MustNot    `json:"must_not,omitempty"`
+	Invariants []packet.Invariant  `json:"invariants,omitempty"`
+}
+
+// sectionView adapts proposed section content to packet.Snapshot.
+type sectionView struct {
+	units  []string
+	before map[string]string
+	after  map[string]string
+}
+
+func (v sectionView) Units() []string           { return v.units }
+func (v sectionView) Before(unit string) string { return v.before[unit] }
+func (v sectionView) After(unit string) string {
+	if a, ok := v.after[unit]; ok {
+		return a
+	}
+	return v.before[unit]
+}
+
+func violationCodes(vs []packet.Violation) []string {
+	out := make([]string, 0, len(vs))
+	for _, v := range vs {
+		out = append(out, v.ErrorCode())
+	}
+	return out
 }
 
 type docLLMPlan struct {
@@ -114,11 +145,14 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 	}
 
 	finalize := func(r receipt.ControlPlaneReceipt) receipt.ControlPlaneReceipt {
-		r.SchemaVersion = receipt.SchemaVersionV1
+		r.SchemaVersion = receipt.SchemaVersion
 		r.TaskID = taskID
 		r.Domain = "doc"
 		r.Metrics.DurationMs = time.Since(start).Milliseconds()
-		clean, _ := receipt.RedactForControlPlane(r)
+		for i, u := range r.ArtifactURLs {
+			r.ArtifactURLs[i] = receipt.NormalizeArtifactURL(u)
+		}
+		clean, _ := receipt.RedactWithPolicy(r, receipt.Policy{AllowedArtifactHosts: k.cfg.Receipt.AllowedArtifactHosts})
 		return clean
 	}
 
@@ -135,6 +169,15 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 			Status:         receipt.StatusPolicyDenied,
 			GateSummary:    "MISSING_ALLOWED_SECTIONS",
 			ErrorCodes:     []string{"DOC_SCOPE_REQUIRED"},
+			NextActionType: receipt.NextActionConfirmPolicy,
+		})
+	}
+	contract, cErr := packet.Contract{MustChange: req.MustChange, MustNot: req.MustNot, Invariants: req.Invariants}.Compile()
+	if cErr != nil {
+		return finalize(receipt.ControlPlaneReceipt{
+			Status:         receipt.StatusPolicyDenied,
+			GateSummary:    "CONTRACT_INVALID",
+			ErrorCodes:     []string{packet.CodeContractInvalid},
 			NextActionType: receipt.NextActionConfirmPolicy,
 		})
 	}
@@ -224,7 +267,13 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 		sectionContext[secID] = text
 	}
 
-	var lastErrCode string
+	var sectionUnits []string
+	for secID := range allowedSet {
+		sectionUnits = append(sectionUnits, secID)
+	}
+	sort.Strings(sectionUnits)
+
+	var lastErrCodes []string
 	turnsUsed := 0
 	for turn := 1; turn <= maxTurns; turn++ {
 		turnsUsed = turn
@@ -234,13 +283,20 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 			"allowed_sections": req.AllowedSections,
 			"max_output_chars": maxOutput,
 			"sections":         sectionContext,
-			"previous_error":   lastErrCode,
+			"acceptance_contract": map[string]any{
+				"must_change": req.MustChange,
+				"must_not":    req.MustNot,
+				"invariants":  req.Invariants,
+			},
+			"previous_error_codes": lastErrCodes,
 		})
 		resp, callErr := k.llm.Complete(ctx, llm.CompletionRequest{
-			Pool: req.Pool,
+			Pool:     req.Pool,
+			TraceTag: fmt.Sprintf("%s/turn-%d", taskID, turn),
 			SystemPrompt: "You are a bounded document editor inside an asset kernel. " +
 				"Return ONLY JSON matching {\"patches\":[{\"section_id\":\"...\",\"mode\":\"replace|append\",\"content\":\"...\"}]}. " +
-				"Touch ONLY allowed_sections and obey max_output_chars.",
+				"Touch ONLY allowed_sections and obey max_output_chars. Satisfy acceptance_contract: change every must_change section, " +
+				"never add lines matching must_not, and keep invariant counts (key numbers, links) unchanged.",
 			UserPrompt: string(promptPayload),
 		})
 		if callErr != nil {
@@ -261,7 +317,7 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 
 		plan, parseErr := decodeDocPlan(resp.Content)
 		if parseErr != nil || len(plan.Patches) == 0 {
-			lastErrCode = "DOC_PLAN_INVALID_JSON"
+			lastErrCodes = []string{"DOC_PLAN_INVALID_JSON"}
 			continue
 		}
 
@@ -290,7 +346,44 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 			})
 		}
 		if budgetViolation {
-			lastErrCode = "DOC_OUTPUT_BUDGET_EXCEEDED"
+			lastErrCodes = []string{"DOC_OUTPUT_BUDGET_EXCEEDED"}
+			continue
+		}
+
+		// Acceptance contract is checked on the proposed content before any
+		// write reaches the provider.
+		proposed := map[string]string{}
+		for _, p := range plan.Patches {
+			sec := strings.TrimSpace(p.SectionID)
+			prev, ok := proposed[sec]
+			if !ok {
+				prev = sectionContext[sec]
+			}
+			if p.Mode == "append" {
+				proposed[sec] = prev + "\n" + p.Content
+			} else {
+				proposed[sec] = p.Content
+			}
+		}
+		var changes []packet.Change
+		for _, sec := range sectionUnits {
+			if after, ok := proposed[sec]; ok {
+				changes = append(changes, packet.Change{Path: sec, Before: sectionContext[sec], After: after, BeforeExists: true, AfterExists: true})
+			}
+		}
+		if vs := contract.CheckMustNot(changes); len(vs) > 0 {
+			return finalize(receipt.ControlPlaneReceipt{
+				Status:         receipt.StatusPolicyDenied,
+				GateSummary:    fmt.Sprintf("MUST_NOT_BLOCKED(hits=%d)", len(vs)),
+				ErrorCodes:     violationCodes(vs),
+				Metrics:        receipt.Metrics{Turns: turnsUsed},
+				NextActionType: receipt.NextActionEscalateInnerBrain,
+			})
+		}
+		vs := contract.CheckMustChange(changes)
+		vs = append(vs, contract.CheckInvariants(sectionView{units: sectionUnits, before: sectionContext, after: proposed})...)
+		if len(vs) > 0 {
+			lastErrCodes = violationCodes(vs)
 			continue
 		}
 
@@ -339,7 +432,7 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 	return finalize(receipt.ControlPlaneReceipt{
 		Status:         receipt.StatusBudgetExceeded,
 		GateSummary:    fmt.Sprintf("FAIL(turns=%d/%d)", turnsUsed, maxTurns),
-		ErrorCodes:     []string{receipt.CodeBudgetExceeded, lastErrCode},
+		ErrorCodes:     append([]string{receipt.CodeBudgetExceeded}, lastErrCodes...),
 		Metrics:        receipt.Metrics{Turns: turnsUsed},
 		NextActionType: receipt.NextActionEscalateInnerBrain,
 	})

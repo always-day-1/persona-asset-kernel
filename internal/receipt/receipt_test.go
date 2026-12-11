@@ -8,7 +8,7 @@ import (
 
 func TestRedactValidReceipt(t *testing.T) {
 	in := ControlPlaneReceipt{
-		SchemaVersion: SchemaVersionV1,
+		SchemaVersion: SchemaVersion,
 		TaskID:        "task-001",
 		Domain:        "repo",
 		Status:        StatusOK,
@@ -85,7 +85,7 @@ func TestRedactBlocksCodeDiffBodyAndSecrets(t *testing.T) {
 
 func TestValidateControlPlaneJSONRejectsUnknownFields(t *testing.T) {
 	raw := []byte(`{
-		"schema_version": "ControlPlaneReceipt.v1",
+		"schema_version": "ControlPlaneReceipt.v2",
 		"task_id": "t-1",
 		"domain": "doc",
 		"status": "OK",
@@ -98,5 +98,128 @@ func TestValidateControlPlaneJSONRejectsUnknownFields(t *testing.T) {
 	}`)
 	if err := ValidateControlPlaneJSON(raw); err == nil {
 		t.Fatalf("expected ValidateControlPlaneJSON to reject unknown field raw_body")
+	}
+}
+
+func TestSeverityCountsDerivedOnlyFromDedupedIssues(t *testing.T) {
+	in := ControlPlaneReceipt{
+		TaskID:      "R1-r1",
+		Domain:      "review",
+		Status:      StatusOK,
+		GateSummary: "REVIEW_DONE(issues=3)",
+		Issues: []Issue{
+			{IssueID: "SharedLoadLock", Severity: "P0"},
+			{IssueID: "SharedLoadLock", Severity: "P1"}, // duplicate keeps P0
+			{IssueID: "EditDelete", Severity: "p1"},
+			{IssueID: "bad id with spaces", Severity: "P0"},
+			{IssueID: "X-1", Severity: "CRITICAL"},
+		},
+		NextActionType: NextActionFixGate,
+	}
+	out, violations := RedactForControlPlane(in)
+	if out.SeverityCounts != (SeverityCounts{P0: 1, P1: 1}) || len(out.Issues) != 2 {
+		t.Fatalf("unexpected derived counts %+v issues %+v", out.SeverityCounts, out.Issues)
+	}
+	if len(violations) != 2 || out.Status == StatusOK {
+		t.Fatalf("invalid issues must be reported and block OK: %v %s", violations, out.Status)
+	}
+
+	// Caller-supplied counts that disagree with issues are rejected.
+	in2 := ControlPlaneReceipt{TaskID: "R1", Domain: "review", Status: StatusOK, GateSummary: "REVIEW_DONE(issues=1)",
+		Issues: []Issue{{IssueID: "A", Severity: "P2"}}, SeverityCounts: SeverityCounts{P0: 1}, NextActionType: NextActionNone}
+	if _, v := RedactForControlPlane(in2); len(v) == 0 {
+		t.Fatalf("estimated severity counts must be rejected")
+	}
+
+	// Headline-style severity tokens in gate_summary are forbidden.
+	for _, s := range []string{"REVIEW_DONE(slices=5,P0=1,P1=5,P2=6)", "DONE(p0:2)"} {
+		out, v := RedactForControlPlane(ControlPlaneReceipt{TaskID: "R1", Domain: "review", Status: StatusOK, GateSummary: s, NextActionType: NextActionNone})
+		if len(v) == 0 || out.GateSummary != "REDACTED_BY_CONTROL_PLANE_GATE" {
+			t.Fatalf("summary %q must be redacted, got %q %v", s, out.GateSummary, v)
+		}
+	}
+}
+
+func TestGateSummaryAndTitleAliasGrammar(t *testing.T) {
+	okSummaries := []string{"PASS(gates=2/2,contract=3)", "REVERTED(oob=1)", "DIFF_LIMIT_EXCEEDED(10/5)", "INVALID_INPUT"}
+	for _, s := range okSummaries {
+		if !ValidGateSummary(s) {
+			t.Errorf("expected valid summary %q", s)
+		}
+	}
+	badSummaries := []string{"pass", "PASS (2/2)", "PASS(the doc says hello)", "PASS(a)(b)", "备份完成"}
+	for _, s := range badSummaries {
+		if ValidGateSummary(s) {
+			t.Errorf("expected invalid summary %q", s)
+		}
+	}
+	base := ControlPlaneReceipt{TaskID: "t", Domain: "doc", Status: StatusOK, GateSummary: "PASS(1/1)", NextActionType: NextActionNone}
+	base.TitleAlias = "D2 eoy gap report"
+	if out, v := RedactForControlPlane(base); len(v) != 0 || out.TitleAlias != "D2 eoy gap report" {
+		t.Fatalf("public alias must pass: %v", v)
+	}
+	for _, title := range []string{"年底缺口报告", "Roadmap: secret launch of " + strings.Repeat("x", 80), "a\nb"} {
+		base.TitleAlias = title
+		out, v := RedactForControlPlane(base)
+		if len(v) == 0 || out.TitleAlias != "" || out.Status == StatusOK {
+			t.Fatalf("title %q must be blocked", title)
+		}
+	}
+}
+
+func TestArtifactURLPolicy(t *testing.T) {
+	good := []string{"https://git.internal.example.com/team/app/pulls/42", "https://docs.example.com/d/AbC_12-x"}
+	for _, u := range good {
+		if !IsSafeArtifactURL(u, Policy{}) {
+			t.Errorf("expected allowed %q", u)
+		}
+	}
+	bad := []string{
+		"http://docs.example.com/d/1",
+		"https://user:pw@example.com/d/1",
+		"https://docs.example.com/d/1?q=secret+roadmap",
+		"https://docs.example.com/d/1?",
+		"https://docs.example.com/d/1#section-body",
+		"https://docs.example.com/d/secret%20roadmap",
+		"https://docs.example.com/d/" + strings.Repeat("a", 70),
+		"https://docs.example.com/a/../b",
+		"ftp://docs.example.com/d/1",
+		"mailto:a@example.com",
+	}
+	for _, u := range bad {
+		if IsSafeArtifactURL(u, Policy{}) {
+			t.Errorf("expected blocked %q", u)
+		}
+	}
+	policy := Policy{AllowedArtifactHosts: []string{"docs.example.com"}}
+	if !IsSafeArtifactURL("https://docs.example.com/d/1", policy) || IsSafeArtifactURL("https://evil.example.net/d/1", policy) {
+		t.Fatalf("host allowlist not enforced")
+	}
+}
+
+func TestValidateRejectsDuplicateKeysAndUnderivedCounts(t *testing.T) {
+	dup := []byte(`{"schema_version":"ControlPlaneReceipt.v2","task_id":"t","task_id":"x","domain":"doc","status":"OK","gate_summary":"PASS(1/1)","error_codes":[],"issues":[],"severity_counts":{"p0":0,"p1":0,"p2":0,"p3":0},"metrics":{"duration_ms":1,"turns":1,"diff_files_count":1},"artifact_urls":[],"next_action_type":"NONE"}`)
+	if err := ValidateControlPlaneJSON(dup); err == nil || !strings.Contains(err.Error(), "duplicate key") {
+		t.Fatalf("expected duplicate key rejection, got %v", err)
+	}
+	counts := []byte(`{"schema_version":"ControlPlaneReceipt.v2","task_id":"t","domain":"review","status":"OK","gate_summary":"REVIEW_DONE(issues=1)","error_codes":[],"issues":[{"issue_id":"A","severity":"P2"}],"severity_counts":{"p0":1,"p1":0,"p2":0,"p3":0},"metrics":{"duration_ms":1,"turns":1,"diff_files_count":0},"artifact_urls":[],"next_action_type":"NONE"}`)
+	if err := ValidateControlPlaneJSON(counts); err == nil {
+		t.Fatalf("expected underived severity_counts rejection")
+	}
+	v1 := []byte(`{"schema_version":"ControlPlaneReceipt.v1","task_id":"t","domain":"doc","status":"OK","gate_summary":"PASS","error_codes":[],"metrics":{"duration_ms":1,"turns":1,"diff_files_count":1},"artifact_urls":[],"next_action_type":"NONE"}`)
+	if err := ValidateControlPlaneJSON(v1); err == nil {
+		t.Fatalf("v1 receipts must be rejected")
+	}
+	built := BuildReviewReceipt(ReviewReceiptRequest{TaskID: "R3-r2", Issues: []Issue{{"P0-1", "P0"}, {"P1-3", "P1"}, {"P0-1", "P0"}}}, Policy{})
+	raw, _ := json.Marshal(built)
+	if err := ValidateControlPlaneJSON(raw); err != nil || built.SeverityCounts.P0 != 1 || built.SeverityCounts.P1 != 1 {
+		t.Fatalf("BuildReviewReceipt: %+v err=%v", built, err)
+	}
+}
+
+func TestNormalizeArtifactURL(t *testing.T) {
+	got := NormalizeArtifactURL("https://u:p@example.com/d/1?from=share#h-2")
+	if got != "https://example.com/d/1" || !IsSafeArtifactURL(got, Policy{}) {
+		t.Fatalf("unexpected normalized url %q", got)
 	}
 }

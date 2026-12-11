@@ -2,8 +2,8 @@
   "manifest_version": 1,
   "id": "asset-kernel",
   "name": "Asset Kernel",
-  "version": "0.1.0",
-  "description": "Generic two-layer asset kernel (0-LLM deterministic primitives + bounded inner-model execution packets) with ControlPlaneReceipt v1 redaction.",
+  "version": "0.2.0",
+  "description": "Generic two-layer asset kernel (0-LLM deterministic primitives + bounded inner-model execution packets under acceptance contracts) with transport-bound caller tiers and ControlPlaneReceipt v2 redaction.",
   "publisher": "always-day-1",
   "homepage": "https://github.com/always-day-1/persona-asset-kernel",
   "tags": [
@@ -23,7 +23,9 @@
         "command": "persona-asset-kernel",
         "env": "PERSONA_ASSET_KERNEL_BIN",
         "args": [
-          "mcp-serve"
+          "mcp-serve",
+          "--stdio-tier",
+          "L1"
         ],
         "requires": [
           "mcp-serve",
@@ -65,7 +67,7 @@
       "control_plane_mode": {
         "type": "boolean",
         "title": "Control Plane Receipt Mode",
-        "description": "When enabled, enforce ControlPlaneReceipt v1 redaction on every packet response and block raw asset slices.",
+        "description": "Enforce ControlPlaneReceipt v2 redaction on every packet response. Raw source slices are never routed on the L1 transport regardless of this flag.",
         "default": true
       }
     }

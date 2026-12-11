@@ -4,14 +4,19 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
@@ -23,6 +28,8 @@ type CompletionRequest struct {
 	SystemPrompt string `json:"system_prompt"`
 	UserPrompt   string `json:"user_prompt"`
 	MaxTokens    int    `json:"max_tokens,omitempty"`
+	// TraceTag binds trace records to a packet run (e.g. "task-1/turn-2").
+	TraceTag string `json:"-"`
 }
 
 // TokenUsage records token counts returned by an inner_llm provider (internal L3 telemetry only).
@@ -40,6 +47,20 @@ type CompletionResponse struct {
 	FinishReason string     `json:"finish_reason,omitempty"`
 	Usage        TokenUsage `json:"usage,omitempty"`
 	DurationMs   int64      `json:"duration_ms,omitempty"`
+	// Audit identifies the upstream exchange for independent reconciliation.
+	Audit CallAudit `json:"-"`
+}
+
+// CallAudit is recorded for every attempt so trace lines can be reconciled
+// with gateway logs: the gateway request id, the upstream response id, and
+// SHA-256 digests of the exact request and response bytes.
+type CallAudit struct {
+	HTTPStatus     int
+	RequestID      string
+	UpstreamID     string
+	RequestSHA256  string
+	ResponseSHA256 string
+	ResponseBytes  int64
 }
 
 // Client invokes ONLY whitelisted inner_llm pools declared in config.
@@ -95,16 +116,30 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 	)
 	const maxAttempts = 3
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		attemptStart := time.Now()
+		audit := &CallAudit{}
+		ctxA := withAudit(callCtx, audit)
 		switch pool.Kind {
 		case "openai_compatible":
-			resp, err = r.callOpenAICompatible(callCtx, poolName, pool, req, maxTokens)
+			resp, err = r.callOpenAICompatible(ctxA, poolName, pool, req, maxTokens)
 		case "anthropic_messages":
-			resp, err = r.callAnthropicMessages(callCtx, poolName, pool, req, maxTokens)
+			resp, err = r.callAnthropicMessages(ctxA, poolName, pool, req, maxTokens)
 		case "command":
-			resp, err = r.callCommand(callCtx, poolName, pool, req, maxTokens)
+			resp, err = r.callCommand(ctxA, poolName, pool, req, maxTokens)
 		default:
 			return CompletionResponse{}, fmt.Errorf("unsupported inner_llm pool kind %q", pool.Kind)
 		}
+		resp.Audit = *audit
+		recordLLMTrace(traceRecord{
+			tag:      req.TraceTag,
+			attempt:  attempt,
+			pool:     poolName,
+			model:    pool.Model,
+			kind:     pool.Kind,
+			duration: time.Since(attemptStart),
+			resp:     resp,
+			err:      err,
+		})
 		if err == nil || !isTransientLLMError(err) || attempt == maxAttempts {
 			break
 		}
@@ -117,7 +152,6 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 		}
 	}
 	resp.DurationMs = time.Since(start).Milliseconds()
-	recordLLMTrace(poolName, pool.Model, pool.Kind, resp, err)
 	return resp, err
 }
 
@@ -134,30 +168,122 @@ func isTransientLLMError(err error) bool {
 	return false
 }
 
-func recordLLMTrace(poolName, model, kind string, resp CompletionResponse, callErr error) {
+type auditKey struct{}
+
+func withAudit(ctx context.Context, a *CallAudit) context.Context {
+	return context.WithValue(ctx, auditKey{}, a)
+}
+
+func auditFrom(ctx context.Context) *CallAudit {
+	if a, ok := ctx.Value(auditKey{}).(*CallAudit); ok {
+		return a
+	}
+	return &CallAudit{}
+}
+
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// hashingBody tees the response body into a SHA-256 digest as it is read.
+type hashingBody struct {
+	r io.Reader
+	h hash.Hash
+	n int64
+}
+
+func newHashingBody(r io.Reader) *hashingBody {
+	hb := &hashingBody{h: sha256.New()}
+	hb.r = io.TeeReader(r, hb)
+	return hb
+}
+
+func (hb *hashingBody) Write(p []byte) (int, error) {
+	hb.n += int64(len(p))
+	return hb.h.Write(p)
+}
+
+func (hb *hashingBody) Read(p []byte) (int, error) { return hb.r.Read(p) }
+
+func (hb *hashingBody) finish(a *CallAudit) {
+	a.ResponseSHA256 = hex.EncodeToString(hb.h.Sum(nil))
+	a.ResponseBytes = hb.n
+}
+
+// captureHTTP records request id headers and status for the attempt.
+func captureHTTP(a *CallAudit, resp *http.Response) {
+	a.HTTPStatus = resp.StatusCode
+	for _, h := range []string{"x-request-id", "request-id", "x-amzn-requestid", "x-trace-id"} {
+		if v := strings.TrimSpace(resp.Header.Get(h)); v != "" {
+			a.RequestID = v
+			break
+		}
+	}
+}
+
+type traceRecord struct {
+	tag      string
+	attempt  int
+	pool     string
+	model    string
+	kind     string
+	duration time.Duration
+	resp     CompletionResponse
+	err      error
+}
+
+var upstreamIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+
+// recordLLMTrace appends one audit line per attempt to
+// $ASSET_KERNEL_LLM_TRACE_FILE. Every line carries an RFC3339 timestamp, the
+// gateway request id (x-request-id), the upstream response id, and SHA-256
+// digests of the request and response bytes. Prompts and completions are
+// never written.
+func recordLLMTrace(t traceRecord) {
 	tracePath := strings.TrimSpace(os.Getenv("ASSET_KERNEL_LLM_TRACE_FILE"))
 	if tracePath == "" {
 		return
 	}
+	a := t.resp.Audit
+	reqID := a.RequestID
+	if !upstreamIDPattern.MatchString(reqID) {
+		reqID = ""
+	}
+	upID := a.UpstreamID
+	if !upstreamIDPattern.MatchString(upID) {
+		upID = ""
+	}
 	rec := map[string]any{
 		"ts":                time.Now().UTC().Format(time.RFC3339Nano),
-		"pool":              poolName,
-		"model":             model,
-		"kind":              kind,
-		"duration_ms":       resp.DurationMs,
-		"finish_reason":     resp.FinishReason,
-		"prompt_tokens":     resp.Usage.PromptTokens,
-		"completion_tokens": resp.Usage.CompletionTokens,
-		"total_tokens":      resp.Usage.TotalTokens,
-		"content_chars":     len(resp.Content),
+		"trace_tag":         t.tag,
+		"attempt":           t.attempt,
+		"pool":              t.pool,
+		"model":             t.model,
+		"kind":              t.kind,
+		"http_status":       a.HTTPStatus,
+		"request_id":        reqID,
+		"upstream_id":       upID,
+		"request_sha256":    a.RequestSHA256,
+		"response_sha256":   a.ResponseSHA256,
+		"response_bytes":    a.ResponseBytes,
+		"duration_ms":       t.duration.Milliseconds(),
+		"finish_reason":     t.resp.FinishReason,
+		"prompt_tokens":     t.resp.Usage.PromptTokens,
+		"completion_tokens": t.resp.Usage.CompletionTokens,
+		"total_tokens":      t.resp.Usage.TotalTokens,
+		"content_chars":     len(t.resp.Content),
+		"content_sha256":    sha256Hex([]byte(t.resp.Content)),
 	}
-	if callErr != nil {
-		rec["error"] = callErr.Error()
+	if t.err != nil {
+		rec["error"] = t.err.Error()
 	}
 	line, err := json.Marshal(rec)
 	if err != nil {
 		return
 	}
+	traceMu.Lock()
+	defer traceMu.Unlock()
 	f, err := os.OpenFile(tracePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return
@@ -165,6 +291,8 @@ func recordLLMTrace(poolName, model, kind string, resp CompletionResponse, callE
 	defer f.Close()
 	_, _ = f.Write(append(line, '\n'))
 }
+
+var traceMu sync.Mutex
 
 func (r *Router) callOpenAICompatible(ctx context.Context, poolName string, pool config.LLMPoolConfig, req CompletionRequest, maxTokens int) (CompletionResponse, error) {
 	if strings.TrimSpace(pool.Endpoint) == "" {
@@ -184,6 +312,8 @@ func (r *Router) callOpenAICompatible(ctx context.Context, poolName string, pool
 	if err != nil {
 		return CompletionResponse{}, err
 	}
+	audit := auditFrom(ctx)
+	audit.RequestSHA256 = sha256Hex(payload)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, pool.Endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return CompletionResponse{}, err
@@ -200,26 +330,30 @@ func (r *Router) callOpenAICompatible(ctx context.Context, poolName string, pool
 		return CompletionResponse{}, fmt.Errorf("inner_llm http call failed: %w", err)
 	}
 	defer resp.Body.Close()
+	captureHTTP(audit, resp)
+	body := newHashingBody(resp.Body)
+	defer body.finish(audit)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		_, _ = io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_, _ = io.ReadAll(io.LimitReader(body, 4096))
 		return CompletionResponse{}, fmt.Errorf("inner_llm http status %d", resp.StatusCode)
 	}
 
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	if strings.Contains(ct, "text/event-stream") {
-		return parseOpenAISSE(resp.Body, poolName, pool.Model)
+		return parseOpenAISSE(body, poolName, pool.Model, audit)
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	raw, err := io.ReadAll(io.LimitReader(body, 4<<20))
 	if err != nil {
 		return CompletionResponse{}, err
 	}
 	if bytes.HasPrefix(bytes.TrimSpace(raw), []byte("data:")) {
-		return parseOpenAISSE(bytes.NewReader(raw), poolName, pool.Model)
+		return parseOpenAISSE(bytes.NewReader(raw), poolName, pool.Model, audit)
 	}
 
 	var parsed struct {
+		ID      string `json:"id"`
 		Choices []struct {
 			FinishReason string `json:"finish_reason"`
 			Message      struct {
@@ -235,6 +369,7 @@ func (r *Router) callOpenAICompatible(ctx context.Context, poolName string, pool
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return CompletionResponse{}, fmt.Errorf("decode inner_llm response: %w", err)
 	}
+	audit.UpstreamID = parsed.ID
 	if len(parsed.Choices) == 0 {
 		return CompletionResponse{}, errors.New("inner_llm returned zero choices")
 	}
@@ -251,7 +386,7 @@ func (r *Router) callOpenAICompatible(ctx context.Context, poolName string, pool
 	}, nil
 }
 
-func parseOpenAISSE(r io.Reader, poolName, model string) (CompletionResponse, error) {
+func parseOpenAISSE(r io.Reader, poolName, model string, audit *CallAudit) (CompletionResponse, error) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	var content strings.Builder
@@ -268,6 +403,7 @@ func parseOpenAISSE(r io.Reader, poolName, model string) (CompletionResponse, er
 			continue
 		}
 		var ev struct {
+			ID      string `json:"id"`
 			Choices []struct {
 				FinishReason string `json:"finish_reason"`
 				Delta        struct {
@@ -284,6 +420,9 @@ func parseOpenAISSE(r io.Reader, poolName, model string) (CompletionResponse, er
 			continue
 		}
 		chunks++
+		if audit.UpstreamID == "" && ev.ID != "" {
+			audit.UpstreamID = ev.ID
+		}
 		if ev.Usage != nil && ev.Usage.TotalTokens > 0 {
 			usage = TokenUsage{
 				PromptTokens:     ev.Usage.PromptTokens,
@@ -332,6 +471,8 @@ func (r *Router) callAnthropicMessages(ctx context.Context, poolName string, poo
 	if err != nil {
 		return CompletionResponse{}, err
 	}
+	audit := auditFrom(ctx)
+	audit.RequestSHA256 = sha256Hex(payload)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, pool.Endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return CompletionResponse{}, err
@@ -349,27 +490,31 @@ func (r *Router) callAnthropicMessages(ctx context.Context, poolName string, poo
 		return CompletionResponse{}, fmt.Errorf("inner_llm http call failed: %w", err)
 	}
 	defer resp.Body.Close()
+	captureHTTP(audit, resp)
+	body := newHashingBody(resp.Body)
+	defer body.finish(audit)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		_, _ = io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_, _ = io.ReadAll(io.LimitReader(body, 4096))
 		return CompletionResponse{}, fmt.Errorf("inner_llm http status %d", resp.StatusCode)
 	}
 
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	if strings.Contains(ct, "text/event-stream") {
-		return parseAnthropicSSE(resp.Body, poolName, pool.Model)
+		return parseAnthropicSSE(body, poolName, pool.Model, audit)
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	raw, err := io.ReadAll(io.LimitReader(body, 4<<20))
 	if err != nil {
 		return CompletionResponse{}, err
 	}
 	trimmed := bytes.TrimSpace(raw)
 	if bytes.HasPrefix(trimmed, []byte("event:")) || bytes.HasPrefix(trimmed, []byte("data:")) {
-		return parseAnthropicSSE(bytes.NewReader(raw), poolName, pool.Model)
+		return parseAnthropicSSE(bytes.NewReader(raw), poolName, pool.Model, audit)
 	}
 
 	var parsed struct {
+		ID         string `json:"id"`
 		StopReason string `json:"stop_reason"`
 		Content    []struct {
 			Type string `json:"type"`
@@ -383,6 +528,7 @@ func (r *Router) callAnthropicMessages(ctx context.Context, poolName string, poo
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return CompletionResponse{}, fmt.Errorf("decode inner_llm anthropic response: %w", err)
 	}
+	audit.UpstreamID = parsed.ID
 	var sb strings.Builder
 	for _, blk := range parsed.Content {
 		if blk.Type == "text" || blk.Type == "" {
@@ -405,7 +551,7 @@ func (r *Router) callAnthropicMessages(ctx context.Context, poolName string, poo
 	}, nil
 }
 
-func parseAnthropicSSE(r io.Reader, poolName, model string) (CompletionResponse, error) {
+func parseAnthropicSSE(r io.Reader, poolName, model string, audit *CallAudit) (CompletionResponse, error) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	var content strings.Builder
@@ -422,12 +568,13 @@ func parseAnthropicSSE(r io.Reader, poolName, model string) (CompletionResponse,
 			continue
 		}
 		var ev struct {
-			Type    string `json:"type"`
-			Error   *struct {
+			Type  string `json:"type"`
+			Error *struct {
 				Type    string `json:"type"`
 				Message string `json:"message"`
 			} `json:"error"`
 			Message *struct {
+				ID    string `json:"id"`
 				Usage *struct {
 					InputTokens  int `json:"input_tokens"`
 					OutputTokens int `json:"output_tokens"`
@@ -454,6 +601,9 @@ func parseAnthropicSSE(r io.Reader, poolName, model string) (CompletionResponse,
 			}
 			return CompletionResponse{}, errors.New("inner_llm anthropic sse error")
 		case "message_start":
+			if ev.Message != nil && ev.Message.ID != "" {
+				audit.UpstreamID = ev.Message.ID
+			}
 			if ev.Message != nil && ev.Message.Usage != nil {
 				if ev.Message.Usage.InputTokens > 0 {
 					inputToks = ev.Message.Usage.InputTokens
@@ -514,19 +664,26 @@ func (r *Router) callCommand(ctx context.Context, poolName string, pool config.L
 	if err != nil {
 		return CompletionResponse{}, err
 	}
+	audit := auditFrom(ctx)
+	audit.RequestSHA256 = sha256Hex(inBytes)
 	cmd.Stdin = bytes.NewReader(inBytes)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return CompletionResponse{}, fmt.Errorf("inner_llm command failed: %w", err)
+	runErr := cmd.Run()
+	audit.ResponseSHA256 = sha256Hex(stdout.Bytes())
+	audit.ResponseBytes = int64(stdout.Len())
+	if runErr != nil {
+		return CompletionResponse{}, fmt.Errorf("inner_llm command failed: %w", runErr)
 	}
 	var out struct {
+		ID      string `json:"id"`
 		Content string `json:"content"`
 	}
 	if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
 		return CompletionResponse{}, fmt.Errorf("decode inner_llm command output: %w", err)
 	}
+	audit.UpstreamID = out.ID
 	return CompletionResponse{
 		Pool:    poolName,
 		Model:   pool.Model,
