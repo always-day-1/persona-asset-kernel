@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -244,12 +245,19 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 	var prevErrorCodes []string
 	var lastGateSummary string
 	var lastGateExcerpt string
+	var executedTraceTags []string
 	turnsUsed := 0
 	diffFilesCount := 0
+	baseCtxAudit, _ := llm.TraceAuditFromContext(ctx)
 
 	for turn := 1; turn <= maxTurns; turn++ {
 		turnsUsed = turn
-		fileContext := loadAllowedFileContext(root, allowedNorm, req.Intent+" "+req.SpecRef, 24576, 114688)
+		fileContext, sliceAudit := loadAllowedFileContextWithAudit(root, allowedNorm, req.Intent+" "+req.SpecRef, 24576, 114688)
+		if baseCtxAudit.ArtifactSHA256 != "" {
+			sliceAudit.ArtifactSHA256 = baseCtxAudit.ArtifactSHA256
+		}
+		traceTag := fmt.Sprintf("%s/turn-%d", taskID, turn)
+		turnCtx := llm.WithTraceAudit(ctx, sliceAudit)
 		promptPayload, _ := json.Marshal(map[string]any{
 			"intent":               req.Intent,
 			"spec_ref":             req.SpecRef,
@@ -261,9 +269,10 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 			"turn":                 turn,
 			"max_turns":            maxTurns,
 		})
-		resp, callErr := k.llm.Complete(ctx, llm.CompletionRequest{
-			Pool:     req.Pool,
-			TraceTag: fmt.Sprintf("%s/turn-%d", taskID, turn),
+		resp, callErr := k.llm.Complete(turnCtx, llm.CompletionRequest{
+			Pool:       req.Pool,
+			TraceTag:   traceTag,
+			TraceAudit: &sliceAudit,
 			SystemPrompt: "You are a bounded code executor inside an asset kernel. " +
 				"Return ONLY JSON matching {\"edits\":[{\"path\":\"rel/path\",\"content\":\"full file content\"}]} " +
 				"OR targeted search-replace {\"edits\":[{\"path\":\"rel/path\",\"replacements\":[{\"old\":\"exact old text\",\"new\":\"new text\"}]}]}. " +
@@ -286,6 +295,7 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 				NextActionType: receipt.NextActionConfirmPolicy,
 			})
 		}
+		executedTraceTags = append(executedTraceTags, traceTag)
 
 		plan, parseErr := decodeRepoPlan(resp.Content)
 		if parseErr != nil {
@@ -480,6 +490,9 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 		}
 
 		if passedGates == len(gates) && len(contractViolations) == 0 {
+			if artSHA := computeRepoArtifactSHA256(changes); artSHA != "" {
+				_ = llm.BindTraceArtifacts(executedTraceTags, artSHA)
+			}
 			return finalize(receipt.ControlPlaneReceipt{
 				Status:         receipt.StatusOK,
 				GateSummary:    fmt.Sprintf("PASS(gates=%d/%d,contract=%d)", passedGates, len(gates), contractItemCount(req.Contract)),
@@ -513,14 +526,19 @@ func contractItemCount(c packet.Contract) int {
 	return len(c.MustChange) + len(c.MustNot) + len(c.Invariants)
 }
 
-func loadAllowedFileContext(worktree string, allowed []string, hint string, perFileCap, totalCap int) map[string]string {
+func loadAllowedFileContextWithAudit(worktree string, allowed []string, hint string, perFileCap, totalCap int) (map[string]string, llm.TraceAudit) {
 	ctxMap := map[string]string{}
 	used := 0
 	keywords := extractHintKeywords(hint)
+	seen := map[string]bool{}
+	var entries []llm.SliceAuditEntry
+	extraTruncated := false
+
 	for _, rel := range allowed {
-		if used >= totalCap {
-			break
+		if seen[rel] {
+			continue
 		}
+		seen[rel] = true
 		full, err := safeJoin(worktree, rel)
 		if err != nil {
 			continue
@@ -529,25 +547,90 @@ func loadAllowedFileContext(worktree string, allowed []string, hint string, perF
 		if err != nil || st.IsDir() {
 			continue
 		}
+		if used >= totalCap {
+			extraTruncated = true
+			continue
+		}
 		data, err := os.ReadFile(full)
 		if err != nil {
 			continue
 		}
-		text := string(data)
+		origText := string(data)
+		origLines := countTextLines(origText)
+		text := origText
+		mode := "full"
+		truncated := false
 		if len(text) > perFileCap {
 			text = extractRelevantWindows(text, keywords, perFileCap)
+			mode = "window"
+			truncated = true
 		}
 		if used+len(text) > totalCap {
 			rem := totalCap - used
 			if rem <= 0 {
-				break
+				extraTruncated = true
+				continue
 			}
 			text = text[:rem]
+			if mode == "full" {
+				mode = "budget_truncated"
+			}
+			truncated = true
 		}
 		ctxMap[rel] = text
 		used += len(text)
+		startLine := 0
+		endLine := 0
+		if origLines > 0 {
+			startLine = 1
+			endLine = origLines
+		}
+		entries = append(entries, llm.SliceAuditEntry{
+			Path:        rel,
+			Mode:        mode,
+			StartLine:   startLine,
+			EndLine:     endLine,
+			Truncated:   truncated,
+			SliceSHA256: llm.SHA256Hex([]byte(text)),
+		})
 	}
-	return ctxMap
+	return ctxMap, llm.BuildSliceAudit(entries, extraTruncated)
+}
+
+func countTextLines(s string) int {
+	if s == "" {
+		return 0
+	}
+	norm := strings.ReplaceAll(s, "\r\n", "\n")
+	return len(strings.Split(strings.TrimSuffix(norm, "\n"), "\n"))
+}
+
+// computeRepoArtifactSHA256 produces a deterministic SHA-256 over the final
+// accepted worktree changes without recording any source text.
+func computeRepoArtifactSHA256(changes []packet.Change) string {
+	type fileDigest struct {
+		Path        string `json:"path"`
+		AfterExists bool   `json:"after_exists"`
+		AfterSHA256 string `json:"after_sha256"`
+	}
+	items := make([]fileDigest, 0, len(changes))
+	for _, ch := range changes {
+		digest := ""
+		if ch.AfterExists {
+			digest = llm.SHA256Hex([]byte(ch.After))
+		}
+		items = append(items, fileDigest{
+			Path:        ch.Path,
+			AfterExists: ch.AfterExists,
+			AfterSHA256: digest,
+		})
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].Path < items[j].Path })
+	raw, err := json.Marshal(items)
+	if err != nil {
+		return ""
+	}
+	return llm.SHA256Hex(raw)
 }
 
 var hintTokenRe = regexp.MustCompile(`[A-Za-z][A-Za-z0-9_/-]{2,}|[A-Z]{2,}-[0-9]+`)

@@ -1,9 +1,14 @@
 package dockernel
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -206,5 +211,91 @@ func TestDocExecPacketAcceptanceContract(t *testing.T) {
 	raw, _ := json.Marshal(r)
 	if err := receipt.ValidateControlPlaneJSON(raw); err != nil {
 		t.Fatalf("receipt invalid: %v", err)
+	}
+}
+
+func TestDocExecPacketTraceAuditNotApplicableAndArtifactBinding(t *testing.T) {
+	reply := `{"patches":[{"section_id":"sec_summary","mode":"replace","content":"Audited doc summary."}]}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("x-request-id", "gw-doc-audit")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "msg_doc_audit",
+			"choices": []map[string]any{
+				{"finish_reason": "stop", "message": map[string]any{"content": reply}},
+			},
+			"usage": map[string]any{"prompt_tokens": 30, "completion_tokens": 10, "total_tokens": 40},
+		})
+	}))
+	defer srv.Close()
+
+	tracePath := filepath.Join(t.TempDir(), "doc_trace.jsonl")
+	t.Setenv("ASSET_KERNEL_LLM_TRACE_FILE", tracePath)
+
+	cfg := config.Default()
+	cfg.InnerLLM = config.InnerLLMConfig{
+		DefaultPool: "doc_pool",
+		Pools: map[string]config.LLMPoolConfig{
+			"doc_pool": {Kind: "openai_compatible", Endpoint: srv.URL, Model: "m-doc", MaxTokens: 256, TimeoutSeconds: 10},
+		},
+	}
+	prov := newTestDocProvider()
+	k := New(cfg, prov, llm.NewRouter(cfg.InnerLLM))
+
+	r1 := k.ExecPacket(context.Background(), DocExecPacketRequest{
+		TaskID:          "doc-audit-ok",
+		DocID:           "doc_100",
+		Intent:          "Update summary",
+		AllowedSections: []string{"sec_summary"},
+		MaxOutputChars:  300,
+	})
+	if r1.Status != receipt.StatusOK {
+		t.Fatalf("expected OK, got %+v", r1)
+	}
+
+	// Blocked by must_not -> trace must record not_applicable with empty artifact_sha256.
+	reply = `{"patches":[{"section_id":"sec_summary","mode":"replace","content":"Leaks credential token."}]}`
+	r2 := k.ExecPacket(context.Background(), DocExecPacketRequest{
+		TaskID:          "doc-audit-deny",
+		DocID:           "doc_100",
+		Intent:          "Update summary",
+		AllowedSections: []string{"sec_summary"},
+		MaxOutputChars:  300,
+		MustNot:         []packet.MustNot{{ID: "no-cred", Pattern: `(?i)credential`}},
+	})
+	if r2.Status != receipt.StatusPolicyDenied {
+		t.Fatalf("expected POLICY_DENIED, got %+v", r2)
+	}
+
+	f, err := os.Open(tracePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var recs []map[string]any
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		var m map[string]any
+		if err := json.Unmarshal(sc.Bytes(), &m); err != nil {
+			t.Fatal(err)
+		}
+		recs = append(recs, m)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("expected 2 trace records, got %d", len(recs))
+	}
+	wantArt := computeDocArtifactSHA256("doc_100", []string{"sec_summary"}, map[string]string{"sec_summary": "Audited doc summary."})
+	if recs[0]["slice_audit"] != llm.SliceAuditNotApplicable ||
+		recs[0]["slice_manifest_sha256"] != "" ||
+		recs[0]["slice_count"].(float64) != 0 ||
+		recs[0]["any_truncated"].(bool) != false ||
+		recs[0]["artifact_sha256"] != wantArt {
+		t.Fatalf("doc ok trace mismatch: %v (want art=%s)", recs[0], wantArt)
+	}
+	if recs[1]["slice_audit"] != llm.SliceAuditNotApplicable ||
+		recs[1]["slice_manifest_sha256"] != "" ||
+		recs[1]["slice_count"].(float64) != 0 ||
+		recs[1]["any_truncated"].(bool) != false ||
+		recs[1]["artifact_sha256"] != "" {
+		t.Fatalf("doc denied trace mismatch: %v", recs[1])
 	}
 }

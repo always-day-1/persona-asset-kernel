@@ -11,12 +11,14 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
 	"github.com/always-day-1/persona-asset-kernel/internal/dockernel"
+	"github.com/always-day-1/persona-asset-kernel/internal/llm"
 	"github.com/always-day-1/persona-asset-kernel/internal/receipt"
 	"github.com/always-day-1/persona-asset-kernel/internal/repokernel"
 	"github.com/always-day-1/persona-asset-kernel/internal/tier"
@@ -90,6 +92,9 @@ type rpcError struct {
 // ServeStdio serves newline-delimited JSON-RPC 2.0 MCP requests over reader/writer.
 // The session tier is chosen by the operator that spawned the process.
 func (s *Server) ServeStdio(ctx context.Context, caller tier.Tier, r io.Reader, w io.Writer) error {
+	if _, ok := ctx.Value(sessionSliceAuditKey{}).(*sessionSliceAudit); !ok {
+		ctx = WithSessionSliceAudit(ctx)
+	}
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
 	enc := json.NewEncoder(w)
@@ -610,7 +615,12 @@ func (s *Server) buildTools() []toolDef {
 				if err := decodeArgs(args, &in); err != nil {
 					return nil, err
 				}
-				return s.repo.Slice(ctx, caller, in)
+				res, err := s.repo.Slice(ctx, caller, in)
+				if err != nil {
+					return nil, err
+				}
+				recordSessionSlice(ctx, res)
+				return res, nil
 			},
 		},
 		{
@@ -681,20 +691,96 @@ func (s *Server) buildTools() []toolDef {
 		{
 			name:  "review_receipt",
 			tiers: domainOnly,
-			spec: spec("review_receipt", "Build a review ControlPlaneReceipt whose P0-P3 counts are derived only from deduplicated structured issues (issue_id + severity enum); free-text titles are not accepted.",
+			spec: spec("review_receipt", "Build a review ControlPlaneReceipt whose P0-P3 counts are derived only from deduplicated structured issues (issue_id + severity enum); free-text titles are not accepted. Optionally binds artifact_sha256 to trace_tags in the LLM trace log.",
 				obj([]string{"task_id", "issues"}, map[string]any{
-					"task_id":       strT,
-					"title_alias":   strT,
-					"issues":        objList,
-					"artifact_urls": strList,
+					"task_id":         strT,
+					"title_alias":     strT,
+					"issues":          objList,
+					"artifact_urls":   strList,
+					"artifact_sha256": strT,
+					"trace_tags":      strList,
 				})),
 			handler: func(ctx context.Context, _ tier.Tier, args json.RawMessage) (any, error) {
-				var in receipt.ReviewReceiptRequest
+				var in reviewReceiptArgs
 				if err := decodeArgs(args, &in); err != nil {
 					return nil, err
 				}
-				return receipt.BuildReviewReceipt(in, s.receiptPolicy()), nil
+				if err := bindReviewReceiptTrace(in); err != nil {
+					return nil, err
+				}
+				return receipt.BuildReviewReceipt(in.ReviewReceiptRequest, s.receiptPolicy()), nil
 			},
 		},
 	}
+}
+
+var traceTagPattern = regexp.MustCompile(`^[A-Za-z0-9._:/-]{1,128}$`)
+
+type reviewReceiptArgs struct {
+	receipt.ReviewReceiptRequest
+	ArtifactSHA256 string   `json:"artifact_sha256,omitempty"`
+	TraceTags      []string `json:"trace_tags,omitempty"`
+}
+
+func bindReviewReceiptTrace(in reviewReceiptArgs) error {
+	art := strings.TrimSpace(in.ArtifactSHA256)
+	hasArt := art != ""
+	hasTags := len(in.TraceTags) > 0
+	if !hasArt && !hasTags {
+		return nil
+	}
+	if hasArt != hasTags {
+		return errors.New("invalid_arguments: artifact_sha256 and trace_tags must be provided together")
+	}
+	if !llm.ValidSHA256Hex(art) {
+		return errors.New("invalid_arguments: artifact_sha256 must be a 64-character hex SHA-256 digest")
+	}
+	if len(in.TraceTags) > 64 {
+		return errors.New("invalid_arguments: trace_tags exceeds max 64 entries")
+	}
+	for _, tag := range in.TraceTags {
+		if !traceTagPattern.MatchString(strings.TrimSpace(tag)) {
+			return fmt.Errorf("invalid_arguments: invalid trace_tag %q", tag)
+		}
+	}
+	return llm.BindTraceArtifacts(in.TraceTags, art)
+}
+
+type sessionSliceAuditKey struct{}
+
+type sessionSliceAudit struct {
+	mu           sync.Mutex
+	entries      []llm.SliceAuditEntry
+	anyTruncated bool
+}
+
+// WithSessionSliceAudit attaches a concurrency-safe L2 slice audit collector to ctx.
+func WithSessionSliceAudit(ctx context.Context) context.Context {
+	return context.WithValue(ctx, sessionSliceAuditKey{}, &sessionSliceAudit{})
+}
+
+func recordSessionSlice(ctx context.Context, res repokernel.SliceResult) {
+	sa, ok := ctx.Value(sessionSliceAuditKey{}).(*sessionSliceAudit)
+	if !ok || sa == nil {
+		return
+	}
+	entries, tr := res.AuditEntries()
+	sa.mu.Lock()
+	defer sa.mu.Unlock()
+	sa.entries = append(sa.entries, entries...)
+	if tr {
+		sa.anyTruncated = true
+	}
+}
+
+// SessionSliceAudit returns the normalized llm.TraceAudit aggregated from all
+// repo_slice calls made in the current L2 MCP session.
+func SessionSliceAudit(ctx context.Context) llm.TraceAudit {
+	sa, ok := ctx.Value(sessionSliceAuditKey{}).(*sessionSliceAudit)
+	if !ok || sa == nil {
+		return llm.NotApplicableSliceAudit()
+	}
+	sa.mu.Lock()
+	defer sa.mu.Unlock()
+	return llm.BuildSliceAudit(sa.entries, sa.anyTruncated)
 }

@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/always-day-1/persona-asset-kernel/internal/llm"
 	"github.com/always-day-1/persona-asset-kernel/internal/tier"
 )
 
@@ -72,6 +73,55 @@ type SliceResult struct {
 	Content       string          `json:"content"`
 	Candidates    []SliceLocation `json:"candidates,omitempty"`
 	Callers       []SliceResult   `json:"callers,omitempty"`
+}
+
+// AuditEntries converts a SliceResult (including callers fan-out) into
+// metadata-only SliceAuditEntry items without source text. The second return
+// value reports whether the aggregate itself was truncated.
+func (r SliceResult) AuditEntries() ([]llm.SliceAuditEntry, bool) {
+	if r.Mode == SliceModeCallers {
+		if len(r.Callers) == 0 {
+			return nil, r.Truncated
+		}
+		out := make([]llm.SliceAuditEntry, 0, len(r.Callers))
+		for _, c := range r.Callers {
+			out = append(out, llm.SliceAuditEntry{
+				Path:        c.ResolvedPath,
+				Mode:        c.Mode,
+				StartLine:   c.StartLine,
+				EndLine:     c.EndLine,
+				Truncated:   c.Truncated,
+				SliceSHA256: c.SliceSHA256,
+			})
+		}
+		return out, r.Truncated
+	}
+	if strings.TrimSpace(r.ResolvedPath) == "" || strings.TrimSpace(r.SliceSHA256) == "" {
+		return nil, r.Truncated
+	}
+	return []llm.SliceAuditEntry{{
+		Path:        r.ResolvedPath,
+		Mode:        r.Mode,
+		StartLine:   r.StartLine,
+		EndLine:     r.EndLine,
+		Truncated:   r.Truncated,
+		SliceSHA256: r.SliceSHA256,
+	}}, r.Truncated
+}
+
+// SliceAuditFromResults aggregates one or more SliceResult values into a
+// normalized llm.TraceAudit suitable for context propagation.
+func SliceAuditFromResults(results ...SliceResult) llm.TraceAudit {
+	var entries []llm.SliceAuditEntry
+	extraTrunc := false
+	for _, r := range results {
+		es, tr := r.AuditEntries()
+		entries = append(entries, es...)
+		if tr {
+			extraTrunc = true
+		}
+	}
+	return llm.BuildSliceAudit(entries, extraTrunc)
 }
 
 type sourceFile struct {

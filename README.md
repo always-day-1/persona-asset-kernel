@@ -127,7 +127,7 @@ Every slice reports `resolved_path`, `start_line`, `end_line`, `truncated`, `nex
 
 ## Inner-Model Audit Trace
 
-Set `ASSET_KERNEL_LLM_TRACE_FILE=/path/llm_trace.jsonl` to append one line per inner-model **attempt** with `ts` (RFC3339), `trace_tag` (`task_id/turn-N`), `attempt`, `pool`, `model`, `http_status`, `request_id` (gateway `x-request-id`), `upstream_id` (response `id`), `request_sha256`, `response_sha256` (exact bytes received), token usage and `content_sha256`. Prompts and completions are never written.
+Set `ASSET_KERNEL_LLM_TRACE_FILE=/path/llm_trace.jsonl` to append one line per inner-model **attempt** with `ts` (RFC3339), `trace_tag` (`task_id/turn-N`), `attempt`, `pool`, `model`, `http_status`, `request_id` (gateway `x-request-id`), `upstream_id` (response `id`), `request_sha256`, `response_sha256` (exact bytes received), token usage, `content_sha256`, and per-call slice/artifact audit fields: `slice_audit` (`"attached"` or `"not_applicable"`), `slice_manifest_sha256`, `slice_count`, `any_truncated`, and `artifact_sha256` (bound automatically on accepted `repo_exec_packet` / `doc_exec_packet` runs, or via `review_receipt` `artifact_sha256` + `trace_tags`). Prompts, source slices, and completions are never written.
 
 ## Build, Install & Verify
 

@@ -274,9 +274,17 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 	sort.Strings(sectionUnits)
 
 	var lastErrCodes []string
+	var executedTraceTags []string
 	turnsUsed := 0
+	baseCtxAudit, _ := llm.TraceAuditFromContext(ctx)
 	for turn := 1; turn <= maxTurns; turn++ {
 		turnsUsed = turn
+		docAudit := llm.NotApplicableSliceAudit()
+		if baseCtxAudit.ArtifactSHA256 != "" {
+			docAudit.ArtifactSHA256 = baseCtxAudit.ArtifactSHA256
+		}
+		traceTag := fmt.Sprintf("%s/turn-%d", taskID, turn)
+		turnCtx := llm.WithTraceAudit(ctx, docAudit)
 		promptPayload, _ := json.Marshal(map[string]any{
 			"intent":           req.Intent,
 			"doc_id":           req.DocID,
@@ -290,9 +298,10 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 			},
 			"previous_error_codes": lastErrCodes,
 		})
-		resp, callErr := k.llm.Complete(ctx, llm.CompletionRequest{
-			Pool:     req.Pool,
-			TraceTag: fmt.Sprintf("%s/turn-%d", taskID, turn),
+		resp, callErr := k.llm.Complete(turnCtx, llm.CompletionRequest{
+			Pool:       req.Pool,
+			TraceTag:   traceTag,
+			TraceAudit: &docAudit,
 			SystemPrompt: "You are a bounded document editor inside an asset kernel. " +
 				"Return ONLY JSON matching {\"patches\":[{\"section_id\":\"...\",\"mode\":\"replace|append\",\"content\":\"...\"}]}. " +
 				"Touch ONLY allowed_sections and obey max_output_chars. Satisfy acceptance_contract: change every must_change section, " +
@@ -314,6 +323,7 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 				NextActionType: receipt.NextActionConfirmPolicy,
 			})
 		}
+		executedTraceTags = append(executedTraceTags, traceTag)
 
 		plan, parseErr := decodeDocPlan(resp.Content)
 		if parseErr != nil || len(plan.Patches) == 0 {
@@ -419,6 +429,10 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 			}
 		}
 
+		if artSHA := computeDocArtifactSHA256(req.DocID, sectionUnits, proposed); artSHA != "" {
+			_ = llm.BindTraceArtifacts(executedTraceTags, artSHA)
+		}
+
 		return finalize(receipt.ControlPlaneReceipt{
 			Status:         receipt.StatusOK,
 			GateSummary:    fmt.Sprintf("PASS(sections=%d,chars=%d/%d)", appliedCount, totalChars, maxOutput),
@@ -436,6 +450,34 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 		Metrics:        receipt.Metrics{Turns: turnsUsed},
 		NextActionType: receipt.NextActionEscalateInnerBrain,
 	})
+}
+
+func computeDocArtifactSHA256(docID string, sectionUnits []string, proposed map[string]string) string {
+	type secDigest struct {
+		DocID         string `json:"doc_id"`
+		SectionID     string `json:"section_id"`
+		ContentSHA256 string `json:"content_sha256"`
+	}
+	items := make([]secDigest, 0, len(proposed))
+	for _, sec := range sectionUnits {
+		after, ok := proposed[sec]
+		if !ok {
+			continue
+		}
+		items = append(items, secDigest{
+			DocID:         strings.TrimSpace(docID),
+			SectionID:     sec,
+			ContentSHA256: llm.SHA256Hex([]byte(after)),
+		})
+	}
+	if len(items) == 0 {
+		return ""
+	}
+	raw, err := json.Marshal(items)
+	if err != nil {
+		return ""
+	}
+	return llm.SHA256Hex(raw)
 }
 
 func decodeDocPlan(raw string) (docLLMPlan, error) {

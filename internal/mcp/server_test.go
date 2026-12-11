@@ -7,7 +7,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -440,5 +443,188 @@ func TestStrictDecodeAcceptsContractFields(t *testing.T) {
 	}
 	if err := decodeArgs(json.RawMessage(`{"intent":"x","body":"smuggled"}`), &in); err == nil {
 		t.Fatalf("unknown fields must be rejected")
+	}
+}
+
+func initGitWorktreeForMCP(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	run("init")
+	run("symbolic-ref", "HEAD", "refs/heads/main")
+	run("config", "user.name", "test-user")
+	run("config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/mcpdemo\n\ngo 1.23\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "demo.go"), []byte("package demo\n\nfunc Sum(a, b int) int {\n\treturn a - b\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "demo_test.go"), []byte("package demo\n\nimport \"testing\"\n\nfunc TestSum(t *testing.T) {\n\tif Sum(2, 3) != 5 { t.Fatal(\"bad\") }\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", ".")
+	run("commit", "-m", "init")
+	return dir
+}
+
+func TestMCPTraceAuditEndToEndAcrossDualSockets(t *testing.T) {
+	wt := initGitWorktreeForMCP(t)
+	var mu sync.Mutex
+	reply := ""
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		c := reply
+		mu.Unlock()
+		w.Header().Set("x-request-id", "gw-mcp-e2e")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "msg_mcp_e2e",
+			"choices": []map[string]any{
+				{"finish_reason": "stop", "message": map[string]any{"content": c}},
+			},
+			"usage": map[string]any{"prompt_tokens": 15, "completion_tokens": 5, "total_tokens": 20},
+		})
+	}))
+	defer llmSrv.Close()
+
+	tracePath := filepath.Join(t.TempDir(), "mcp_trace.jsonl")
+	t.Setenv("ASSET_KERNEL_LLM_TRACE_FILE", tracePath)
+
+	cfg := config.Default()
+	cfg.Gates.Presets["go_test"] = "go test ./..."
+	cfg.InnerLLM = config.InnerLLMConfig{
+		DefaultPool: "worker",
+		Pools: map[string]config.LLMPoolConfig{
+			"worker": {Kind: "openai_compatible", Endpoint: llmSrv.URL, Model: "m-mcp", MaxTokens: 256, TimeoutSeconds: 10},
+		},
+	}
+	router := llm.NewRouter(cfg.InnerLLM)
+	srv := NewServer(cfg, dockernel.New(cfg, stubDoc{}, router), repokernel.New(cfg, nil, router))
+
+	l1Path, l2Path, stop := startDualSockets(t, srv)
+	defer stop()
+	l1 := dialSock(t, l1Path)
+	defer l1.conn.Close()
+	l2 := dialSock(t, l2Path)
+	defer l2.conn.Close()
+
+	// 1. L1 doc_exec_packet -> slice_audit="not_applicable" + artifact_sha256 bound.
+	mu.Lock()
+	reply = `{"patches":[{"section_id":"s1","mode":"replace","content":"Refined via MCP."}]}`
+	mu.Unlock()
+	rep, err := l1.tool("doc_exec_packet", map[string]any{
+		"task_id":          "mcp-doc-1",
+		"doc_id":           "d-1",
+		"intent":           "refine",
+		"allowed_sections": []string{"s1"},
+		"max_output_chars": 200,
+	})
+	if err != nil || rep.Error != nil {
+		t.Fatalf("doc_exec_packet failed: %+v err=%v", rep.Error, err)
+	}
+
+	// 2. L1 repo_exec_packet -> slice_audit="attached" + slice_manifest_sha256 + artifact_sha256 bound.
+	mu.Lock()
+	reply = `{"edits":[{"path":"demo.go","replacements":[{"old":"return a - b","new":"return a + b"}]}]}`
+	mu.Unlock()
+	rep, err = l1.tool("repo_exec_packet", map[string]any{
+		"task_id":        "mcp-repo-1",
+		"intent":         "fix Sum",
+		"worktree":       wt,
+		"allowed_paths":  []string{"demo.go"},
+		"required_gates": []string{"go_test"},
+	})
+	if err != nil || rep.Error != nil {
+		t.Fatalf("repo_exec_packet failed: %+v err=%v", rep.Error, err)
+	}
+
+	// 3. L2 session: repo_slice populates SessionSliceAudit; review call uses it; review_receipt binds artifact_sha256.
+	sessCtx := WithSessionSliceAudit(context.Background())
+	sliceMsg := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"repo_slice","arguments":{"worktree":%q,"mode":"symbol","symbol":"Sum"}}}`, wt)
+	if r := srv.HandleMessage(sessCtx, tier.L2, []byte(sliceMsg)); r == nil || r.Error != nil {
+		t.Fatalf("L2 repo_slice HandleMessage failed: %+v", r)
+	}
+	sessAudit := SessionSliceAudit(sessCtx)
+	if sessAudit.SliceAudit != llm.SliceAuditAttached || sessAudit.SliceCount != 1 || sessAudit.AnyTruncated || !llm.ValidSHA256Hex(sessAudit.SliceManifestSHA256) {
+		t.Fatalf("unexpected SessionSliceAudit: %+v", sessAudit)
+	}
+	mu.Lock()
+	reply = "review markdown body"
+	mu.Unlock()
+	if _, err := router.Complete(llm.WithTraceAudit(context.Background(), sessAudit), llm.CompletionRequest{
+		SystemPrompt: "review",
+		UserPrompt:   "check",
+		TraceTag:     "mcp-rev-1/synth",
+	}); err != nil {
+		t.Fatalf("review Complete failed: %v", err)
+	}
+	reviewArtSHA := llm.SHA256Hex([]byte("review markdown body"))
+	rep, err = l2.tool("review_receipt", map[string]any{
+		"task_id":         "mcp-rev-1",
+		"issues":          []map[string]string{{"issue_id": "I-1", "severity": "P1"}},
+		"artifact_sha256": reviewArtSHA,
+		"trace_tags":      []string{"mcp-rev-1/synth"},
+	})
+	if err != nil || rep.Error != nil {
+		t.Fatalf("review_receipt failed: %+v err=%v", rep.Error, err)
+	}
+	var rr struct {
+		IsError           bool            `json:"isError"`
+		StructuredContent json.RawMessage `json:"structuredContent"`
+	}
+	if err := json.Unmarshal(rep.Result, &rr); err != nil || rr.IsError {
+		t.Fatalf("review_receipt returned error: %s", rep.Result)
+	}
+	if err := receipt.ValidateControlPlaneJSON(rr.StructuredContent); err != nil {
+		t.Fatalf("review_receipt output broke ControlPlaneReceipt.v2: %v", err)
+	}
+
+	// Negative checks on review_receipt audit args.
+	for _, badArgs := range []map[string]any{
+		{"task_id": "mcp-rev-bad1", "issues": []any{}, "artifact_sha256": "not-a-hash", "trace_tags": []string{"t1"}},
+		{"task_id": "mcp-rev-bad2", "issues": []any{}, "artifact_sha256": reviewArtSHA},
+		{"task_id": "mcp-rev-bad3", "issues": []any{}, "artifact_sha256": reviewArtSHA, "trace_tags": []string{"bad tag with spaces"}},
+	} {
+		badRep, err := l2.tool("review_receipt", badArgs)
+		if err != nil || !strings.Contains(string(badRep.Result), "invalid_arguments") {
+			t.Fatalf("expected invalid_arguments for %v, got %s err=%v", badArgs, badRep.Result, err)
+		}
+	}
+
+	// Inspect JSONL trace lines written across all three calls.
+	f, err := os.Open(tracePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	byTag := map[string]map[string]any{}
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		var m map[string]any
+		if err := json.Unmarshal(sc.Bytes(), &m); err != nil {
+			t.Fatal(err)
+		}
+		byTag[m["trace_tag"].(string)] = m
+	}
+	if len(byTag) != 3 {
+		t.Fatalf("expected 3 trace records, got %d: %v", len(byTag), byTag)
+	}
+	docRec := byTag["mcp-doc-1/turn-1"]
+	if docRec["slice_audit"] != llm.SliceAuditNotApplicable || docRec["slice_manifest_sha256"] != "" || docRec["slice_count"].(float64) != 0 || docRec["any_truncated"].(bool) || !llm.ValidSHA256Hex(docRec["artifact_sha256"].(string)) {
+		t.Fatalf("mcp doc trace mismatch: %v", docRec)
+	}
+	repoRec := byTag["mcp-repo-1/turn-1"]
+	if repoRec["slice_audit"] != llm.SliceAuditAttached || !llm.ValidSHA256Hex(repoRec["slice_manifest_sha256"].(string)) || repoRec["slice_count"].(float64) != 1 || repoRec["any_truncated"].(bool) || !llm.ValidSHA256Hex(repoRec["artifact_sha256"].(string)) {
+		t.Fatalf("mcp repo trace mismatch: %v", repoRec)
+	}
+	revRec := byTag["mcp-rev-1/synth"]
+	if revRec["slice_audit"] != llm.SliceAuditAttached || revRec["slice_manifest_sha256"] != sessAudit.SliceManifestSHA256 || revRec["slice_count"].(float64) != 1 || revRec["any_truncated"].(bool) || revRec["artifact_sha256"] != reviewArtSHA {
+		t.Fatalf("mcp review trace mismatch: %v", revRec)
 	}
 }

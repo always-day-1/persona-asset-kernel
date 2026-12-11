@@ -30,6 +30,8 @@ type CompletionRequest struct {
 	MaxTokens    int    `json:"max_tokens,omitempty"`
 	// TraceTag binds trace records to a packet run (e.g. "task-1/turn-2").
 	TraceTag string `json:"-"`
+	// TraceAudit binds input slice manifest metadata and artifact digest to trace lines.
+	TraceAudit *TraceAudit `json:"-"`
 }
 
 // TokenUsage records token counts returned by an inner_llm provider (internal L3 telemetry only).
@@ -52,15 +54,21 @@ type CompletionResponse struct {
 }
 
 // CallAudit is recorded for every attempt so trace lines can be reconciled
-// with gateway logs: the gateway request id, the upstream response id, and
-// SHA-256 digests of the exact request and response bytes.
+// with gateway logs: the gateway request id, the upstream response id,
+// SHA-256 digests of the exact request and response bytes, input slice
+// manifest binding, and final artifact digest.
 type CallAudit struct {
-	HTTPStatus     int
-	RequestID      string
-	UpstreamID     string
-	RequestSHA256  string
-	ResponseSHA256 string
-	ResponseBytes  int64
+	HTTPStatus          int
+	RequestID           string
+	UpstreamID          string
+	RequestSHA256       string
+	ResponseSHA256      string
+	ResponseBytes       int64
+	SliceAudit          string
+	SliceManifestSHA256 string
+	SliceCount          int
+	AnyTruncated        bool
+	ArtifactSHA256      string
 }
 
 // Client invokes ONLY whitelisted inner_llm pools declared in config.
@@ -109,6 +117,7 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 		maxTokens = 2048
 	}
 
+	resolvedAudit := ResolveTraceAudit(ctx, req)
 	start := time.Now()
 	var (
 		resp CompletionResponse
@@ -117,7 +126,13 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 	const maxAttempts = 3
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		attemptStart := time.Now()
-		audit := &CallAudit{}
+		audit := &CallAudit{
+			SliceAudit:          resolvedAudit.SliceAudit,
+			SliceManifestSHA256: resolvedAudit.SliceManifestSHA256,
+			SliceCount:          resolvedAudit.SliceCount,
+			AnyTruncated:        resolvedAudit.AnyTruncated,
+			ArtifactSHA256:      resolvedAudit.ArtifactSHA256,
+		}
 		ctxA := withAudit(callCtx, audit)
 		switch pool.Kind {
 		case "openai_compatible":
@@ -254,26 +269,38 @@ func recordLLMTrace(t traceRecord) {
 	if !upstreamIDPattern.MatchString(upID) {
 		upID = ""
 	}
+	normAudit := NormalizeTraceAudit(TraceAudit{
+		SliceAudit:          a.SliceAudit,
+		SliceManifestSHA256: a.SliceManifestSHA256,
+		SliceCount:          a.SliceCount,
+		AnyTruncated:        a.AnyTruncated,
+		ArtifactSHA256:      a.ArtifactSHA256,
+	})
 	rec := map[string]any{
-		"ts":                time.Now().UTC().Format(time.RFC3339Nano),
-		"trace_tag":         t.tag,
-		"attempt":           t.attempt,
-		"pool":              t.pool,
-		"model":             t.model,
-		"kind":              t.kind,
-		"http_status":       a.HTTPStatus,
-		"request_id":        reqID,
-		"upstream_id":       upID,
-		"request_sha256":    a.RequestSHA256,
-		"response_sha256":   a.ResponseSHA256,
-		"response_bytes":    a.ResponseBytes,
-		"duration_ms":       t.duration.Milliseconds(),
-		"finish_reason":     t.resp.FinishReason,
-		"prompt_tokens":     t.resp.Usage.PromptTokens,
-		"completion_tokens": t.resp.Usage.CompletionTokens,
-		"total_tokens":      t.resp.Usage.TotalTokens,
-		"content_chars":     len(t.resp.Content),
-		"content_sha256":    sha256Hex([]byte(t.resp.Content)),
+		"ts":                    time.Now().UTC().Format(time.RFC3339Nano),
+		"trace_tag":             t.tag,
+		"attempt":               t.attempt,
+		"pool":                  t.pool,
+		"model":                 t.model,
+		"kind":                  t.kind,
+		"http_status":           a.HTTPStatus,
+		"request_id":            reqID,
+		"upstream_id":           upID,
+		"request_sha256":        a.RequestSHA256,
+		"response_sha256":       a.ResponseSHA256,
+		"response_bytes":        a.ResponseBytes,
+		"duration_ms":           t.duration.Milliseconds(),
+		"finish_reason":         t.resp.FinishReason,
+		"prompt_tokens":         t.resp.Usage.PromptTokens,
+		"completion_tokens":     t.resp.Usage.CompletionTokens,
+		"total_tokens":          t.resp.Usage.TotalTokens,
+		"content_chars":         len(t.resp.Content),
+		"content_sha256":        sha256Hex([]byte(t.resp.Content)),
+		"slice_audit":           normAudit.SliceAudit,
+		"slice_manifest_sha256": normAudit.SliceManifestSHA256,
+		"slice_count":           normAudit.SliceCount,
+		"any_truncated":         normAudit.AnyTruncated,
+		"artifact_sha256":       normAudit.ArtifactSHA256,
 	}
 	if t.err != nil {
 		rec["error"] = t.err.Error()

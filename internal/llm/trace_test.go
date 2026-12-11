@@ -119,6 +119,209 @@ func TestTraceRecordsAuditFieldsPerAttempt(t *testing.T) {
 	if recs[1]["request_id"] != "gw-req-2" || recs[1]["upstream_id"] != "msg_01Audit" || recs[1]["response_sha256"] != hexSHA([]byte(sse)) || recs[1]["total_tokens"].(float64) != 13 {
 		t.Fatalf("success attempt audit wrong: %v", recs[1])
 	}
+	for i, rec := range recs {
+		if rec["slice_audit"] != SliceAuditNotApplicable || rec["slice_manifest_sha256"] != "" || rec["slice_count"].(float64) != 0 || rec["any_truncated"].(bool) != false || rec["artifact_sha256"] != "" {
+			t.Fatalf("attempt %d missing explicit default slice/artifact audit fields: %v", i+1, rec)
+		}
+	}
+}
+
+func TestTraceAuditContextPropagationAndArtifactBinding(t *testing.T) {
+	var attempts int
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		attempts++
+		n := attempts
+		mu.Unlock()
+		w.Header().Set("x-request-id", "gw-audit-req")
+		if n == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("transient"))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "chatcmpl_audit_1",
+			"choices": []map[string]any{
+				{"finish_reason": "stop", "message": map[string]any{"content": `{"ok":true}`}},
+			},
+			"usage": map[string]any{"prompt_tokens": 11, "completion_tokens": 3, "total_tokens": 14},
+		})
+	}))
+	defer srv.Close()
+
+	tracePath := filepath.Join(t.TempDir(), "llm_trace.jsonl")
+	t.Setenv("ASSET_KERNEL_LLM_TRACE_FILE", tracePath)
+
+	router := NewRouter(config.InnerLLMConfig{
+		DefaultPool: "p",
+		Pools: map[string]config.LLMPoolConfig{
+			"p": {Kind: "openai_compatible", Endpoint: srv.URL, Model: "m-audit", MaxTokens: 64, TimeoutSeconds: 10},
+		},
+	})
+
+	s1 := SliceAuditEntry{Path: "pkg/b.go", Mode: "symbol", StartLine: 10, EndLine: 30, Truncated: false, SliceSHA256: hexSHA([]byte("func B(){}\n"))}
+	s2 := SliceAuditEntry{Path: "pkg/a.go", Mode: "window", StartLine: 1, EndLine: 500, Truncated: true, SliceSHA256: hexSHA([]byte("package a\n"))}
+	// Manifest digest must be order-independent.
+	if ComputeSliceManifestSHA256([]SliceAuditEntry{s1, s2}) != ComputeSliceManifestSHA256([]SliceAuditEntry{s2, s1}) {
+		t.Fatalf("slice manifest sha256 must be order-independent")
+	}
+
+	audit := BuildSliceAudit([]SliceAuditEntry{s1, s2}, false)
+	ctx := WithTraceAudit(context.Background(), audit)
+	resp, err := router.Complete(ctx, CompletionRequest{SystemPrompt: "s", UserPrompt: "u", TraceTag: "review-1/synth"})
+	if err != nil {
+		t.Fatalf("Complete failed: %v", err)
+	}
+	if resp.Audit.SliceAudit != SliceAuditAttached || resp.Audit.SliceCount != 2 || !resp.Audit.AnyTruncated || resp.Audit.SliceManifestSHA256 != audit.SliceManifestSHA256 {
+		t.Fatalf("unexpected CallAudit: %+v", resp.Audit)
+	}
+
+	// Unrelated call without slices must explicitly record not_applicable.
+	if _, err := router.Complete(context.Background(), CompletionRequest{SystemPrompt: "s", UserPrompt: "u", TraceTag: "plan-1/hop1"}); err != nil {
+		t.Fatalf("second Complete failed: %v", err)
+	}
+
+	// Reject malformed artifact digest.
+	if err := BindTraceArtifact("review-1/synth", "not-a-sha256"); err == nil {
+		t.Fatalf("expected invalid artifact_sha256 error")
+	}
+	wantArtifact := hexSHA([]byte("final review output"))
+	if err := BindTraceArtifact("review-1/synth", wantArtifact); err != nil {
+		t.Fatalf("BindTraceArtifact failed: %v", err)
+	}
+
+	recs := readTraceLines(t, tracePath)
+	if len(recs) != 3 {
+		t.Fatalf("expected 3 trace lines (1 failed retry + 2 ok), got %d", len(recs))
+	}
+	// Failed attempt preserves slice audit, keeps empty artifact_sha256.
+	if recs[0]["error"] == nil || recs[0]["slice_audit"] != SliceAuditAttached || recs[0]["artifact_sha256"] != "" {
+		t.Fatalf("failed attempt trace wrong: %v", recs[0])
+	}
+	// Successful retry attempt has both slice audit and bound artifact_sha256.
+	if recs[1]["trace_tag"] != "review-1/synth" ||
+		recs[1]["slice_audit"] != SliceAuditAttached ||
+		recs[1]["slice_manifest_sha256"] != audit.SliceManifestSHA256 ||
+		recs[1]["slice_count"].(float64) != 2 ||
+		recs[1]["any_truncated"].(bool) != true ||
+		recs[1]["artifact_sha256"] != wantArtifact {
+		t.Fatalf("successful attached trace wrong: %v", recs[1])
+	}
+	// Unrelated call stays not_applicable and unbound.
+	if recs[2]["trace_tag"] != "plan-1/hop1" ||
+		recs[2]["slice_audit"] != SliceAuditNotApplicable ||
+		recs[2]["slice_manifest_sha256"] != "" ||
+		recs[2]["slice_count"].(float64) != 0 ||
+		recs[2]["any_truncated"].(bool) != false ||
+		recs[2]["artifact_sha256"] != "" {
+		t.Fatalf("unrelated not_applicable trace wrong: %v", recs[2])
+	}
+}
+
+func TestNormalizeAndResolveTraceAuditEdgeCases(t *testing.T) {
+	// Attached without valid manifest or count must fail closed to not_applicable.
+	got := NormalizeTraceAudit(TraceAudit{
+		SliceAudit:          SliceAuditAttached,
+		SliceManifestSHA256: "bad-hash",
+		SliceCount:          3,
+		AnyTruncated:        true,
+		ArtifactSHA256:      "free text leak",
+	})
+	if got.SliceAudit != SliceAuditNotApplicable || got.SliceManifestSHA256 != "" || got.SliceCount != 0 || got.AnyTruncated || got.ArtifactSHA256 != "" {
+		t.Fatalf("expected fail-closed normalization, got %+v", got)
+	}
+
+	// Request slice audit overrides context slice audit while inheriting context artifact_sha256.
+	art := hexSHA([]byte("artifact"))
+	ctx := WithTraceAudit(context.Background(), TraceAudit{
+		SliceAudit:          SliceAuditAttached,
+		SliceManifestSHA256: hexSHA([]byte("ctx-manifest")),
+		SliceCount:          5,
+		AnyTruncated:        true,
+		ArtifactSHA256:      art,
+	})
+	reqOverride := NotApplicableSliceAudit()
+	resolved := ResolveTraceAudit(ctx, CompletionRequest{TraceAudit: &reqOverride})
+	if resolved.SliceAudit != SliceAuditNotApplicable || resolved.SliceCount != 0 || resolved.AnyTruncated || resolved.ArtifactSHA256 != art {
+		t.Fatalf("unexpected resolved audit: %+v", resolved)
+	}
+}
+
+func TestBindTraceArtifactsConcurrentRace(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("x-request-id", "gw-conc")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":      "up-conc",
+			"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"content": "ok"}}},
+		})
+	}))
+	defer srv.Close()
+
+	tracePath := filepath.Join(t.TempDir(), "llm_trace.jsonl")
+	t.Setenv("ASSET_KERNEL_LLM_TRACE_FILE", tracePath)
+	router := NewRouter(config.InnerLLMConfig{
+		DefaultPool: "p",
+		Pools: map[string]config.LLMPoolConfig{
+			"p": {Kind: "openai_compatible", Endpoint: srv.URL, Model: "m", MaxTokens: 32, TimeoutSeconds: 10},
+		},
+	})
+
+	const workers = 8
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			tag := "conc-task/" + string(rune('a'+idx))
+			if _, err := router.Complete(context.Background(), CompletionRequest{SystemPrompt: "s", UserPrompt: "u", TraceTag: tag}); err != nil {
+				t.Errorf("Complete %s: %v", tag, err)
+				return
+			}
+			if err := BindTraceArtifact(tag, hexSHA([]byte(tag))); err != nil {
+				t.Errorf("BindTraceArtifact %s: %v", tag, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	recs := readTraceLines(t, tracePath)
+	if len(recs) != workers {
+		t.Fatalf("expected %d trace lines, got %d", workers, len(recs))
+	}
+	for _, rec := range recs {
+		tag := rec["trace_tag"].(string)
+		if rec["artifact_sha256"] != hexSHA([]byte(tag)) {
+			t.Fatalf("artifact_sha256 mismatch for %s: %v", tag, rec)
+		}
+	}
+}
+
+func readTraceLines(t *testing.T, path string) []map[string]any {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var recs []map[string]any
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(line), &m); err != nil {
+			t.Fatalf("invalid trace json %q: %v", line, err)
+		}
+		recs = append(recs, m)
+	}
+	if err := sc.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return recs
 }
 
 func mustJSON(v any) []byte {
