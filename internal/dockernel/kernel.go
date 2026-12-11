@@ -15,8 +15,8 @@ import (
 
 const (
 	DefaultMaxDocOutputChars = 4000
-	HardMaxDocOutputChars    = 8000
-	HardMaxDocPatchBytes     = 16384
+	HardMaxDocOutputChars    = 16000
+	HardMaxDocPatchBytes     = 32768
 )
 
 type Kernel struct {
@@ -346,14 +346,35 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 }
 
 func decodeDocPlan(raw string) (docLLMPlan, error) {
-	cleaned := strings.TrimSpace(raw)
-	cleaned = strings.TrimPrefix(cleaned, "```json")
-	cleaned = strings.TrimPrefix(cleaned, "```")
-	cleaned = strings.TrimSuffix(cleaned, "```")
-	cleaned = strings.TrimSpace(cleaned)
+	cleaned := extractJSONPayload(raw)
 	var plan docLLMPlan
 	if err := json.Unmarshal([]byte(cleaned), &plan); err != nil {
 		return docLLMPlan{}, err
 	}
 	return plan, nil
+}
+
+func extractJSONPayload(raw string) string {
+	s := strings.TrimSpace(raw)
+	if idx := strings.Index(s, "```json"); idx >= 0 {
+		sub := s[idx+len("```json"):]
+		if end := strings.Index(sub, "```"); end >= 0 {
+			return strings.TrimSpace(sub[:end])
+		}
+	}
+	if idx := strings.Index(s, "```"); idx >= 0 {
+		sub := s[idx+len("```"):]
+		if end := strings.Index(sub, "```"); end >= 0 {
+			cand := strings.TrimSpace(sub[:end])
+			if strings.HasPrefix(cand, "{") {
+				return cand
+			}
+		}
+	}
+	first := strings.Index(s, "{")
+	last := strings.LastIndex(s, "}")
+	if first >= 0 && last > first {
+		return strings.TrimSpace(s[first : last+1])
+	}
+	return s
 }

@@ -55,3 +55,111 @@ func TestRouterWhitelistAndOpenAICompatible(t *testing.T) {
 		t.Fatalf("expected POLICY_DENIED for non-whitelisted pool")
 	}
 }
+
+func TestRouterAnthropicMessagesAndUsage(t *testing.T) {
+	var gotKey, gotVer string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotKey = r.Header.Get("x-api-key")
+		gotVer = r.Header.Get("anthropic-version")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"stop_reason": "end_turn",
+			"content": []map[string]any{
+				{"type": "text", "text": `{"ok":true}`},
+			},
+			"usage": map[string]any{
+				"input_tokens":  12,
+				"output_tokens": 5,
+			},
+		})
+	}))
+	defer srv.Close()
+
+	t.Setenv("TEST_ANTHROPIC_KEY", "test-secret-ref")
+	router := NewRouter(config.InnerLLMConfig{
+		DefaultPool: "messages_pool",
+		Pools: map[string]config.LLMPoolConfig{
+			"messages_pool": {
+				Kind:           "anthropic_messages",
+				Endpoint:       srv.URL,
+				Model:          "inner-reasoner-v1",
+				APIKeyEnv:      "TEST_ANTHROPIC_KEY",
+				MaxTokens:      512,
+				TimeoutSeconds: 10,
+			},
+		},
+	})
+
+	resp, err := router.Complete(context.Background(), CompletionRequest{
+		SystemPrompt: "sys",
+		UserPrompt:   "usr",
+	})
+	if err != nil {
+		t.Fatalf("Complete failed: %v", err)
+	}
+	if resp.Content != `{"ok":true}` || resp.Usage.TotalTokens != 17 {
+		t.Fatalf("unexpected anthropic response: %+v", resp)
+	}
+	if gotKey != "test-secret-ref" || gotVer != "2023-06-01" {
+		t.Fatalf("unexpected headers: key=%q ver=%q", gotKey, gotVer)
+	}
+}
+
+func TestRouterOpenAICompatibleSSEStreaming(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"ok\\\":\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"true}\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14}}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	router := NewRouter(config.InnerLLMConfig{
+		DefaultPool: "sse_pool",
+		Pools: map[string]config.LLMPoolConfig{
+			"sse_pool": {
+				Kind:           "openai_compatible",
+				Endpoint:       srv.URL,
+				Model:          "inner-stream-v1",
+				MaxTokens:      512,
+				TimeoutSeconds: 10,
+			},
+		},
+	})
+	resp, err := router.Complete(context.Background(), CompletionRequest{SystemPrompt: "s", UserPrompt: "u"})
+	if err != nil {
+		t.Fatalf("SSE Complete failed: %v", err)
+	}
+	if resp.Content != `{"ok":true}` || resp.Usage.TotalTokens != 14 || resp.FinishReason != "stop" {
+		t.Fatalf("unexpected SSE response: %+v", resp)
+	}
+}
+
+func TestRouterAnthropicMessagesSSEStreaming(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":20,\"output_tokens\":0}}}\n\n"))
+		_, _ = w.Write([]byte("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"{\\\"ok\\\":true}\"}}\n\n"))
+		_, _ = w.Write([]byte("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":6}}\n\n"))
+	}))
+	defer srv.Close()
+
+	router := NewRouter(config.InnerLLMConfig{
+		DefaultPool: "anth_sse",
+		Pools: map[string]config.LLMPoolConfig{
+			"anth_sse": {
+				Kind:           "anthropic_messages",
+				Endpoint:       srv.URL,
+				Model:          "inner-reasoner-v1",
+				MaxTokens:      512,
+				TimeoutSeconds: 10,
+			},
+		},
+	})
+	resp, err := router.Complete(context.Background(), CompletionRequest{SystemPrompt: "s", UserPrompt: "u"})
+	if err != nil {
+		t.Fatalf("Anthropic SSE Complete failed: %v", err)
+	}
+	if resp.Content != `{"ok":true}` || resp.Usage.TotalTokens != 26 || resp.FinishReason != "end_turn" {
+		t.Fatalf("unexpected Anthropic SSE response: %+v", resp)
+	}
+}

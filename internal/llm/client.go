@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -24,11 +25,21 @@ type CompletionRequest struct {
 	MaxTokens    int    `json:"max_tokens,omitempty"`
 }
 
+// TokenUsage records token counts returned by an inner_llm provider (internal L3 telemetry only).
+type TokenUsage struct {
+	PromptTokens     int `json:"prompt_tokens,omitempty"`
+	CompletionTokens int `json:"completion_tokens,omitempty"`
+	TotalTokens      int `json:"total_tokens,omitempty"`
+}
+
 // CompletionResponse is returned by an inner_llm pool.
 type CompletionResponse struct {
-	Pool    string `json:"pool"`
-	Model   string `json:"model"`
-	Content string `json:"content"`
+	Pool         string     `json:"pool"`
+	Model        string     `json:"model"`
+	Content      string     `json:"content"`
+	FinishReason string     `json:"finish_reason,omitempty"`
+	Usage        TokenUsage `json:"usage,omitempty"`
+	DurationMs   int64      `json:"duration_ms,omitempty"`
 }
 
 // Client invokes ONLY whitelisted inner_llm pools declared in config.
@@ -77,14 +88,82 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 		maxTokens = 2048
 	}
 
-	switch pool.Kind {
-	case "openai_compatible":
-		return r.callOpenAICompatible(callCtx, poolName, pool, req, maxTokens)
-	case "command":
-		return r.callCommand(callCtx, poolName, pool, req, maxTokens)
-	default:
-		return CompletionResponse{}, fmt.Errorf("unsupported inner_llm pool kind %q", pool.Kind)
+	start := time.Now()
+	var (
+		resp CompletionResponse
+		err  error
+	)
+	const maxAttempts = 3
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		switch pool.Kind {
+		case "openai_compatible":
+			resp, err = r.callOpenAICompatible(callCtx, poolName, pool, req, maxTokens)
+		case "anthropic_messages":
+			resp, err = r.callAnthropicMessages(callCtx, poolName, pool, req, maxTokens)
+		case "command":
+			resp, err = r.callCommand(callCtx, poolName, pool, req, maxTokens)
+		default:
+			return CompletionResponse{}, fmt.Errorf("unsupported inner_llm pool kind %q", pool.Kind)
+		}
+		if err == nil || !isTransientLLMError(err) || attempt == maxAttempts {
+			break
+		}
+		backoff := time.Duration(attempt) * 2 * time.Second
+		select {
+		case <-callCtx.Done():
+			err = callCtx.Err()
+			break
+		case <-time.After(backoff):
+		}
 	}
+	resp.DurationMs = time.Since(start).Milliseconds()
+	recordLLMTrace(poolName, pool.Model, pool.Kind, resp, err)
+	return resp, err
+}
+
+func isTransientLLMError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	for _, code := range []string{"status 429", "status 502", "status 503", "status 504", "connection reset", "EOF"} {
+		if strings.Contains(msg, code) {
+			return true
+		}
+	}
+	return false
+}
+
+func recordLLMTrace(poolName, model, kind string, resp CompletionResponse, callErr error) {
+	tracePath := strings.TrimSpace(os.Getenv("ASSET_KERNEL_LLM_TRACE_FILE"))
+	if tracePath == "" {
+		return
+	}
+	rec := map[string]any{
+		"ts":                time.Now().UTC().Format(time.RFC3339Nano),
+		"pool":              poolName,
+		"model":             model,
+		"kind":              kind,
+		"duration_ms":       resp.DurationMs,
+		"finish_reason":     resp.FinishReason,
+		"prompt_tokens":     resp.Usage.PromptTokens,
+		"completion_tokens": resp.Usage.CompletionTokens,
+		"total_tokens":      resp.Usage.TotalTokens,
+		"content_chars":     len(resp.Content),
+	}
+	if callErr != nil {
+		rec["error"] = callErr.Error()
+	}
+	line, err := json.Marshal(rec)
+	if err != nil {
+		return
+	}
+	f, err := os.OpenFile(tracePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.Write(append(line, '\n'))
 }
 
 func (r *Router) callOpenAICompatible(ctx context.Context, poolName string, pool config.LLMPoolConfig, req CompletionRequest, maxTokens int) (CompletionResponse, error) {
@@ -92,8 +171,10 @@ func (r *Router) callOpenAICompatible(ctx context.Context, poolName string, pool
 		return CompletionResponse{}, fmt.Errorf("pool %q missing endpoint", poolName)
 	}
 	bodyObj := map[string]any{
-		"model":      pool.Model,
-		"max_tokens": maxTokens,
+		"model":          pool.Model,
+		"max_tokens":     maxTokens,
+		"stream":         true,
+		"stream_options": map[string]any{"include_usage": true},
 		"messages": []map[string]string{
 			{"role": "system", "content": req.SystemPrompt},
 			{"role": "user", "content": req.UserPrompt},
@@ -120,20 +201,36 @@ func (r *Router) callOpenAICompatible(ctx context.Context, poolName string, pool
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return CompletionResponse{}, fmt.Errorf("inner_llm http status %d", resp.StatusCode)
+	}
+
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(ct, "text/event-stream") {
+		return parseOpenAISSE(resp.Body, poolName, pool.Model)
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		return CompletionResponse{}, err
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return CompletionResponse{}, fmt.Errorf("inner_llm http status %d", resp.StatusCode)
+	if bytes.HasPrefix(bytes.TrimSpace(raw), []byte("data:")) {
+		return parseOpenAISSE(bytes.NewReader(raw), poolName, pool.Model)
 	}
 
 	var parsed struct {
 		Choices []struct {
-			Message struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
 				Content string `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
+		Usage struct {
+			PromptTokens     int `json:"prompt_tokens"`
+			CompletionTokens int `json:"completion_tokens"`
+			TotalTokens      int `json:"total_tokens"`
+		} `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return CompletionResponse{}, fmt.Errorf("decode inner_llm response: %w", err)
@@ -142,9 +239,263 @@ func (r *Router) callOpenAICompatible(ctx context.Context, poolName string, pool
 		return CompletionResponse{}, errors.New("inner_llm returned zero choices")
 	}
 	return CompletionResponse{
-		Pool:    poolName,
-		Model:   pool.Model,
-		Content: parsed.Choices[0].Message.Content,
+		Pool:         poolName,
+		Model:        pool.Model,
+		Content:      parsed.Choices[0].Message.Content,
+		FinishReason: parsed.Choices[0].FinishReason,
+		Usage: TokenUsage{
+			PromptTokens:     parsed.Usage.PromptTokens,
+			CompletionTokens: parsed.Usage.CompletionTokens,
+			TotalTokens:      parsed.Usage.TotalTokens,
+		},
+	}, nil
+}
+
+func parseOpenAISSE(r io.Reader, poolName, model string) (CompletionResponse, error) {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	var content strings.Builder
+	var finishReason string
+	var usage TokenUsage
+	chunks := 0
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "" || data == "[DONE]" {
+			continue
+		}
+		var ev struct {
+			Choices []struct {
+				FinishReason string `json:"finish_reason"`
+				Delta        struct {
+					Content string `json:"content"`
+				} `json:"delta"`
+			} `json:"choices"`
+			Usage *struct {
+				PromptTokens     int `json:"prompt_tokens"`
+				CompletionTokens int `json:"completion_tokens"`
+				TotalTokens      int `json:"total_tokens"`
+			} `json:"usage"`
+		}
+		if err := json.Unmarshal([]byte(data), &ev); err != nil {
+			continue
+		}
+		chunks++
+		if ev.Usage != nil && ev.Usage.TotalTokens > 0 {
+			usage = TokenUsage{
+				PromptTokens:     ev.Usage.PromptTokens,
+				CompletionTokens: ev.Usage.CompletionTokens,
+				TotalTokens:      ev.Usage.TotalTokens,
+			}
+		}
+		for _, ch := range ev.Choices {
+			if ch.Delta.Content != "" {
+				content.WriteString(ch.Delta.Content)
+			}
+			if ch.FinishReason != "" {
+				finishReason = ch.FinishReason
+			}
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return CompletionResponse{}, fmt.Errorf("read inner_llm sse stream: %w", err)
+	}
+	if chunks == 0 {
+		return CompletionResponse{}, errors.New("inner_llm sse stream returned zero chunks")
+	}
+	return CompletionResponse{
+		Pool:         poolName,
+		Model:        model,
+		Content:      content.String(),
+		FinishReason: finishReason,
+		Usage:        usage,
+	}, nil
+}
+
+func (r *Router) callAnthropicMessages(ctx context.Context, poolName string, pool config.LLMPoolConfig, req CompletionRequest, maxTokens int) (CompletionResponse, error) {
+	if strings.TrimSpace(pool.Endpoint) == "" {
+		return CompletionResponse{}, fmt.Errorf("pool %q missing endpoint", poolName)
+	}
+	bodyObj := map[string]any{
+		"model":      pool.Model,
+		"max_tokens": maxTokens,
+		"stream":     true,
+		"system":     req.SystemPrompt,
+		"messages": []map[string]string{
+			{"role": "user", "content": req.UserPrompt},
+		},
+	}
+	payload, err := json.Marshal(bodyObj)
+	if err != nil {
+		return CompletionResponse{}, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, pool.Endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return CompletionResponse{}, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("anthropic-version", "2023-06-01")
+	if pool.APIKeyEnv != "" {
+		if key := strings.TrimSpace(os.Getenv(pool.APIKeyEnv)); key != "" {
+			httpReq.Header.Set("x-api-key", key)
+		}
+	}
+
+	resp, err := r.httpClient.Do(httpReq)
+	if err != nil {
+		return CompletionResponse{}, fmt.Errorf("inner_llm http call failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return CompletionResponse{}, fmt.Errorf("inner_llm http status %d", resp.StatusCode)
+	}
+
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(ct, "text/event-stream") {
+		return parseAnthropicSSE(resp.Body, poolName, pool.Model)
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return CompletionResponse{}, err
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if bytes.HasPrefix(trimmed, []byte("event:")) || bytes.HasPrefix(trimmed, []byte("data:")) {
+		return parseAnthropicSSE(bytes.NewReader(raw), poolName, pool.Model)
+	}
+
+	var parsed struct {
+		StopReason string `json:"stop_reason"`
+		Content    []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+		Usage struct {
+			InputTokens  int `json:"input_tokens"`
+			OutputTokens int `json:"output_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return CompletionResponse{}, fmt.Errorf("decode inner_llm anthropic response: %w", err)
+	}
+	var sb strings.Builder
+	for _, blk := range parsed.Content {
+		if blk.Type == "text" || blk.Type == "" {
+			sb.WriteString(blk.Text)
+		}
+	}
+	if sb.Len() == 0 {
+		return CompletionResponse{}, errors.New("inner_llm returned empty content")
+	}
+	return CompletionResponse{
+		Pool:         poolName,
+		Model:        pool.Model,
+		Content:      sb.String(),
+		FinishReason: parsed.StopReason,
+		Usage: TokenUsage{
+			PromptTokens:     parsed.Usage.InputTokens,
+			CompletionTokens: parsed.Usage.OutputTokens,
+			TotalTokens:      parsed.Usage.InputTokens + parsed.Usage.OutputTokens,
+		},
+	}, nil
+}
+
+func parseAnthropicSSE(r io.Reader, poolName, model string) (CompletionResponse, error) {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	var content strings.Builder
+	var stopReason string
+	var inputToks, outputToks int
+	events := 0
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "" || data == "[DONE]" {
+			continue
+		}
+		var ev struct {
+			Type    string `json:"type"`
+			Error   *struct {
+				Type    string `json:"type"`
+				Message string `json:"message"`
+			} `json:"error"`
+			Message *struct {
+				Usage *struct {
+					InputTokens  int `json:"input_tokens"`
+					OutputTokens int `json:"output_tokens"`
+				} `json:"usage"`
+			} `json:"message"`
+			Delta *struct {
+				Type       string `json:"type"`
+				Text       string `json:"text"`
+				StopReason string `json:"stop_reason"`
+			} `json:"delta"`
+			Usage *struct {
+				InputTokens  int `json:"input_tokens"`
+				OutputTokens int `json:"output_tokens"`
+			} `json:"usage"`
+		}
+		if err := json.Unmarshal([]byte(data), &ev); err != nil {
+			continue
+		}
+		events++
+		switch ev.Type {
+		case "error":
+			if ev.Error != nil {
+				return CompletionResponse{}, fmt.Errorf("inner_llm anthropic sse error (%s): %s", ev.Error.Type, ev.Error.Message)
+			}
+			return CompletionResponse{}, errors.New("inner_llm anthropic sse error")
+		case "message_start":
+			if ev.Message != nil && ev.Message.Usage != nil {
+				if ev.Message.Usage.InputTokens > 0 {
+					inputToks = ev.Message.Usage.InputTokens
+				}
+				if ev.Message.Usage.OutputTokens > 0 {
+					outputToks = ev.Message.Usage.OutputTokens
+				}
+			}
+		case "content_block_delta":
+			if ev.Delta != nil && ev.Delta.Type == "text_delta" {
+				content.WriteString(ev.Delta.Text)
+			}
+		case "message_delta":
+			if ev.Delta != nil && ev.Delta.StopReason != "" {
+				stopReason = ev.Delta.StopReason
+			}
+			if ev.Usage != nil {
+				if ev.Usage.InputTokens > 0 {
+					inputToks = ev.Usage.InputTokens
+				}
+				if ev.Usage.OutputTokens > 0 {
+					outputToks = ev.Usage.OutputTokens
+				}
+			}
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return CompletionResponse{}, fmt.Errorf("read inner_llm anthropic sse: %w", err)
+	}
+	if events == 0 || content.Len() == 0 {
+		return CompletionResponse{}, errors.New("inner_llm anthropic sse returned empty content")
+	}
+	return CompletionResponse{
+		Pool:         poolName,
+		Model:        model,
+		Content:      content.String(),
+		FinishReason: stopReason,
+		Usage: TokenUsage{
+			PromptTokens:     inputToks,
+			CompletionTokens: outputToks,
+			TotalTokens:      inputToks + outputToks,
+		},
 	}, nil
 }
 

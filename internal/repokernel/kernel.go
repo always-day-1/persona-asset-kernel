@@ -336,8 +336,13 @@ type VerifyGateResult struct {
 // VerifyGate executes a deterministic verification command directly (0-LLM),
 // populating exit_code and structured rule_codes directly from the OS exit status.
 func (k *Kernel) VerifyGate(ctx context.Context, req VerifyGateRequest) (VerifyGateResult, error) {
+	res, _, err := k.verifyGateInternal(ctx, req)
+	return res, err
+}
+
+func (k *Kernel) verifyGateInternal(ctx context.Context, req VerifyGateRequest) (VerifyGateResult, string, error) {
 	if strings.TrimSpace(req.Worktree) == "" || strings.TrimSpace(req.Gate) == "" {
-		return VerifyGateResult{}, errors.New("worktree and gate are required")
+		return VerifyGateResult{}, "", errors.New("worktree and gate are required")
 	}
 	rawCmd := strings.TrimSpace(req.Gate)
 	if preset, ok := k.cfg.Gates.Presets[rawCmd]; ok {
@@ -350,7 +355,7 @@ func (k *Kernel) VerifyGate(ctx context.Context, req VerifyGateRequest) (VerifyG
 			Passed:    false,
 			ExitCode:  126,
 			RuleCodes: []string{"GATE_COMMAND_DENIED"},
-		}, err
+		}, "", err
 	}
 
 	timeout := time.Duration(req.TimeoutSeconds) * time.Second
@@ -392,7 +397,7 @@ func (k *Kernel) VerifyGate(ctx context.Context, req VerifyGateRequest) (VerifyG
 		ExitCode:   exitCode,
 		RuleCodes:  codes,
 		DurationMs: elapsed,
-	}, nil
+	}, combined.String(), nil
 }
 
 // DraftPR delegates opening a draft PR/MR to the pluggable VCSProvider (0-LLM).

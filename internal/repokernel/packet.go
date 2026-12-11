@@ -30,10 +30,16 @@ type RepoExecPacketRequest struct {
 	Pool              string   `json:"pool,omitempty"`
 }
 
+type textReplacement struct {
+	Old string `json:"old"`
+	New string `json:"new"`
+}
+
 type repoLLMPlan struct {
 	Edits []struct {
-		Path    string `json:"path"`
-		Content string `json:"content"`
+		Path         string            `json:"path"`
+		Content      string            `json:"content,omitempty"`
+		Replacements []textReplacement `json:"replacements,omitempty"`
 	} `json:"edits"`
 }
 
@@ -134,25 +140,30 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 
 	var prevErrorCodes []string
 	var lastGateSummary string
+	var lastGateExcerpt string
 	turnsUsed := 0
 	diffFilesCount := 0
 
 	for turn := 1; turn <= maxTurns; turn++ {
 		turnsUsed = turn
+		fileContext := loadAllowedFileContext(worktreeAbs, allowedNorm, req.Intent+" "+req.SpecRef, 24576, 114688)
 		promptPayload, _ := json.Marshal(map[string]any{
 			"intent":               req.Intent,
 			"spec_ref":             req.SpecRef,
 			"allowed_paths":        allowedNorm,
+			"files":                fileContext,
 			"required_gates":       req.RequiredGates,
 			"previous_error_codes": prevErrorCodes,
+			"previous_gate_output": lastGateExcerpt,
 			"turn":                 turn,
 			"max_turns":            maxTurns,
 		})
 		resp, callErr := k.llm.Complete(ctx, llm.CompletionRequest{
 			Pool: req.Pool,
 			SystemPrompt: "You are a bounded code executor inside an asset kernel. " +
-				"Return ONLY JSON matching {\"edits\":[{\"path\":\"rel/path\",\"content\":\"full file content\"}]}. " +
-				"Modify ONLY files within allowed_paths.",
+				"Return ONLY JSON matching {\"edits\":[{\"path\":\"rel/path\",\"content\":\"full file content\"}]} " +
+				"OR targeted search-replace {\"edits\":[{\"path\":\"rel/path\",\"replacements\":[{\"old\":\"exact old text\",\"new\":\"new text\"}]}]}. " +
+				"Modify ONLY files within allowed_paths. Prefer replacements for minimal surgical edits on existing files.",
 			UserPrompt: string(promptPayload),
 		})
 		if callErr != nil {
@@ -179,6 +190,7 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 		}
 
 		// Apply proposed edits inside worktree (preventing path traversal).
+		replacementFailed := false
 		for _, ed := range plan.Edits {
 			fullPath, jErr := safeJoin(worktreeAbs, ed.Path)
 			if jErr != nil {
@@ -199,7 +211,33 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 					NextActionType: receipt.NextActionEscalateInnerBrain,
 				})
 			}
-			if err := os.WriteFile(fullPath, []byte(ed.Content), 0o644); err != nil {
+			finalContent := ed.Content
+			if len(ed.Replacements) > 0 {
+				origBytes, rErr := os.ReadFile(fullPath)
+				if rErr != nil {
+					prevErrorCodes = []string{"REPLACEMENT_TARGET_MISSING"}
+					lastGateSummary = "REPLACEMENT_APPLY_FAIL"
+					lastGateExcerpt = fmt.Sprintf("file not found for replacement: %s", ed.Path)
+					replacementFailed = true
+					break
+				}
+				updated := string(origBytes)
+				for _, rep := range ed.Replacements {
+					if rep.Old == "" || !strings.Contains(updated, rep.Old) {
+						prevErrorCodes = []string{"REPLACEMENT_TEXT_NOT_FOUND"}
+						lastGateSummary = "REPLACEMENT_APPLY_FAIL"
+						lastGateExcerpt = fmt.Sprintf("old snippet not found in %s", ed.Path)
+						replacementFailed = true
+						break
+					}
+					updated = strings.Replace(updated, rep.Old, rep.New, 1)
+				}
+				if replacementFailed {
+					break
+				}
+				finalContent = updated
+			}
+			if err := os.WriteFile(fullPath, []byte(finalContent), 0o644); err != nil {
 				return finalize(receipt.ControlPlaneReceipt{
 					Status:         receipt.StatusError,
 					GateSummary:    "WRITE_EDIT_FAILED",
@@ -208,6 +246,9 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 					NextActionType: receipt.NextActionEscalateInnerBrain,
 				})
 			}
+		}
+		if replacementFailed {
+			continue
 		}
 
 		// Deterministic post-edit check: git diff --name-only + untracked files.
@@ -288,8 +329,9 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 		// Run all required deterministic verification gates.
 		passedGates := 0
 		var failedCodes []string
+		var gateNotes []string
 		for _, gate := range req.RequiredGates {
-			gRes, _ := k.VerifyGate(ctx, VerifyGateRequest{
+			gRes, rawOut, _ := k.verifyGateInternal(ctx, VerifyGateRequest{
 				Worktree: worktreeAbs,
 				Gate:     gate,
 			})
@@ -297,6 +339,13 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 				passedGates++
 			} else {
 				failedCodes = append(failedCodes, gRes.RuleCodes...)
+				excerpt := strings.TrimSpace(rawOut)
+				if len(excerpt) > 1500 {
+					excerpt = excerpt[len(excerpt)-1500:]
+				}
+				if excerpt != "" {
+					gateNotes = append(gateNotes, fmt.Sprintf("[%s exit=%d]\n%s", gate, gRes.ExitCode, excerpt))
+				}
 			}
 		}
 
@@ -312,6 +361,7 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 
 		lastGateSummary = fmt.Sprintf("FAIL(%d/%d)", passedGates, len(req.RequiredGates))
 		prevErrorCodes = append([]string{receipt.CodeGateFailed}, failedCodes...)
+		lastGateExcerpt = strings.Join(gateNotes, "\n---\n")
 	}
 
 	// Never return OK when required gates did not pass.
@@ -324,17 +374,141 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 	})
 }
 
+func loadAllowedFileContext(worktree string, allowed []string, hint string, perFileCap, totalCap int) map[string]string {
+	ctxMap := map[string]string{}
+	used := 0
+	keywords := extractHintKeywords(hint)
+	for _, rel := range allowed {
+		if used >= totalCap {
+			break
+		}
+		full, err := safeJoin(worktree, rel)
+		if err != nil {
+			continue
+		}
+		st, err := os.Stat(full)
+		if err != nil || st.IsDir() {
+			continue
+		}
+		data, err := os.ReadFile(full)
+		if err != nil {
+			continue
+		}
+		text := string(data)
+		if len(text) > perFileCap {
+			text = extractRelevantWindows(text, keywords, perFileCap)
+		}
+		if used+len(text) > totalCap {
+			rem := totalCap - used
+			if rem <= 0 {
+				break
+			}
+			text = text[:rem]
+		}
+		ctxMap[rel] = text
+		used += len(text)
+	}
+	return ctxMap
+}
+
+var hintTokenRe = regexp.MustCompile(`[A-Za-z][A-Za-z0-9_/-]{2,}|[A-Z]{2,}-[0-9]+`)
+
+func extractHintKeywords(hint string) []string {
+	raw := hintTokenRe.FindAllString(hint, -1)
+	seen := map[string]bool{}
+	var out []string
+	for _, tok := range raw {
+		if len(tok) < 4 || seen[tok] {
+			continue
+		}
+		seen[tok] = true
+		out = append(out, tok)
+		if len(out) >= 24 {
+			break
+		}
+	}
+	return out
+}
+
+func extractRelevantWindows(text string, keywords []string, maxBytes int) string {
+	lines := strings.Split(text, "\n")
+	n := len(lines)
+	keep := make([]bool, n)
+	// Always keep head and tail for structural framing.
+	for i := 0; i < min(40, n); i++ {
+		keep[i] = true
+	}
+	for i := max(0, n-40); i < n; i++ {
+		keep[i] = true
+	}
+	for i, line := range lines {
+		for _, kw := range keywords {
+			if strings.Contains(line, kw) {
+				lo := max(0, i-25)
+				hi := min(n-1, i+45)
+				for j := lo; j <= hi; j++ {
+					keep[j] = true
+				}
+				break
+			}
+		}
+	}
+	var sb strings.Builder
+	sb.WriteString("/* LARGE FILE SLICED BY KERNEL TO RELEVANT WINDOWS; USE TARGETED replacements */\n")
+	inGap := false
+	for i, line := range lines {
+		if !keep[i] {
+			if !inGap {
+				inGap = true
+			}
+			continue
+		}
+		if inGap {
+			sb.WriteString("\n... [omitted lines] ...\n")
+			inGap = false
+		}
+		if sb.Len()+len(line)+1 > maxBytes {
+			sb.WriteString("\n... [truncated at budget] ...\n")
+			break
+		}
+		sb.WriteString(line)
+		sb.WriteByte('\n')
+	}
+	return sb.String()
+}
+
 func decodeRepoPlan(raw string) (repoLLMPlan, error) {
-	cleaned := strings.TrimSpace(raw)
-	cleaned = strings.TrimPrefix(cleaned, "```json")
-	cleaned = strings.TrimPrefix(cleaned, "```")
-	cleaned = strings.TrimSuffix(cleaned, "```")
-	cleaned = strings.TrimSpace(cleaned)
+	cleaned := extractJSONPayload(raw)
 	var plan repoLLMPlan
 	if err := json.Unmarshal([]byte(cleaned), &plan); err != nil {
 		return repoLLMPlan{}, err
 	}
 	return plan, nil
+}
+
+func extractJSONPayload(raw string) string {
+	s := strings.TrimSpace(raw)
+	if idx := strings.Index(s, "```json"); idx >= 0 {
+		sub := s[idx+len("```json"):]
+		if end := strings.Index(sub, "```"); end >= 0 {
+			return strings.TrimSpace(sub[:end])
+		}
+	}
+	if idx := strings.Index(s, "```"); idx >= 0 {
+		sub := s[idx+len("```"):]
+		if end := strings.Index(sub, "```"); end >= 0 {
+			cand := strings.TrimSpace(sub[:end])
+			if strings.HasPrefix(cand, "{") {
+				return cand
+			}
+		}
+	}
+	first := strings.Index(s, "{")
+	last := strings.LastIndex(s, "}")
+	if first >= 0 && last > first {
+		return strings.TrimSpace(s[first : last+1])
+	}
+	return s
 }
 
 func normalizeRelPath(p string) string {

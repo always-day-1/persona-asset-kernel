@@ -279,3 +279,37 @@ func TestRepoExecPacketHappyPathPassesGate(t *testing.T) {
 		t.Fatalf("receipt must not leak code snippets: %s", string(raw))
 	}
 }
+
+func TestRepoExecPacketIncludesFileContextAndSupportsReplacements(t *testing.T) {
+	dir := initTempGitGoRepo(t, "https://git.internal.example.com/team/demo.git")
+	cfg := config.Default()
+	cfg.Gates.Presets["go_test"] = "go test ./..."
+
+	var sawExistingContent bool
+	surgicalLLM := &mockRepoLLM{
+		fn: func(turn int, req llm.CompletionRequest) (llm.CompletionResponse, error) {
+			if strings.Contains(req.UserPrompt, "return a - b") {
+				sawExistingContent = true
+			}
+			return llm.CompletionResponse{
+				Content: "Here is the edit:\n```json\n{\"edits\":[{\"path\":\"calc/calc.go\",\"replacements\":[{\"old\":\"return a - b\",\"new\":\"return a + b\"}]}]}\n```",
+			}, nil
+		},
+	}
+
+	k := New(cfg, nil, surgicalLLM)
+	r := k.ExecPacket(context.Background(), RepoExecPacketRequest{
+		TaskID:        "surgical-1",
+		Intent:        "Fix Add subtraction bug",
+		Worktree:      dir,
+		AllowedPaths:  []string{"calc/calc.go"},
+		RequiredGates: []string{"go_test"},
+		MaxTurns:      2,
+	})
+	if !sawExistingContent {
+		t.Fatalf("expected allowed_paths existing file content in L3 prompt")
+	}
+	if r.Status != receipt.StatusOK {
+		t.Fatalf("expected OK, got %+v", r)
+	}
+}
