@@ -253,6 +253,7 @@ func TestCommandSnapshotValidation(t *testing.T) {
 		t.Fatal("missing operation ID accepted")
 	}
 	request.OperationID = "test-operation"
+	request.BeforeBlocks = json.RawMessage(`[{"block_id":"block"}]`)
 	for _, mode := range []string{"ok", "wrong_ack"} {
 		t.Setenv("DOC_PROVIDER_CASE", mode)
 		result, err := provider.Patch(context.Background(), request)
@@ -268,8 +269,8 @@ func TestOfflineDocCommand(t *testing.T) {
 		return
 	}
 	var req struct {
-		Action string            `json:"action"`
-		Params map[string]string `json:"params"`
+		Action string         `json:"action"`
+		Params map[string]any `json:"params"`
 	}
 	if err := json.NewDecoder(os.Stdin).Decode(&req); err != nil || req.Params["doc_id"] != "doc" {
 		os.Exit(2)
@@ -289,7 +290,11 @@ func TestOfflineDocCommand(t *testing.T) {
 		if req.Params["operation_id"] != "test-operation" || req.Params["mode"] != "replace" || req.Params["content"] != "edit" {
 			os.Exit(2)
 		}
-		result := PatchResult{DocID: "doc", SectionID: "block", Revision: "2", Applied: true, OperationID: req.Params["operation_id"]}
+		blocks, _ := json.Marshal(req.Params["before_blocks"])
+		if string(blocks) != `[{"block_id":"block"}]` {
+			os.Exit(2)
+		}
+		result := PatchResult{DocID: "doc", SectionID: "block", Revision: "2", Applied: true, OperationID: req.Params["operation_id"].(string)}
 		if os.Getenv("DOC_PROVIDER_CASE") == "wrong_ack" {
 			result.OperationID = "another-operation"
 		}

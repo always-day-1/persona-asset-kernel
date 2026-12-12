@@ -78,6 +78,9 @@ type LLMPoolConfig struct {
 type GatesConfig struct {
 	AllowedCommands []string          `json:"allowed_commands"`
 	Presets         map[string]string `json:"presets"`
+	ToolPaths       map[string]string `json:"tool_paths,omitempty"`
+	PythonHome      string            `json:"python_home,omitempty"`
+	PytestPackages  string            `json:"pytest_packages,omitempty"`
 	// ByproductGlobs are cache/build outputs every gate may create; they are
 	// removed after each run and never count as packet changes.
 	ByproductGlobs []string `json:"byproduct_globs"`
@@ -256,14 +259,12 @@ func (c *Config) NormalizeAndValidate() error {
 			}
 		}
 	}
-	for _, command := range c.Gates.AllowedCommands {
-		if command != "go" {
-			return fmt.Errorf("gates.allowed_commands only supports go")
-		}
+	if err := c.Gates.validate(); err != nil {
+		return err
 	}
-	for name, command := range c.Gates.Presets {
-		if command != "go vet ./..." && command != "go test ./..." || name == "go_test" && command != "go test ./..." || name == "go_vet" && command != "go vet ./..." {
-			return fmt.Errorf("gates.presets: unsupported recipe %q", name)
+	for name := range c.Gates.ToolPaths {
+		if _, err := c.Gates.ConfiguredTool(name, c.Domains.ControlledPaths); err != nil {
+			return err
 		}
 	}
 	if c.Providers.Doc.Command != "" {

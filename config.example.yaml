@@ -61,11 +61,26 @@ inner_llm:
       timeout_seconds: 120
 
 gates:
+  # Optional absolute paths to trusted tools outside controlled workspaces.
+  # tool_paths:
+  #   bwrap: "/opt/tools/bin/bwrap"
+  #   go: "/opt/go/bin/go"
+  #   git: "/opt/tools/bin/git"
   allowed_commands:
     - "go"
+    - "pytest"
+    - "npm"
+    - "make"
+  # Optional canonical Python installation and matching offline packages.
+  # python_home: "/opt/python"
+  # pytest_packages: "/opt/test-env/lib/python3.12/site-packages"
   presets:
     go_test: "go test ./..."
     go_vet: "go vet ./..."
+    go_unit: "go test -count=1 -run TestSelected ./pkg/..."
+    pytest_unit: "pytest -q -k test_selected tests/test_sample.py"
+    npm_test: "npm test"
+    make_test: "make test"
   # Cache/build outputs any gate may create. They are removed after each run
   # and never count as packet changes. Packets may add per-gate byproduct_globs.
   byproduct_globs:

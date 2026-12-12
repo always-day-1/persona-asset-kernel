@@ -184,13 +184,14 @@ func (k *Kernel) CloseBundle(ctx context.Context, req BundleCloseRequest) receip
 		})
 	}
 
-	current, err := takeSnapshot(ctx, root)
+	current, err := k.takeSnapshot(ctx, root)
 	if err != nil {
 		return finalize(repoFailure("GIT_DIFF_FAILED"))
 	}
 
 	passed := 0
 	var codes []string
+	var diagnostic string
 	for _, g := range joint.ExecutableGates {
 		// Joint gates must not edit the tree: only byproducts are tolerated.
 		res, _, runErr := k.runGate(ctx, gateRun{
@@ -206,6 +207,9 @@ func (k *Kernel) CloseBundle(ctx context.Context, req BundleCloseRequest) receip
 		if res.Passed && res.ExitCode == 0 {
 			passed++
 			continue
+		}
+		if diagnostic == "" {
+			diagnostic = res.DiagnosticExcerpt
 		}
 		codes = append(codes, "JOINT_GATE_FAILED:"+packet.CodeID(g.ID))
 		codes = append(codes, res.RuleCodes...)
@@ -231,10 +235,11 @@ func (k *Kernel) CloseBundle(ctx context.Context, req BundleCloseRequest) receip
 		})
 	}
 	return finalize(receipt.ControlPlaneReceipt{
-		Status:         receipt.StatusGateFailed,
-		GateSummary:    fmt.Sprintf("BUNDLE_FAIL(joint_gates=%d/%d,invariants_broken=%d)", passed, len(joint.ExecutableGates), len(vs)),
-		ErrorCodes:     codes,
-		Metrics:        receipt.Metrics{DiffFilesCount: len(delta)},
-		NextActionType: receipt.NextActionFixGate,
+		Status:            receipt.StatusGateFailed,
+		GateSummary:       fmt.Sprintf("BUNDLE_FAIL(joint_gates=%d/%d,invariants_broken=%d)", passed, len(joint.ExecutableGates), len(vs)),
+		DiagnosticExcerpt: diagnostic,
+		ErrorCodes:        codes,
+		Metrics:           receipt.Metrics{DiffFilesCount: len(delta)},
+		NextActionType:    receipt.NextActionFixGate,
 	})
 }

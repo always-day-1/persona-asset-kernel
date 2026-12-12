@@ -193,7 +193,7 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 		allowedNorm = append(allowedNorm, normalizeRelPath(path))
 	}
 
-	snap, err := takeSnapshot(ctx, root)
+	snap, err := k.takeSnapshot(ctx, root)
 	if err != nil {
 		return finalize(receipt.ControlPlaneReceipt{
 			Status:         receipt.StatusError,
@@ -258,12 +258,14 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 	var prevErrorCodes []string
 	var lastGateSummary string
 	var lastGateExcerpt string
+	var diagnostic string
 	var executedTraceTags []string
 	turnsUsed := 0
 	diffFilesCount := 0
 	baseCtxAudit, _ := llm.TraceAuditFromContext(ctx)
 
 	for turn := 1; turn <= maxTurns; turn++ {
+		diagnostic = ""
 		turnsUsed = turn
 		fileContext, sliceAudit := view.after.fileContext(allowedNorm, req.Intent+" "+req.SpecRef, 24576, 114688)
 		if baseCtxAudit.ArtifactSHA256 != "" {
@@ -427,6 +429,9 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 			if gRes.Passed && gRes.ExitCode == 0 {
 				passedGates++
 			} else {
+				if diagnostic == "" {
+					diagnostic = gRes.DiagnosticExcerpt
+				}
 				failedCodes = append(failedCodes, "GATE_FAILED:"+packet.CodeID(gate.ID))
 				failedCodes = append(failedCodes, gRes.RuleCodes...)
 				excerpt := strings.TrimSpace(rawOut)
@@ -490,11 +495,12 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 
 	// Never return OK when gates or contract checks did not pass.
 	return finalize(receipt.ControlPlaneReceipt{
-		Status:         receipt.StatusGateFailed,
-		GateSummary:    lastGateSummary,
-		ErrorCodes:     prevErrorCodes,
-		Metrics:        receipt.Metrics{Turns: turnsUsed, DiffFilesCount: diffFilesCount},
-		NextActionType: receipt.NextActionFixGate,
+		Status:            receipt.StatusGateFailed,
+		GateSummary:       lastGateSummary,
+		DiagnosticExcerpt: diagnostic,
+		ErrorCodes:        prevErrorCodes,
+		Metrics:           receipt.Metrics{Turns: turnsUsed, DiffFilesCount: diffFilesCount},
+		NextActionType:    receipt.NextActionFixGate,
 	})
 }
 

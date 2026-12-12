@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
@@ -26,6 +27,7 @@ type Kernel struct {
 	cfg      *config.Config
 	provider DocProvider
 	llm      llm.Client
+	inFlight sync.Map
 }
 
 func New(cfg *config.Config, provider DocProvider, llmClient llm.Client) *Kernel {
@@ -90,32 +92,55 @@ func (k *Kernel) Patch(ctx context.Context, req PatchRequest) (PatchResult, erro
 	if err != nil {
 		return PatchResult{}, errors.New("DOC_META_FAILED")
 	}
-	if err := checkRevision(meta, req.DocID, req.ExpectedRevision); err != nil {
-		return PatchResult{}, err
+	beforeWriteError := func(err error) (PatchResult, error) {
+		if meta.ConditionalWrite || !meta.RevisionCheckedWrite || meta.DocID != req.DocID {
+			return PatchResult{}, err
+		}
+		base := docBaseline{revision: meta.Revision, draftReason: err.Error()}
+		out := k.executeWrites(ctx, "", req.DocID, base, []writeStep{{PatchRequest: req}}, nil, nil)
+		return patchOutcome(req, meta, out)
 	}
-	outline, err := k.provider.Outline(ctx, req.DocID)
+	if err := checkRevision(meta, req.DocID, req.ExpectedRevision); err != nil {
+		return beforeWriteError(err)
+	}
+	outline, err := k.outlineAt(ctx, req.DocID, meta.Revision)
 	if err != nil {
-		return PatchResult{}, errors.New("DOC_OUTLINE_FAILED")
+		return beforeWriteError(errors.New(snapshotError(err)))
 	}
 	allowed := map[string]bool{req.SectionID: true}
 	if err := validateTargets(outline, allowed); err != nil {
-		return PatchResult{}, err
+		return beforeWriteError(err)
 	}
 	snap, err := k.snapshot(ctx, req.DocID, req.SectionID, meta.Revision)
 	if err != nil {
-		return PatchResult{}, errors.New(snapshotError(err))
+		return beforeWriteError(errors.New(snapshotError(err)))
 	}
-	pinned := pinSections(outline, map[string]string{req.SectionID: snap.Content})
+	pinned := pinSections(outline, map[string]string{req.SectionID: snap.Content}, map[string]json.RawMessage{req.SectionID: snap.Blocks})
 	base, err := k.captureBaseline(ctx, req.DocID, req.ExpectedRevision, meta, outline, pinned, allowed)
 	if err != nil {
-		return PatchResult{}, errors.New(snapshotError(err))
+		if meta.ConditionalWrite || !meta.RevisionCheckedWrite {
+			return PatchResult{}, errors.New(snapshotError(err))
+		}
+		base.checked, base.draftReason = false, snapshotError(err)
 	}
-	expected := req.Content
-	if req.Mode == "append" {
-		expected = snap.Content + "\n" + req.Content
-	}
+	expected := expectedContent(meta, snap.Content, req.Mode, req.Content)
 	out := k.executeWrites(ctx, "", req.DocID, base,
 		[]writeStep{{PatchRequest: req, ExpectedContent: expected}}, []string{req.SectionID}, &packet.Compiled{})
+	return patchOutcome(req, meta, out)
+}
+
+func expectedContent(meta DocMeta, before, mode, content string) string {
+	if mode == "append" {
+		return before + "\n" + content
+	}
+	heading, _, found := strings.Cut(before, "\n")
+	if meta.RevisionCheckedWrite && !meta.ConditionalWrite && found && strings.HasPrefix(heading, "#") && !strings.HasPrefix(content, "#") {
+		return heading + "\n" + content
+	}
+	return content
+}
+
+func patchOutcome(req PatchRequest, meta DocMeta, out writeOutcome) (PatchResult, error) {
 	result := PatchResult{
 		DocID: req.DocID, SectionID: req.SectionID, OperationID: out.id,
 		Applied: len(out.codes) == 0, DraftOnly: slices.Contains(out.codes, CodeDraftOnly),
@@ -299,7 +324,7 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 			ErrorCodes: []string{errBaseChanged.Error()}, NextActionType: receipt.NextActionConfirmPolicy,
 		})
 	}
-	outline, err := k.provider.Outline(ctx, req.DocID)
+	outline, err := k.outlineAt(ctx, req.DocID, meta.Revision)
 	if err != nil {
 		return finalize(receipt.ControlPlaneReceipt{
 			Status:         receipt.StatusError,
@@ -317,6 +342,7 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 	}
 
 	sectionContext := map[string]string{}
+	blocks := map[string]json.RawMessage{}
 	for secID := range allowedSet {
 		snap, readErr := k.snapshot(ctx, req.DocID, secID, meta.Revision)
 		if readErr != nil {
@@ -328,6 +354,7 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 			})
 		}
 		sectionContext[secID] = snap.Content
+		blocks[secID] = snap.Blocks
 	}
 
 	var sectionUnits []string
@@ -338,7 +365,7 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 
 	// Pin the stable identity of every allowed section before any write and
 	// describe exactly what the model is fed (full section snapshots).
-	pinned := pinSections(outline, sectionContext)
+	pinned := pinSections(outline, sectionContext, blocks)
 	inputs := &llm.InputWitness{}
 	keepBlobs := llm.WitnessEnabled()
 	for _, sec := range sectionUnits {
@@ -463,12 +490,10 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 		var steps []writeStep
 		for _, p := range plan.Patches {
 			sec := p.SectionID
-			if p.Mode == "append" {
-				proposed[sec] = sectionContext[sec] + "\n" + p.Content
-			} else {
+			if p.Mode == "" {
 				p.Mode = "replace"
-				proposed[sec] = p.Content
 			}
+			proposed[sec] = expectedContent(meta, sectionContext[sec], p.Mode, p.Content)
 			steps = append(steps, writeStep{
 				PatchRequest:    PatchRequest{DocID: req.DocID, SectionID: sec, Mode: p.Mode, Content: p.Content},
 				ExpectedContent: proposed[sec],
@@ -499,7 +524,9 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 		// Re-read right before writing: the base must be exactly what the
 		// model saw, and protected sections are snapshotted for read-back.
 		base, baseErr := k.captureBaseline(ctx, req.DocID, req.ExpectedRevision, meta, outline, pinned, allowedSet)
-		if baseErr != nil {
+		if baseErr != nil && meta.RevisionCheckedWrite && !meta.ConditionalWrite {
+			base.checked, base.draftReason = false, snapshotError(baseErr)
+		} else if baseErr != nil {
 			return finalize(receipt.ControlPlaneReceipt{
 				Status:         receipt.StatusError,
 				GateSummary:    "DOC_BASE_CHECK_FAIL",

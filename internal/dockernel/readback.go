@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -33,18 +34,21 @@ type pinnedSection struct {
 	Content   string          `json:"content"`
 	SHA256    string          `json:"sha256"`
 	Blocks    json.RawMessage `json:"blocks,omitempty"`
+	CanPatch  bool            `json:"can_patch,omitempty"`
 }
 
 // docBaseline is the pre-write state the read-back is judged against.
 type docBaseline struct {
 	revision    string
 	conditional bool
+	checked     bool
+	draftReason string
 	outline     []OutlineNode
 	pinned      map[string]pinnedSection
 	protected   map[string]string
 }
 
-func pinSections(outline []OutlineNode, contents map[string]string) map[string]pinnedSection {
+func pinSections(outline []OutlineNode, contents map[string]string, blocks map[string]json.RawMessage) map[string]pinnedSection {
 	idx := map[string]int{}
 	for i, n := range outline {
 		if _, dup := idx[n.SectionID]; !dup {
@@ -53,7 +57,7 @@ func pinSections(outline []OutlineNode, contents map[string]string) map[string]p
 	}
 	out := make(map[string]pinnedSection, len(contents))
 	for sec, text := range contents {
-		p := pinnedSection{SectionID: sec, Index: -1, Content: text, SHA256: llm.SHA256Hex([]byte(text))}
+		p := pinnedSection{SectionID: sec, Index: -1, Content: text, SHA256: llm.SHA256Hex([]byte(text)), Blocks: blocks[sec]}
 		if i, ok := idx[sec]; ok {
 			p.Index, p.Heading, p.Level = i, outline[i].Heading, outline[i].Level
 		}
@@ -191,8 +195,9 @@ func duplicateHeadingIncreased(before, after []OutlineNode, pinned map[string]pi
 // the model was prompted. It also snapshots every protected section.
 func (k *Kernel) captureBaseline(ctx context.Context, docID, expected string, meta DocMeta, outline []OutlineNode, pinned map[string]pinnedSection, allowed map[string]bool) (docBaseline, error) {
 	base := docBaseline{revision: meta.Revision, outline: outline, pinned: pinned, protected: map[string]string{}}
+	base.checked = meta.RevisionCheckedWrite && !meta.ConditionalWrite && expected != "" && expected == meta.Revision
 	if len(outline) > 0 {
-		cur, err := k.provider.Outline(ctx, docID)
+		cur, err := k.outlineAt(ctx, docID, meta.Revision)
 		if err != nil {
 			return base, err
 		}
@@ -205,13 +210,19 @@ func (k *Kernel) captureBaseline(ctx context.Context, docID, expected string, me
 		if err != nil {
 			return base, err
 		}
-		if llm.SHA256Hex([]byte(snap.Content)) != p.SHA256 {
+		if llm.SHA256Hex([]byte(snap.Content)) != p.SHA256 ||
+			len(p.Blocks) > 0 && !slices.Equal(p.Blocks, snap.Blocks) {
 			return base, errBaseChanged
 		}
+		if base.checked && (!snap.Complete || snap.Truncated || snap.Revision != expected || len(snap.Blocks) == 0) {
+			base.checked = false
+			base.draftReason = "DOC_BLOCK_UNSUPPORTED"
+		}
+		p.CanPatch = snap.CanPatch
 		p.Blocks = snap.Blocks
 		pinned[sec] = p
 	}
-	if meta.ConditionalWrite && expected != "" {
+	if (meta.ConditionalWrite || base.checked) && expected != "" {
 		for _, sec := range protectedSections(outline, allowed) {
 			snap, err := k.snapshot(ctx, docID, sec, meta.Revision)
 			if err != nil {
@@ -228,6 +239,7 @@ func (k *Kernel) captureBaseline(ctx context.Context, docID, expected string, me
 		return base, errBaseChanged
 	}
 	base.conditional = meta.ConditionalWrite && current.ConditionalWrite && strings.TrimSpace(expected) != "" && expected == meta.Revision
+	base.checked = base.checked && current.RevisionCheckedWrite && strings.TrimSpace(expected) != ""
 	return base, nil
 }
 
@@ -264,7 +276,7 @@ func (k *Kernel) readBack(ctx context.Context, docID, revision string, base docB
 	}
 
 	if len(base.outline) > 0 {
-		after, err := k.provider.Outline(ctx, docID)
+		after, err := k.outlineAt(ctx, docID, revision)
 		if err != nil {
 			add("DOC_READBACK_FAILED")
 		}

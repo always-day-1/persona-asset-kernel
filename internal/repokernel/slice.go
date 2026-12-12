@@ -450,8 +450,8 @@ func (k *Kernel) searchFiles(ctx context.Context, base, subpath string) ([]strin
 		root = joined
 	}
 	var files []string
-	out, err := gitCommand(ctx, root, "ls-files", "-z", "--full-name", "--", ".").Output()
-	if err == nil && gitTopLevelMatches(ctx, base) {
+	out, err := k.gitCommand(ctx, root, "ls-files", "-z", "--full-name", "--", ".").Output()
+	if err == nil && k.gitTopLevelMatches(ctx, base) {
 		for _, line := range strings.Split(string(out), "\x00") {
 			if line == "" {
 				continue
@@ -507,8 +507,8 @@ func (k *Kernel) searchFiles(ctx context.Context, base, subpath string) ([]strin
 
 // gitTopLevelMatches reports whether base is the top level of its git
 // repository, so ls-files --full-name paths are relative to base.
-func gitTopLevelMatches(ctx context.Context, base string) bool {
-	top := gitTopLevel(ctx, base)
+func (k *Kernel) gitTopLevelMatches(ctx context.Context, base string) bool {
+	top := k.gitTopLevel(ctx, base)
 	if top == "" {
 		return false
 	}

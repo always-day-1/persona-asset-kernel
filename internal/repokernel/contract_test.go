@@ -344,7 +344,7 @@ func TestVerifyGateCleansByproducts(t *testing.T) {
 	if err != nil || !res.Passed || res.ByproductsCleaned != 3 {
 		t.Fatalf("expected 3 cleaned byproducts, got %+v err=%v", res, err)
 	}
-	out, err := gitCommand(context.Background(), dir, "status", "--porcelain").Output()
+	out, err := k.gitCommand(context.Background(), dir, "status", "--porcelain").Output()
 	if err != nil {
 		t.Fatal(err)
 	}

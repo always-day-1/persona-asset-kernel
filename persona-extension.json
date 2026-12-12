@@ -36,7 +36,10 @@
           "doc_meta",
           "repo_classify",
           "repo_tree",
-          "repo_verify_gate"
+          "repo_verify_gate",
+          "repo_exec_packet",
+          "doc_exec_packet",
+          "repo_bundle_close"
         ]
       }
     ],

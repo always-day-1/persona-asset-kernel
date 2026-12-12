@@ -63,7 +63,7 @@ The caller tier is **never** read from request arguments. It is bound to the tra
 | Repository | 0-LLM | `repo_bundle_close` | L1, L2 | Cross-packet joint gates and invariants |
 | Review | 0-LLM | `review_receipt` | L2 | Receipt whose severity counts derive from structured issues |
 
-The default extension allows the four metadata tools and `repo_verify_gate` over L1 stdio. See the [full transport contract](DESIGN.md#two-capability-layers-and-two-caller-tiers) for separately provisioned sessions.
+The default extension exposes all eight L1 tools over stdio, including `repo_exec_packet`, `doc_exec_packet` and `repo_bundle_close`. The [transport contract](DESIGN.md#two-capability-layers-and-two-caller-tiers) lists all five L2-only tools.
 
 ## Symbol and Call-Chain Slices (`repo_slice`)
 
@@ -102,11 +102,14 @@ Every slice reports `resolved_path`, `start_line`, `end_line`, `truncated`, `nex
 - The packet delta is measured against a snapshot taken when the packet starts, so earlier packets of a bundle and pre-existing local edits are never attributed to it.
 - `must_not` is a hard deny over lines the packet **added** (or, with `path_glob` only, over touching matching paths); the whole delta is reverted.
 - `invariants` count `literal` / `pattern` occurrences over `paths` before and after (`preserve`, `non_decreasing`, `exact`).
-- `executable_gates` accept only the configured `go_test` and `go_vet` presets, with a maximum timeout of 180 seconds. Linux gates require `/usr/bin/bwrap` and `/usr/local/go`. They use a private, offline copy with CGO disabled. The snapshot limit is 50,000 files and 256 MiB.
+- `executable_gates` select a server-defined preset by name. Configure `go`, `pytest`, `npm` and `make` recipes in `gates.presets` and enable the required programs in `gates.allowed_commands`. Put test selectors in the recipe, never in the request. The Linux server resolves trusted executables from its own `PATH` and runs a private offline copy with a 180-second timeout ceiling. The snapshot limit is 50,000 files and 256 MiB.
+- Default tool lookup uses system-owned directories. For a user installation, set absolute `gates.tool_paths.bwrap`, `gates.tool_paths.git` or `gates.tool_paths.go` values outside protected workspaces. Point Go at the SDK executable. Invalid explicit paths stop execution. Offline Python setups can specify `gates.python_home` and `gates.pytest_packages`.
 - `OK` requires every gate, `must_change` and invariant to pass. Violations surface as error codes such as `MUST_NOT_HIT:ZERO_CREDS`, `INVARIANT_BROKEN:TOTALS`, `MUST_CHANGE_UNMET:STEP`.
 - `repo_bundle_close {bundle_id, worktree, required_packets, joint_gates, invariants}` requires every listed packet to have finished `OK`, then runs the joint gates and checks invariants against the bundle baseline.
 
 ## ControlPlaneReceipt v2 Boundary
+
+An optional `diagnostic_excerpt` carries up to 2,048 UTF-8 bytes of original diagnostic text. Newlines and names such as `func`, `class` and `def` survive. Credentials are removed. Keep raw source, document content and full command output inside the domain.
 
 ```json
 {
@@ -133,7 +136,7 @@ Every slice reports `resolved_path`, `start_line`, `end_line`, `truncated`, `nex
 
 ## Document Read-Back Gate
 
-Configure exact document IDs and move destinations. Supply `expected_revision` for `doc_patch` and `doc_exec_packet`. A missing condition or a provider without conditional writes yields `DOC_DRAFT_ONLY`. Set `ASSET_KERNEL_DOC_JOURNAL_DIR` to a private directory for snapshots, operation steps and recovery observations. Reconcile `DOC_WRITE_UNCERTAIN` before retrying.
+Configure exact document IDs and move destinations. Supply `expected_revision` for `doc_patch` and `doc_exec_packet`. Prefer atomic conditional writes. Providers explicitly advertising `revision_checked_write` can use a pinned block snapshot and revision checks before and after writing. That fallback cannot close the read/write race. Unsafe targets stay drafts or fail before writing. Set `ASSET_KERNEL_DOC_JOURNAL_DIR` to a private directory for snapshots and operation records. Reconcile `DOC_WRITE_UNCERTAIN` before retrying.
 
 `doc_exec_packet` pins every allowed section (id, heading, level, outline position, full content) before prompting, re-reads the document right before writing (`DOC_BASE_CHANGED` if anything moved, nothing written), then reads the committed state back by the same section ids. `OK` requires every patched section to have changed (`DOC_READBACK_TARGET_UNCHANGED`), no new duplicate top-level or same-named sibling heading (`DOC_READBACK_DUPLICATE_HEADING`), an identical outline outside the allowed subtrees (`DOC_READBACK_BOUNDARY_CHANGED`), byte-identical protected sections (`DOC_READBACK_PROTECTED_CHANGED`), and the acceptance contract to hold on the committed bytes. `artifact_sha256` is computed from the read-back bytes, never from the proposed text.
 

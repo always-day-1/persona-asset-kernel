@@ -100,7 +100,7 @@ func (k *Kernel) Classify(ctx context.Context, path string) (ClassifyResult, err
 		resolved = absPath
 	}
 
-	root := gitTopLevel(ctx, resolved)
+	root := k.gitTopLevel(ctx, resolved)
 	if root == "" {
 		root = resolved
 	}
@@ -129,7 +129,7 @@ func (k *Kernel) Classify(ctx context.Context, path string) (ClassifyResult, err
 	}
 
 	// 2. Inspect git remotes for host/slug classification.
-	hosts, slug := gitRemoteHostAndSlug(ctx, root)
+	hosts, slug := k.gitRemoteHostAndSlug(ctx, root)
 	if slug != "" {
 		res.RepoSlug = slug
 	}
@@ -253,6 +253,7 @@ type VerifyGateRequest struct {
 }
 
 type VerifyGateResult struct {
+	DiagnosticExcerpt   string   `json:"diagnostic_excerpt,omitempty"`
 	Gate                string   `json:"gate"`
 	Passed              bool     `json:"passed"`
 	ExitCode            int      `json:"exit_code"`
@@ -326,7 +327,7 @@ func (k *Kernel) DraftPR(ctx context.Context, req DraftPRRequest) (DraftPRResult
 		return DraftPRResult{}, errUncertain
 	}
 	info, err := k.Classify(ctx, root)
-	head := gitCurrentBranch(ctx, root)
+	head := k.gitCurrentBranch(ctx, root)
 	if err != nil || info.RepoSlug == "" || head == "" || head == "HEAD" ||
 		(req.RepoSlug != "" && req.RepoSlug != info.RepoSlug) || (req.HeadBranch != "" && req.HeadBranch != head) {
 		return DraftPRResult{}, errors.New("DRAFT_TARGET_DENIED")
@@ -335,7 +336,7 @@ func (k *Kernel) DraftPR(ctx context.Context, req DraftPRRequest) (DraftPRResult
 	if req.BaseBranch == "" {
 		req.BaseBranch = "main"
 	}
-	if strings.HasPrefix(req.BaseBranch, "-") || gitCommand(ctx, root, "check-ref-format", "refs/heads/"+req.BaseBranch).Run() != nil {
+	if strings.HasPrefix(req.BaseBranch, "-") || k.gitCommand(ctx, root, "check-ref-format", "refs/heads/"+req.BaseBranch).Run() != nil {
 		return DraftPRResult{}, errors.New("DRAFT_TARGET_DENIED")
 	}
 	req.Draft = true
@@ -369,8 +370,8 @@ func hasPathPrefix(target, prefix string) bool {
 	return strings.HasPrefix(t, p+string(filepath.Separator))
 }
 
-func gitTopLevel(ctx context.Context, dir string) string {
-	cmd := gitCommand(ctx, dir, "rev-parse", "--show-toplevel")
+func (k *Kernel) gitTopLevel(ctx context.Context, dir string) string {
+	cmd := k.gitCommand(ctx, dir, "rev-parse", "--show-toplevel")
 	out, err := cmd.Output()
 	if err != nil {
 		return ""
@@ -378,8 +379,8 @@ func gitTopLevel(ctx context.Context, dir string) string {
 	return strings.TrimSpace(string(out))
 }
 
-func gitCurrentBranch(ctx context.Context, dir string) string {
-	cmd := gitCommand(ctx, dir, "rev-parse", "--abbrev-ref", "HEAD")
+func (k *Kernel) gitCurrentBranch(ctx context.Context, dir string) string {
+	cmd := k.gitCommand(ctx, dir, "rev-parse", "--abbrev-ref", "HEAD")
 	out, err := cmd.Output()
 	if err != nil {
 		return ""
@@ -387,8 +388,8 @@ func gitCurrentBranch(ctx context.Context, dir string) string {
 	return strings.TrimSpace(string(out))
 }
 
-func gitRemoteHostAndSlug(ctx context.Context, dir string) ([]string, string) {
-	cmd := gitCommand(ctx, dir, "remote", "-v")
+func (k *Kernel) gitRemoteHostAndSlug(ctx context.Context, dir string) ([]string, string) {
+	cmd := k.gitCommand(ctx, dir, "remote", "-v")
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, ""

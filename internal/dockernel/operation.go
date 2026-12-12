@@ -59,6 +59,8 @@ func snapshotError(err error) string {
 		return errIncomplete.Error()
 	case errors.Is(err, errBaseChanged):
 		return errBaseChanged.Error()
+	case errors.Is(err, errIdentity):
+		return errIdentity.Error()
 	default:
 		return "DOC_READ_SECTION_FAILED"
 	}
@@ -75,6 +77,7 @@ type operation struct {
 	TaskID           string                     `json:"task_id,omitempty"`
 	DocID            string                     `json:"doc_id"`
 	State            string                     `json:"state"`
+	WriteMode        string                     `json:"write_mode"`
 	Revision         string                     `json:"base_revision"`
 	Before           map[string]pinnedSection   `json:"before"`
 	Outline          []OutlineNode              `json:"outline"`
@@ -157,6 +160,44 @@ type writeOutcome struct {
 	codes    []string
 }
 
+func (op *operation) saveDraft(reason string) writeOutcome {
+	op.Codes = []string{CodeDraftOnly}
+	if reason != "" {
+		op.Codes = append(op.Codes, reason)
+	}
+	if err := op.save("draft"); err != nil {
+		return writeOutcome{id: op.ID, codes: []string{CodeJournalFailed}}
+	}
+	return writeOutcome{id: op.ID, codes: op.Codes}
+}
+
+func nextRevision(current string) string {
+	version, err := strconv.ParseUint(current, 10, 63)
+	if err != nil || version == 0 || strconv.FormatUint(version, 10) != current {
+		return ""
+	}
+	return strconv.FormatUint(version+1, 10)
+}
+
+func (k *Kernel) checkedPreflight(ctx context.Context, docID, revision string, target pinnedSection) error {
+	snap, err := k.snapshot(ctx, docID, target.SectionID, revision)
+	if err != nil {
+		return err
+	}
+	if snap.Revision != revision || !snap.CanPatch || !snap.Complete || snap.Truncated ||
+		snap.Content != target.Content || !slices.Equal(snap.Blocks, target.Blocks) {
+		return errBaseChanged
+	}
+	current, err := k.provider.Meta(ctx, docID)
+	if err != nil {
+		return err
+	}
+	if !current.RevisionCheckedWrite || checkRevision(current, docID, revision) != nil {
+		return errBaseChanged
+	}
+	return nil
+}
+
 func (k *Kernel) executeWrites(ctx context.Context, taskID, docID string, base docBaseline, steps []writeStep, units []string, contract *packet.Compiled) writeOutcome {
 	op := operation{
 		TaskID: taskID, DocID: docID, Revision: base.revision, Before: base.pinned,
@@ -168,17 +209,34 @@ func (k *Kernel) executeWrites(ctx context.Context, taskID, docID string, base d
 		return out
 	}
 	out.id = op.ID
-	if !base.conditional {
-		out.codes = []string{CodeDraftOnly}
-		if err := op.save("draft"); err != nil {
-			out.codes = []string{CodeJournalFailed}
+	switch {
+	case base.conditional:
+		op.WriteMode = "conditional"
+	case base.checked:
+		op.WriteMode = "revision_checked"
+		if nextRevision(base.revision) == "" {
+			return op.saveDraft("DOC_REVISION_INVALID")
 		}
-		return out
+		for _, step := range steps {
+			if !base.pinned[step.SectionID].CanPatch {
+				return op.saveDraft("DOC_BLOCK_UNSUPPORTED")
+			}
+		}
+		if _, busy := k.inFlight.LoadOrStore(docID, struct{}{}); busy {
+			return op.saveDraft("DOC_WRITE_BUSY")
+		}
+		defer k.inFlight.Delete(docID)
+	default:
+		op.WriteMode = "draft"
+		return op.saveDraft(base.draftReason)
 	}
 	for index := range steps {
 		step := &steps[index]
 		step.ExpectedRevision = out.revision
 		step.OperationID = op.ID + "-" + strconv.Itoa(index)
+		if base.checked {
+			step.BeforeBlocks = base.pinned[step.SectionID].Blocks
+		}
 		if err := op.save("pending"); err != nil {
 			out.codes = []string{CodeJournalFailed}
 			if index == 0 {
@@ -186,8 +244,27 @@ func (k *Kernel) executeWrites(ctx context.Context, taskID, docID string, base d
 			}
 			break
 		}
+		if base.checked {
+			if err := k.checkedPreflight(ctx, docID, out.revision, base.pinned[step.SectionID]); err != nil {
+				if index == 0 {
+					return op.saveDraft(snapshotError(err))
+				}
+				out.codes = []string{snapshotError(err)}
+				break
+			}
+		}
 		result, err := k.provider.Patch(ctx, step.PatchRequest)
+		if base.checked && index == 0 && err == nil && result.DraftOnly && !result.Applied && !result.Uncertain &&
+			result.DocID == docID && result.SectionID == step.SectionID && result.OperationID == step.OperationID {
+			switch result.ErrorCode {
+			case "DOC_BASE_CHANGED", "DOC_BLOCK_UNSUPPORTED", "DOC_BLOCK_IDENTITY_INVALID", "DOC_SNAPSHOT_INCOMPLETE":
+				return op.saveDraft(result.ErrorCode)
+			default:
+				return op.saveDraft("")
+			}
+		}
 		if err != nil || !result.Applied || result.Uncertain || result.DraftOnly ||
+			base.checked && (result.OperationID != step.OperationID || result.Revision != nextRevision(out.revision)) ||
 			result.DocID != docID || result.SectionID != step.SectionID ||
 			strings.TrimSpace(result.Revision) == "" || result.Revision == out.revision {
 			out.codes = []string{"DOC_PATCH_FAILED"}
@@ -202,7 +279,8 @@ func (k *Kernel) executeWrites(ctx context.Context, taskID, docID string, base d
 		}
 		if index+1 < len(steps) {
 			current, err := k.provider.Meta(ctx, docID)
-			if err != nil || !current.ConditionalWrite || checkRevision(current, docID, out.revision) != nil {
+			if err != nil || base.conditional && !current.ConditionalWrite || base.checked && !current.RevisionCheckedWrite ||
+				checkRevision(current, docID, out.revision) != nil {
 				out.codes = []string{errBaseChanged.Error()}
 				break
 			}

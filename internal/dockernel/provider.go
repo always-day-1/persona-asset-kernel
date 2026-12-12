@@ -21,13 +21,14 @@ type OutlineNode struct {
 }
 
 type DocMeta struct {
-	DocID            string `json:"doc_id"`
-	Title            string `json:"title"`
-	DocType          string `json:"doc_type"`
-	FolderID         string `json:"folder_id,omitempty"`
-	Revision         string `json:"revision,omitempty"`
-	ConditionalWrite bool   `json:"conditional_write"`
-	URL              string `json:"url,omitempty"`
+	DocID                string `json:"doc_id"`
+	Title                string `json:"title"`
+	DocType              string `json:"doc_type"`
+	FolderID             string `json:"folder_id,omitempty"`
+	Revision             string `json:"revision,omitempty"`
+	ConditionalWrite     bool   `json:"conditional_write"`
+	RevisionCheckedWrite bool   `json:"revision_checked_write,omitempty"`
+	URL                  string `json:"url,omitempty"`
 }
 
 type MoveResult struct {
@@ -38,12 +39,13 @@ type MoveResult struct {
 }
 
 type PatchRequest struct {
-	DocID            string `json:"doc_id"`
-	SectionID        string `json:"section_id"`
-	ExpectedRevision string `json:"expected_revision,omitempty"`
-	Mode             string `json:"mode"`
-	Content          string `json:"content"`
-	OperationID      string `json:"-"`
+	DocID            string          `json:"doc_id"`
+	SectionID        string          `json:"section_id"`
+	ExpectedRevision string          `json:"expected_revision,omitempty"`
+	Mode             string          `json:"mode"`
+	Content          string          `json:"content"`
+	OperationID      string          `json:"-"`
+	BeforeBlocks     json.RawMessage `json:"-"`
 }
 
 type PatchResult struct {
@@ -99,9 +101,7 @@ func (p *CommandDocProvider) call(ctx context.Context, action string, params map
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("doc provider %s failed: %w", action, err)
-	}
+	runErr := cmd.Run()
 	var env struct {
 		OK        bool            `json:"ok"`
 		ErrorCode string          `json:"error_code,omitempty"`
@@ -109,13 +109,27 @@ func (p *CommandDocProvider) call(ctx context.Context, action string, params map
 		Data      json.RawMessage `json:"data,omitempty"`
 	}
 	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+		if runErr != nil {
+			return fmt.Errorf("doc provider %s failed: %w", action, runErr)
+		}
 		return fmt.Errorf("doc provider %s returned invalid json: %w", action, err)
 	}
 	if !env.OK {
+		switch env.ErrorCode {
+		case "DOC_BASE_CHANGED":
+			return errBaseChanged
+		case "DOC_SNAPSHOT_INCOMPLETE":
+			return errIncomplete
+		case "DOC_SECTION_NOT_FOUND", "DOC_BLOCK_IDENTITY_INVALID":
+			return errIdentity
+		}
 		if env.ErrorCode != "" {
 			return fmt.Errorf("%s: %s", env.ErrorCode, env.Error)
 		}
 		return fmt.Errorf("doc provider %s failed: %s", action, env.Error)
+	}
+	if runErr != nil {
+		return fmt.Errorf("doc provider %s failed: %w", action, runErr)
 	}
 	if dst != nil && len(env.Data) > 0 {
 		if err := json.Unmarshal(env.Data, dst); err != nil {
@@ -126,19 +140,34 @@ func (p *CommandDocProvider) call(ctx context.Context, action string, params map
 }
 
 func (p *CommandDocProvider) Outline(ctx context.Context, docID string) ([]OutlineNode, error) {
+	return p.outlineAt(ctx, docID, "")
+}
+
+func (p *CommandDocProvider) outlineAt(ctx context.Context, docID, revision string) ([]OutlineNode, error) {
 	var out struct {
 		DocID     string        `json:"doc_id"`
+		Revision  string        `json:"revision"`
 		Complete  bool          `json:"complete"`
 		Truncated bool          `json:"truncated"`
 		Outline   []OutlineNode `json:"outline"`
 	}
-	if err := p.call(ctx, "doc_outline", map[string]any{"doc_id": docID}, &out); err != nil {
+	if err := p.call(ctx, "doc_outline", map[string]any{"doc_id": docID, "expected_revision": revision}, &out); err != nil {
 		return nil, err
+	}
+	if revision != "" && out.Revision != revision {
+		return nil, errBaseChanged
 	}
 	if !out.Complete || out.Truncated || out.DocID != docID {
 		return nil, errIncomplete
 	}
 	return out.Outline, nil
+}
+
+func (k *Kernel) outlineAt(ctx context.Context, docID, revision string) ([]OutlineNode, error) {
+	if provider, ok := k.provider.(*CommandDocProvider); ok {
+		return provider.outlineAt(ctx, docID, revision)
+	}
+	return k.provider.Outline(ctx, docID)
 }
 
 func (p *CommandDocProvider) Meta(ctx context.Context, docID string) (DocMeta, error) {
@@ -165,14 +194,18 @@ func (p *CommandDocProvider) Patch(ctx context.Context, req PatchRequest) (Patch
 		return PatchResult{}, errors.New("DOC_OPERATION_REQUIRED")
 	}
 	var out PatchResult
-	if err := p.call(ctx, "doc_patch", map[string]any{
+	params := map[string]any{
 		"doc_id":            req.DocID,
 		"section_id":        req.SectionID,
 		"expected_revision": req.ExpectedRevision,
 		"operation_id":      req.OperationID,
 		"mode":              req.Mode,
 		"content":           req.Content,
-	}, &out); err != nil {
+	}
+	if len(req.BeforeBlocks) > 0 {
+		params["before_blocks"] = req.BeforeBlocks
+	}
+	if err := p.call(ctx, "doc_patch", params, &out); err != nil {
 		return PatchResult{}, err
 	}
 	if out.OperationID != req.OperationID {
@@ -187,6 +220,7 @@ func (p *CommandDocProvider) ReadSection(ctx context.Context, docID, sectionID s
 }
 
 var errIncomplete = errors.New("DOC_SNAPSHOT_INCOMPLETE")
+var errIdentity = errors.New("DOC_BLOCK_IDENTITY_INVALID")
 
 type sectionSnapshot struct {
 	DocID       string          `json:"doc_id"`
@@ -197,6 +231,7 @@ type sectionSnapshot struct {
 	Complete    bool            `json:"complete"`
 	Truncated   bool            `json:"truncated"`
 	SourceBytes *int            `json:"source_bytes"`
+	CanPatch    bool            `json:"can_patch,omitempty"`
 }
 
 func (p *CommandDocProvider) snapshot(ctx context.Context, docID, sectionID, revision string) (sectionSnapshot, error) {

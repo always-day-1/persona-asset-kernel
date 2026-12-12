@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -14,19 +13,11 @@ import (
 	"github.com/always-day-1/persona-asset-kernel/internal/packet"
 )
 
-func parseSafeCommand(raw string, allowed []string) ([]string, error) {
-	if !slices.Contains(allowed, "go") || (raw != "go test ./..." && raw != "go vet ./...") {
-		return nil, errors.New("GATE_POLICY_DENIED: unsupported recipe")
-	}
-	return strings.Fields(raw), nil
-}
-
 func (k *Kernel) recipe(name string, seconds int) ([]string, error) {
-	raw := k.cfg.Gates.Presets[name]
-	if seconds < 0 || seconds > 180 || !(name == "go_test" && raw == "go test ./..." || name == "go_vet" && raw == "go vet ./...") {
+	if seconds < 0 || seconds > 180 {
 		return nil, errors.New("GATE_POLICY_DENIED: expected a configured preset and timeout of 0..180 seconds")
 	}
-	return parseSafeCommand(raw, k.cfg.Gates.AllowedCommands)
+	return k.cfg.Gates.Recipe(name)
 }
 
 func (k *Kernel) validateRecipes(gates []packet.ExecutableGate) error {
@@ -47,22 +38,6 @@ func (out *gateOutput) Write(data []byte) (int, error) {
 		*out = (*out)[len(*out)-capBytes:]
 	}
 	return len(data), nil
-}
-
-func gateCommand(ctx context.Context, dir string, argv []string) *exec.Cmd {
-	args := []string{
-		"--die-with-parent", "--new-session", "--unshare-all", "--unshare-user", "--uid", "65534", "--gid", "65534",
-		"--ro-bind", "/usr/local/go", "/usr/local/go", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
-		"--bind", dir, "/work", "--chdir", "/work", "--", "/usr/local/go/bin/go",
-	}
-	cmd := exec.CommandContext(ctx, "/usr/bin/bwrap", append(args, argv[1:]...)...)
-	cmd.Dir = "/"
-	cmd.Env = []string{
-		"PATH=/usr/local/go/bin", "HOME=/tmp", "TMPDIR=/tmp", "GOCACHE=/tmp/cache", "GOPATH=/tmp/gopath",
-		"GOMAXPROCS=8", "GOTOOLCHAIN=local", "GOENV=off", "GOWORK=off", "GOPROXY=off",
-		"GOFLAGS=-buildvcs=false -mod=readonly", "CGO_ENABLED=0", "GOTELEMETRY=off",
-	}
-	return cmd
 }
 
 func (snap *wtSnapshot) materialize(root string) error {
@@ -137,7 +112,7 @@ func (k *Kernel) runGate(ctx context.Context, run gateRun) (res VerifyGateResult
 	defer cancel()
 	res.RuleCodes = []string{"GATE_SNAPSHOT_FAILED"}
 	if run.snapshot == nil {
-		run.snapshot, err = takeSnapshot(runCtx, run.worktree)
+		run.snapshot, err = k.takeSnapshot(runCtx, run.worktree)
 		if err != nil {
 			return res, "", err
 		}
@@ -156,22 +131,27 @@ func (k *Kernel) runGate(ctx context.Context, run gateRun) (res VerifyGateResult
 	if err := run.snapshot.materialize(scratch); err != nil {
 		return res, "", err
 	}
-	cmd := gateCommand(runCtx, scratch, argv)
-	var combined gateOutput
-	cmd.Stdout, cmd.Stderr = &combined, &combined
+	cmd, err := k.gateCommand(runCtx, scratch, argv)
+	if err != nil {
+		res.RuleCodes = []string{"GATE_SANDBOX_FAILED"}
+		return res, "", err
+	}
+	var stdout, stderr gateOutput
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	start := time.Now()
 	runErr := cmd.Run()
 	res.DurationMs = time.Since(start).Milliseconds()
-	output = string(combined)
+	output = string(stdout) + string(stderr)
 	switch {
 	case runCtx.Err() != nil:
 		res.ExitCode, res.RuleCodes = 124, []string{"GATE_TIMEOUT"}
-	case runErr != nil && (cmd.ProcessState == nil || strings.HasPrefix(output, "bwrap:")):
+	case runErr != nil && (cmd.ProcessState == nil || strings.HasPrefix(string(stderr), "bwrap:")):
 		res.RuleCodes = []string{"GATE_SANDBOX_FAILED"}
 		return res, "", errors.New("GATE_SANDBOX_FAILED")
 	case runErr != nil:
 		res.ExitCode = cmd.ProcessState.ExitCode()
 		res.RuleCodes = classifyGateFailureCodes(argv[0], res.ExitCode, output)
+		res.DiagnosticExcerpt = gateDiagnostic(argv, run.snapshot, string(stderr), cmd.ProcessState.String())
 	default:
 		res.ExitCode, res.Passed, res.RuleCodes = 0, true, []string{"GATE_PASS"}
 	}

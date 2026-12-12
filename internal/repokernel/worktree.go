@@ -34,9 +34,10 @@ func (state fileState) equal(other fileState) bool {
 }
 
 type wtSnapshot struct {
-	root  string
-	info  os.FileInfo
-	files map[string]fileState
+	kernel *Kernel
+	root   string
+	info   os.FileInfo
+	files  map[string]fileState
 }
 
 func readState(root, rel string) (fileState, error) {
@@ -47,16 +48,16 @@ func readState(root, rel string) (fileState, error) {
 	return state, err
 }
 
-func takeSnapshot(ctx context.Context, root string) (*wtSnapshot, error) {
+func (k *Kernel) takeSnapshot(ctx context.Context, root string) (*wtSnapshot, error) {
 	info, err := os.Lstat(root)
 	if err != nil || !info.IsDir() {
 		return nil, errScope
 	}
-	out, err := gitCommand(ctx, root, "ls-files", "-z", "--cached", "--others", "--exclude-standard").Output()
+	out, err := k.gitCommand(ctx, root, "ls-files", "-z", "--cached", "--others", "--exclude-standard").Output()
 	if err != nil {
 		return nil, err
 	}
-	snap := &wtSnapshot{root: root, info: info, files: make(map[string]fileState)}
+	snap := &wtSnapshot{kernel: k, root: root, info: info, files: make(map[string]fileState)}
 	remaining := int64(maxTreeBytes)
 	for _, rel := range strings.Split(string(out), "\x00") {
 		if rel == "" {
@@ -82,11 +83,11 @@ func takeSnapshot(ctx context.Context, root string) (*wtSnapshot, error) {
 }
 
 func (snap *wtSnapshot) edit() *wtSnapshot {
-	return &wtSnapshot{root: snap.root, info: snap.info, files: maps.Clone(snap.files)}
+	return &wtSnapshot{kernel: snap.kernel, root: snap.root, info: snap.info, files: maps.Clone(snap.files)}
 }
 
 func (snap *wtSnapshot) matches(ctx context.Context) bool {
-	current, err := takeSnapshot(ctx, snap.root)
+	current, err := snap.kernel.takeSnapshot(ctx, snap.root)
 	return err == nil && os.SameFile(snap.info, current.info) && maps.EqualFunc(snap.files, current.files, fileState.equal)
 }
 

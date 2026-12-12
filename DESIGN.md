@@ -1,10 +1,13 @@
 # Asset Kernel design
 
-## North Star · separate responsibility through physical isolation
+## Four design red lines · 2026-12-12
 
-**The user's strongest external model (L1) commands the work, designs the solution and coordinates tasks. Only in-domain models and their tools (L2/L3) operate on source code and document bodies.** This is the design decision of 2026-12-12. It preserves the user's choice of planner while keeping asset operations inside the authorized environment. All applicable access and data policies still apply.
+1. **North Star — physical separation of responsibilities.** The user's strongest external model (L1) commands the work, designs the solution and coordinates tasks. Only in-domain models and their tools (L2/L3) operate on source code and document bodies. All applicable access policies remain in force. Information-theoretic zero knowledge and prevention of inference are outside this design.
+2. **Allowlist.** Preserve real task and document titles, headings, directories, repository names, paths, symbol signatures, abstract call and dependency edges, structured evidence, credential-scrubbed original errors, task status and approval progress.
+3. **Denylist.** Keep source implementations and snippets, complete diffs, document paragraphs, raw attachments, credentials, tokens, SSH secrets, private keys and full in-domain transcripts inside the domain. This rule takes precedence in mixed fields.
+4. **Prevent overengineering.** No 20-bit budgets, fixed time slots, anonymized `task:xxxx` or `S001` slots, or single-language gate implementations. Keep both production and test line deltas in the host Assistant root package at or below zero. Business integrations belong in plugins. The next iteration plans `repo_outline`, `doc_create` and an HTML/SVG diagram rendering pipeline. None is an active tool today.
 
-Keep enough context for L1 to make a decision. When adding a tool, first identify the object, the operation and the data that would reach the recipient. Reject a design that gives the planner direct access to a protected checkout, document provider or credential.
+## Responsibilities
 
 ```mermaid
 flowchart LR
@@ -30,23 +33,23 @@ Routine requests can skip L2. L3 owns the providers, model routes, validation an
 | Diagnostics | Original error text and locations | Echoed source lines, body excerpts, secrets |
 | Identity | Public artifact references | Credentials, access tokens, private keys |
 
-The prohibited content takes precedence in mixed fields. Providers must return structural headings and safe diagnostics, never copy a body into a title or a credential into an error. A compiler dump is not a safe diagnostic. The receipt schema carries codes. Other tools may return actual error text. Permission to share an abstraction does not imply a tool already produces it.
+Providers must return structural headings and safe diagnostics. Keep compiler source echoes and test stdout in-domain. The optional `diagnostic_excerpt` field preserves multiline error text up to 2,048 UTF-8 bytes after credential removal. It is independent of the machine-readable `gate_summary`.
 
 ### Non-goals
 
-There is no information-theoretic zero-knowledge or anti-reconstruction objective. Do not replace task titles with opaque aliases, hide paths or ordinary errors, or quantize replies into fixed bit frames. Do not weaken source isolation to improve planning. Test both the useful information that survives and the raw content that stays inside.
+The planner does not need a checkout, a document provider or worker credentials. Test both the useful information that survives and the raw content that stays inside.
 
 ## Two capability layers and two caller tiers
 
-The first layer runs deterministic primitives without a model. The second delegates bounded execution packets to an in-domain model. Caller tiers are independent of those layers. [MCP registration](internal/mcp/server.go) exposes 8 tools to L1 and all 13 to L2. The [extension manifest](persona-extension.json) starts L1 stdio with a narrower allowlist of 5.
+The first layer runs deterministic primitives without a model. The second delegates bounded execution packets to an in-domain model. Caller tiers are independent of those layers. [MCP registration](internal/mcp/server.go) exposes 8 tools to L1 and all 13 to L2. The [extension manifest](persona-extension.json) exposes exactly the L1 set over stdio.
 
 | Capability | Tools | Transport | Manifest |
 |---|---|---|---|
 | Document structure | `doc_outline`, `doc_meta` | L1 and L2 | Yes |
 | Repository structure | `repo_classify`, `repo_tree` | L1 and L2 | Yes |
 | Verification recipe | `repo_verify_gate` | L1 and L2 | Yes |
-| Execution packets | `repo_exec_packet`, `doc_exec_packet` | L1 and L2 | No |
-| Joint verification | `repo_bundle_close` | L1 and L2 | No |
+| Execution packets | `repo_exec_packet`, `doc_exec_packet` | L1 and L2 | Yes |
+| Joint verification | `repo_bundle_close` | L1 and L2 | Yes |
 | Direct document operations | `doc_move`, `doc_patch` | L2 | No |
 | Source access and draft publication | `repo_slice`, `repo_draft_pr` | L2 | No |
 | Structured findings | `review_receipt` | L2 | No |
@@ -61,15 +64,17 @@ Only the execution-packet row invokes a model. A packet conveys intent and a bou
 | Transport | Server binds tier, private socket directory, exclusive lock | Reject claims and unsafe replacements |
 | Model | Server-configured worker pool, optional L2 reasoner | Reject other pools and HTTP redirects |
 | Repository | Pinned `controlled_paths` root and safe relative objects | Deny escapes and changed identities |
-| Gate | Enabled `go_test` or `go_vet` on a disposable Linux copy | No arbitrary arguments or inherited environment |
+| Gate | Validated server preset on a disposable Linux copy | No caller commands or inherited environment |
 | Publication | Same baseline, verified write and restoration | Quarantine `REPO_STATE_UNCERTAIN` |
 | Document | Listed `controlled_docs` ID, stable block IDs, complete snapshots | Reject drift and truncation |
-| Document change | `expected_revision`, conditional provider, saved operation | Draft only if conditional write unavailable |
+| Document change | `expected_revision`, pinned blocks, saved operation | Conditional or revision-checked write |
 | Side effects | L2, allowed move folder or derived repository and branch | Reject before provider call |
 
 The host must control socket visibility. A same-user check alone cannot separate two workloads. Keep the server, its configuration and its provider credentials outside the planner's sandbox. Enable only approved endpoints. The host must apply the same routing policy to auxiliary model calls and avoid automatic body or attachment forwarding.
 
-The first failed document write stops the sequence. Compare the operation journal with the observed blocks before recovery. Never blindly replay or overwrite concurrent changes. An uncertain repository requires manual reconciliation before restarting the kernel because its quarantine is process-local.
+Prefer a provider with atomic conditional writes. A provider that explicitly supports revision-checked writes can instead snapshot and recheck the target blocks and revision immediately before the operation, then verify the revision and actual blocks afterward. This leaves a concurrency window between the last read and the write. Keep a draft when the target cannot be verified safely. Stop at the first write failure and reconcile uncertain outcomes against the journal before retrying.
+
+An uncertain repository requires manual reconciliation before restarting the kernel because its quarantine is process-local.
 
 ## Deterministic verification and future handoffs
 

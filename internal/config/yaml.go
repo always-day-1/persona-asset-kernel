@@ -24,7 +24,7 @@ func ParseYAMLToMap(data []byte) (map[string]any, error) {
 		if err := checkJSONDuplicates(json.NewDecoder(strings.NewReader(trimmed))); err != nil {
 			return nil, fmt.Errorf("parse json config: %w", err)
 		}
-		return expandEnvInMap(out), nil
+		return expandConfigEnv(out), nil
 	}
 
 	rawLines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
@@ -152,7 +152,7 @@ func ParseYAMLToMap(data []byte) (map[string]any, error) {
 	if !ok {
 		return nil, fmt.Errorf("yaml root must be a mapping")
 	}
-	return expandEnvInMap(m), nil
+	return expandConfigEnv(m), nil
 }
 
 func checkJSONDuplicates(decoder *json.Decoder) error {
@@ -308,9 +308,13 @@ func parseYAMLScalar(s string) any {
 	return s
 }
 
-func expandEnvInMap(m map[string]any) map[string]any {
+func expandConfigEnv(m map[string]any) map[string]any {
 	out := make(map[string]any, len(m))
 	for k, v := range m {
+		if k == "gates" {
+			out[k] = v
+			continue
+		}
 		out[k] = expandEnvValue(v)
 	}
 	return out
@@ -326,7 +330,11 @@ func expandEnvValue(v any) any {
 			return "${" + key + "}"
 		})
 	case map[string]any:
-		return expandEnvInMap(tv)
+		out := make(map[string]any, len(tv))
+		for key, value := range tv {
+			out[key] = expandEnvValue(value)
+		}
+		return out
 	case []any:
 		out := make([]any, len(tv))
 		for i, item := range tv {

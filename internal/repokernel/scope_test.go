@@ -171,7 +171,7 @@ func TestPublishRollbackReadbackAndUncertainty(t *testing.T) {
 	if err := os.Chmod(path, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	before, err := takeSnapshot(ctx, dir)
+	before, err := New(repoTestConfig(dir), nil, nil).takeSnapshot(ctx, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +218,7 @@ func TestPublishRollbackReadbackAndUncertainty(t *testing.T) {
 func TestPublishRefusesChangedBaseline(t *testing.T) {
 	ctx := context.Background()
 	dir := initDocRepo(t)
-	before, err := takeSnapshot(ctx, dir)
+	before, err := New(repoTestConfig(dir), nil, nil).takeSnapshot(ctx, dir)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -111,20 +111,21 @@ type SeverityCounts struct {
 
 // ControlPlaneReceipt is the strict schema returned to the L1 control plane.
 type ControlPlaneReceipt struct {
-	SchemaVersion    string         `json:"schema_version"`
-	TaskID           string         `json:"task_id"`
-	Domain           string         `json:"domain"`
-	Status           string         `json:"status"`
-	TitleAlias       string         `json:"title_alias,omitempty"`
-	GateSummary      string         `json:"gate_summary"`
-	ErrorCodes       []string       `json:"error_codes"`
-	Issues           []Issue        `json:"issues"`
-	SeverityCounts   SeverityCounts `json:"severity_counts"`
-	Metrics          Metrics        `json:"metrics"`
-	ArtifactURLs     []string       `json:"artifact_urls"`
-	NextActionType   string         `json:"next_action_type"`
-	Audit            *AuditStatus   `json:"audit,omitempty"`
-	CheckpointSHA256 string         `json:"checkpoint_sha256,omitempty"`
+	SchemaVersion     string         `json:"schema_version"`
+	TaskID            string         `json:"task_id"`
+	Domain            string         `json:"domain"`
+	Status            string         `json:"status"`
+	TitleAlias        string         `json:"title_alias,omitempty"`
+	GateSummary       string         `json:"gate_summary"`
+	ErrorCodes        []string       `json:"error_codes"`
+	Issues            []Issue        `json:"issues"`
+	SeverityCounts    SeverityCounts `json:"severity_counts"`
+	Metrics           Metrics        `json:"metrics"`
+	ArtifactURLs      []string       `json:"artifact_urls"`
+	NextActionType    string         `json:"next_action_type"`
+	Audit             *AuditStatus   `json:"audit,omitempty"`
+	CheckpointSHA256  string         `json:"checkpoint_sha256,omitempty"`
+	DiagnosticExcerpt string         `json:"diagnostic_excerpt,omitempty"`
 }
 
 func Checkpoint(domain string, request, baseline any, artifact string) string {
@@ -262,16 +263,17 @@ func RedactForControlPlane(in ControlPlaneReceipt) (ControlPlaneReceipt, []strin
 // with CONTROL_PLANE_LEAK_BLOCKED, and prevents status OK.
 func RedactWithPolicy(in ControlPlaneReceipt, policy Policy) (ControlPlaneReceipt, []string) {
 	out := ControlPlaneReceipt{
-		SchemaVersion:  SchemaVersion,
-		TaskID:         strings.TrimSpace(in.TaskID),
-		Domain:         strings.TrimSpace(in.Domain),
-		Status:         strings.TrimSpace(in.Status),
-		TitleAlias:     strings.TrimSpace(in.TitleAlias),
-		GateSummary:    strings.TrimSpace(in.GateSummary),
-		ErrorCodes:     []string{},
-		Metrics:        in.Metrics,
-		ArtifactURLs:   []string{},
-		NextActionType: strings.TrimSpace(in.NextActionType),
+		SchemaVersion:     SchemaVersion,
+		TaskID:            strings.TrimSpace(in.TaskID),
+		Domain:            strings.TrimSpace(in.Domain),
+		Status:            strings.TrimSpace(in.Status),
+		TitleAlias:        strings.TrimSpace(in.TitleAlias),
+		GateSummary:       strings.TrimSpace(in.GateSummary),
+		DiagnosticExcerpt: CleanDiagnostic(in.DiagnosticExcerpt),
+		ErrorCodes:        []string{},
+		Metrics:           in.Metrics,
+		ArtifactURLs:      []string{},
+		NextActionType:    strings.TrimSpace(in.NextActionType),
 	}
 	var violations []string
 
@@ -464,6 +466,9 @@ func ValidateControlPlaneJSONWithPolicy(raw []byte, policy Policy) error {
 	}
 	if clean.SeverityCounts != r.SeverityCounts {
 		return errors.New("control-plane receipt violations: severity_counts_not_derived")
+	}
+	if clean.DiagnosticExcerpt != r.DiagnosticExcerpt {
+		return errors.New("control-plane receipt violations: diagnostic_not_sanitized")
 	}
 	if len(clean.Issues) != len(r.Issues) {
 		return errors.New("control-plane receipt violations: issues_not_deduplicated")

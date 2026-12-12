@@ -334,8 +334,11 @@ func (s *Server) handleToolCall(ctx context.Context, caller tier.Tier, id json.R
 	resObj, err := def.handler(ctx, caller, call.Arguments)
 	if err != nil {
 		message := err.Error()
-		if caller == tier.L1 && unsafeMetadata.MatchString(message) {
-			message = receipt.CodeControlPlaneLeakBlocked
+		if caller == tier.L1 {
+			message = receipt.CleanDiagnostic(message)
+			if message == "" || unsafeMetadata.MatchString(message) {
+				message = receipt.CodeControlPlaneLeakBlocked
+			}
 		}
 		return &rpcResponse{
 			JSONRPC: "2.0",

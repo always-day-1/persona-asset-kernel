@@ -55,18 +55,22 @@ func (k *Kernel) authorizedRepo(ctx context.Context, path string) (string, error
 	if err != nil {
 		return "", err
 	}
-	root, err := k.authorizedDir(gitTopLevel(ctx, dir))
+	root, err := k.authorizedDir(k.gitTopLevel(ctx, dir))
 	if err != nil || !hasPathPrefix(dir, root) {
 		return "", errors.New("INVALID_GIT_WORKTREE")
 	}
 	return root, nil
 }
 
-func gitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, "/usr/bin/git", append([]string{
+func (k *Kernel) gitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
+	git, err := k.executable("git")
+	if err != nil {
+		return &exec.Cmd{Err: err}
+	}
+	cmd := exec.CommandContext(ctx, git, append([]string{
 		"-C", dir, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.untrackedCache=false",
 	}, args...)...)
-	cmd.Env = []string{"PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL="}
+	cmd.Env = []string{"PATH=" + filepath.Dir(git), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL="}
 	return cmd
 }
 
