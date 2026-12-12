@@ -1,20 +1,17 @@
 package repokernel
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
 	"github.com/always-day-1/persona-asset-kernel/internal/llm"
@@ -29,16 +26,40 @@ type Kernel struct {
 	mu      sync.Mutex
 	bundles map[string]*bundleState
 	wtLocks map[string]*sync.Mutex
+	roots   map[string]os.FileInfo
+	blocked map[string]bool
 }
 
 func New(cfg *config.Config, vcs VCSProvider, llmClient llm.Client) *Kernel {
+	roots := make(map[string]os.FileInfo)
+	for _, path := range cfg.Domains.ControlledPaths {
+		if root, err := canonicalDir(path); err == nil {
+			if info, err := os.Lstat(root); err == nil && info.IsDir() {
+				roots[root] = info
+			}
+		}
+	}
 	return &Kernel{
 		cfg:     cfg,
 		vcs:     vcs,
 		llm:     llmClient,
 		bundles: map[string]*bundleState{},
 		wtLocks: map[string]*sync.Mutex{},
+		roots:   roots,
+		blocked: map[string]bool{},
 	}
+}
+
+func (k *Kernel) uncertain(root string) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.blocked[root]
+}
+
+func (k *Kernel) quarantine(root string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.blocked[root] = true
 }
 
 // lockWorktree serializes packet work on one worktree root.
@@ -165,7 +186,7 @@ func (k *Kernel) Tree(ctx context.Context, req TreeRequest) (TreeResult, error) 
 		maxEntries = 200
 	}
 
-	base, err := filepath.Abs(req.Worktree)
+	base, err := k.authorizedDir(req.Worktree)
 	if err != nil {
 		return TreeResult{}, err
 	}
@@ -226,7 +247,7 @@ func (k *Kernel) Tree(ctx context.Context, req TreeRequest) (TreeResult, error) 
 
 type VerifyGateRequest struct {
 	Worktree       string   `json:"worktree"`
-	Gate           string   `json:"gate"` // preset name or direct allowed command string
+	Gate           string   `json:"gate"`
 	TimeoutSeconds int      `json:"timeout_seconds,omitempty"`
 	ByproductGlobs []string `json:"byproduct_globs,omitempty"`
 }
@@ -248,13 +269,20 @@ func (k *Kernel) VerifyGate(ctx context.Context, req VerifyGateRequest) (VerifyG
 	if strings.TrimSpace(req.Worktree) == "" || strings.TrimSpace(req.Gate) == "" {
 		return VerifyGateResult{}, errors.New("worktree and gate are required")
 	}
-	for _, g := range req.ByproductGlobs {
-		if err := packet.ValidateGate(packet.ExecutableGate{ID: "gate", Command: req.Gate, ByproductGlobs: []string{g}}); err != nil {
-			return VerifyGateResult{}, err
-		}
+	if err := packet.ValidateGate(packet.ExecutableGate{ID: "gate", Command: req.Gate, ByproductGlobs: req.ByproductGlobs}); err != nil {
+		return VerifyGateResult{}, err
+	}
+	root, err := k.authorizedRepo(ctx, req.Worktree)
+	if err != nil {
+		return VerifyGateResult{}, err
+	}
+	unlock := k.lockWorktree(root)
+	defer unlock()
+	if k.uncertain(root) {
+		return VerifyGateResult{}, errUncertain
 	}
 	res, _, err := k.runGate(ctx, gateRun{
-		worktree:       req.Worktree,
+		worktree:       root,
 		gate:           req.Gate,
 		timeoutSeconds: req.TimeoutSeconds,
 		byproducts:     req.ByproductGlobs,
@@ -268,113 +296,7 @@ type gateRun struct {
 	gate           string
 	timeoutSeconds int
 	byproducts     []string
-	// enforceScope reverts and fails on non-byproduct changes outside allowed.
-	enforceScope bool
-	allowed      []string
-}
-
-func (k *Kernel) runGate(ctx context.Context, run gateRun) (VerifyGateResult, string, error) {
-	rawCmd := strings.TrimSpace(run.gate)
-	if preset, ok := k.cfg.Gates.Presets[rawCmd]; ok {
-		rawCmd = strings.TrimSpace(preset)
-	}
-	argv, err := parseSafeCommand(rawCmd, k.cfg.Gates.AllowedCommands)
-	if err != nil {
-		return VerifyGateResult{
-			Gate:      run.gate,
-			Passed:    false,
-			ExitCode:  126,
-			RuleCodes: []string{"GATE_COMMAND_DENIED"},
-		}, "", err
-	}
-
-	timeout := time.Duration(run.timeoutSeconds) * time.Second
-	if timeout <= 0 {
-		timeout = 180 * time.Second
-	}
-	runCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	// Snapshot the repository root before the run so byproducts can be told
-	// apart from edits. Outside git, isolation is limited to env redirection.
-	var pre *wtSnapshot
-	snapErr := errors.New("not a git worktree")
-	if abs, err := filepath.Abs(run.worktree); err == nil {
-		if top := gitTopLevel(ctx, abs); top != "" {
-			if resolved, err := filepath.EvalSymlinks(top); err == nil {
-				top = resolved
-			}
-			pre, snapErr = takeSnapshot(ctx, top)
-		}
-	}
-
-	scratch, err := os.MkdirTemp("", "asset-kernel-gate-")
-	if err != nil {
-		return VerifyGateResult{}, "", err
-	}
-	defer os.RemoveAll(scratch)
-
-	start := time.Now()
-	cmd := exec.CommandContext(runCtx, argv[0], argv[1:]...)
-	cmd.Dir = run.worktree
-	// Route interpreter caches and temp files outside the worktree.
-	cmd.Env = append(os.Environ(),
-		"PYTHONDONTWRITEBYTECODE=1",
-		"PYTHONPYCACHEPREFIX="+filepath.Join(scratch, "pycache"),
-		"TMPDIR="+scratch,
-	)
-	var combined bytes.Buffer
-	cmd.Stdout = &combined
-	cmd.Stderr = &combined
-	runErr := cmd.Run()
-	elapsed := time.Since(start).Milliseconds()
-
-	exitCode := 0
-	var codes []string
-	if runErr == nil {
-		codes = []string{"GATE_PASS"}
-	} else if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-		exitCode = 124
-		codes = []string{"GATE_TIMEOUT"}
-	} else {
-		var exitErr *exec.ExitError
-		if errors.As(runErr, &exitErr) {
-			exitCode = exitErr.ExitCode()
-		} else {
-			exitCode = 1
-		}
-		codes = classifyGateFailureCodes(argv[0], exitCode, combined.String())
-	}
-
-	res := VerifyGateResult{
-		Gate:       run.gate,
-		Passed:     exitCode == 0,
-		ExitCode:   exitCode,
-		RuleCodes:  codes,
-		DurationMs: elapsed,
-	}
-	if snapErr == nil {
-		globs := append(append([]string{}, k.cfg.Gates.ByproductGlobs...), run.byproducts...)
-		changed, _ := deltaSince(ctx, pre)
-		var byproducts, sideEffects []string
-		for _, rel := range changed {
-			switch {
-			case matchesAnyGlob(globs, rel):
-				byproducts = append(byproducts, rel)
-			case run.enforceScope && !pathAllowed(rel, run.allowed):
-				sideEffects = append(sideEffects, rel)
-			}
-		}
-		restorePaths(ctx, pre, byproducts)
-		restorePaths(ctx, pre, sideEffects)
-		res.ByproductsCleaned = len(byproducts)
-		res.SideEffectsReverted = len(sideEffects)
-		if len(sideEffects) > 0 {
-			res.Passed = false
-			res.RuleCodes = append(res.RuleCodes, packet.CodeGateSideEffect)
-		}
-	}
-	return res, combined.String(), nil
+	snapshot       *wtSnapshot
 }
 
 func matchesAnyGlob(globs []string, rel string) bool {
@@ -394,34 +316,30 @@ func (k *Kernel) DraftPR(ctx context.Context, req DraftPRRequest) (DraftPRResult
 	if strings.TrimSpace(req.Worktree) == "" || strings.TrimSpace(req.Title) == "" {
 		return DraftPRResult{}, errors.New("worktree and title are required")
 	}
-	if req.RepoSlug == "" {
-		if info, err := k.Classify(ctx, req.Worktree); err == nil {
-			req.RepoSlug = info.RepoSlug
-		}
+	root, err := k.authorizedRepo(ctx, req.Worktree)
+	if err != nil {
+		return DraftPRResult{}, err
 	}
-	if req.HeadBranch == "" {
-		req.HeadBranch = gitCurrentBranch(ctx, req.Worktree)
+	unlock := k.lockWorktree(root)
+	defer unlock()
+	if k.uncertain(root) {
+		return DraftPRResult{}, errUncertain
 	}
+	info, err := k.Classify(ctx, root)
+	head := gitCurrentBranch(ctx, root)
+	if err != nil || info.RepoSlug == "" || head == "" || head == "HEAD" ||
+		(req.RepoSlug != "" && req.RepoSlug != info.RepoSlug) || (req.HeadBranch != "" && req.HeadBranch != head) {
+		return DraftPRResult{}, errors.New("DRAFT_TARGET_DENIED")
+	}
+	req.Worktree, req.RepoSlug, req.HeadBranch = root, info.RepoSlug, head
 	if req.BaseBranch == "" {
 		req.BaseBranch = "main"
 	}
+	if strings.HasPrefix(req.BaseBranch, "-") || gitCommand(ctx, root, "check-ref-format", "refs/heads/"+req.BaseBranch).Run() != nil {
+		return DraftPRResult{}, errors.New("DRAFT_TARGET_DENIED")
+	}
 	req.Draft = true
 	return k.vcs.CreateDraftPR(ctx, req)
-}
-
-func parseSafeCommand(raw string, allowed []string) ([]string, error) {
-	if strings.ContainsAny(raw, ";|&`$\n\r<>") {
-		return nil, errors.New("GATE_POLICY_DENIED: shell metacharacters are forbidden in gate command")
-	}
-	argv := strings.Fields(raw)
-	if len(argv) == 0 {
-		return nil, errors.New("empty gate command")
-	}
-	bin := filepath.Base(argv[0])
-	if !slices.Contains(allowed, bin) {
-		return nil, fmt.Errorf("GATE_POLICY_DENIED: executable %q is not in allowed_commands", bin)
-	}
-	return argv, nil
 }
 
 func classifyGateFailureCodes(bin string, exitCode int, output string) []string {
@@ -442,18 +360,6 @@ func classifyGateFailureCodes(bin string, exitCode int, output string) []string 
 	return codes
 }
 
-func safeJoin(base, rel string) (string, error) {
-	cleanRel := filepath.Clean(rel)
-	if filepath.IsAbs(cleanRel) || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("PATH_TRAVERSAL_DENIED: %q escapes worktree", rel)
-	}
-	full := filepath.Join(base, cleanRel)
-	if !hasPathPrefix(full, base) {
-		return "", fmt.Errorf("PATH_TRAVERSAL_DENIED: %q escapes worktree", rel)
-	}
-	return full, nil
-}
-
 func hasPathPrefix(target, prefix string) bool {
 	t := filepath.Clean(target)
 	p := filepath.Clean(prefix)
@@ -464,7 +370,7 @@ func hasPathPrefix(target, prefix string) bool {
 }
 
 func gitTopLevel(ctx context.Context, dir string) string {
-	cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--show-toplevel")
+	cmd := gitCommand(ctx, dir, "rev-parse", "--show-toplevel")
 	out, err := cmd.Output()
 	if err != nil {
 		return ""
@@ -473,7 +379,7 @@ func gitTopLevel(ctx context.Context, dir string) string {
 }
 
 func gitCurrentBranch(ctx context.Context, dir string) string {
-	cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--abbrev-ref", "HEAD")
+	cmd := gitCommand(ctx, dir, "rev-parse", "--abbrev-ref", "HEAD")
 	out, err := cmd.Output()
 	if err != nil {
 		return ""
@@ -482,7 +388,7 @@ func gitCurrentBranch(ctx context.Context, dir string) string {
 }
 
 func gitRemoteHostAndSlug(ctx context.Context, dir string) ([]string, string) {
-	cmd := exec.CommandContext(ctx, "git", "-C", dir, "remote", "-v")
+	cmd := gitCommand(ctx, dir, "remote", "-v")
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, ""

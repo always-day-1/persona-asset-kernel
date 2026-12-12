@@ -2,6 +2,7 @@ package receipt
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -39,6 +40,7 @@ const (
 	CodeOutOfBoundsReverted     = "OUT_OF_BOUNDS_REVERTED"
 	CodeGateFailed              = "GATE_FAILED"
 	CodeBudgetExceeded          = "BUDGET_EXCEEDED"
+	CodeIssueConflict           = "ISSUE_SEVERITY_CONFLICT"
 )
 
 const (
@@ -109,19 +111,28 @@ type SeverityCounts struct {
 
 // ControlPlaneReceipt is the strict schema returned to the L1 control plane.
 type ControlPlaneReceipt struct {
-	SchemaVersion  string         `json:"schema_version"`
-	TaskID         string         `json:"task_id"`
-	Domain         string         `json:"domain"`
-	Status         string         `json:"status"`
-	TitleAlias     string         `json:"title_alias,omitempty"`
-	GateSummary    string         `json:"gate_summary"`
-	ErrorCodes     []string       `json:"error_codes"`
-	Issues         []Issue        `json:"issues"`
-	SeverityCounts SeverityCounts `json:"severity_counts"`
-	Metrics        Metrics        `json:"metrics"`
-	ArtifactURLs   []string       `json:"artifact_urls"`
-	NextActionType string         `json:"next_action_type"`
-	Audit          *AuditStatus   `json:"audit,omitempty"`
+	SchemaVersion    string         `json:"schema_version"`
+	TaskID           string         `json:"task_id"`
+	Domain           string         `json:"domain"`
+	Status           string         `json:"status"`
+	TitleAlias       string         `json:"title_alias,omitempty"`
+	GateSummary      string         `json:"gate_summary"`
+	ErrorCodes       []string       `json:"error_codes"`
+	Issues           []Issue        `json:"issues"`
+	SeverityCounts   SeverityCounts `json:"severity_counts"`
+	Metrics          Metrics        `json:"metrics"`
+	ArtifactURLs     []string       `json:"artifact_urls"`
+	NextActionType   string         `json:"next_action_type"`
+	Audit            *AuditStatus   `json:"audit,omitempty"`
+	CheckpointSHA256 string         `json:"checkpoint_sha256,omitempty"`
+}
+
+func Checkpoint(domain string, request, baseline any, artifact string) string {
+	encoded, err := json.Marshal([]any{"packet.v1", domain, request, baseline, artifact})
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(encoded))
 }
 
 // Policy carries deployment-specific limits that are not part of the schema.
@@ -151,7 +162,8 @@ var (
 		NextActionEscalateInnerBrain: true,
 		NextActionConfirmPolicy:      true,
 	}
-	severityRank = map[string]int{SeverityP0: 0, SeverityP1: 1, SeverityP2: 2, SeverityP3: 3}
+	validSeverity = map[string]bool{SeverityP0: true, SeverityP1: true, SeverityP2: true, SeverityP3: true}
+	digestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 	taskIDPattern    = regexp.MustCompile(`^[A-Za-z0-9._:/-]{1,96}$`)
 	errorCodePattern = regexp.MustCompile(`^[A-Z][A-Z0-9_:-]{1,63}$`)
@@ -194,9 +206,6 @@ func ValidGateSummary(s string) bool {
 		!severityTokenPattern.MatchString(s) && !ContainsLeak(s)
 }
 
-// DeriveIssues validates and deduplicates issues by issue_id. A repeated
-// issue_id keeps its most severe classification. Invalid entries are dropped
-// and reported.
 func DeriveIssues(in []Issue) ([]Issue, SeverityCounts, []string) {
 	var violations []string
 	byID := map[string]int{}
@@ -208,13 +217,14 @@ func DeriveIssues(in []Issue) ([]Issue, SeverityCounts, []string) {
 			violations = append(violations, "issue_id_invalid")
 			continue
 		}
-		if _, ok := severityRank[sev]; !ok {
+		if !validSeverity[sev] {
 			violations = append(violations, "issue_severity_invalid")
 			continue
 		}
 		if idx, ok := byID[id]; ok {
-			if severityRank[sev] < severityRank[out[idx].Severity] {
-				out[idx].Severity = sev
+			if out[idx].Severity != "" && out[idx].Severity != sev {
+				out[idx].Severity = ""
+				violations = append(violations, "issue_severity_conflict")
 			}
 			continue
 		}
@@ -225,6 +235,7 @@ func DeriveIssues(in []Issue) ([]Issue, SeverityCounts, []string) {
 		byID[id] = len(out)
 		out = append(out, Issue{IssueID: id, Severity: sev})
 	}
+	out = slices.DeleteFunc(out, func(issue Issue) bool { return issue.Severity == "" })
 	var counts SeverityCounts
 	for _, is := range out {
 		switch is.Severity {
@@ -264,6 +275,13 @@ func RedactWithPolicy(in ControlPlaneReceipt, policy Policy) (ControlPlaneReceip
 	}
 	var violations []string
 
+	if in.CheckpointSHA256 != "" {
+		if digestPattern.MatchString(in.CheckpointSHA256) && in.Audit != nil && in.Audit.Level == AuditLevelPacket {
+			out.CheckpointSHA256 = in.CheckpointSHA256
+		} else {
+			violations = append(violations, "invalid_checkpoint")
+		}
+	}
 	if out.Metrics.DurationMs < 0 {
 		out.Metrics.DurationMs = 0
 	}
@@ -325,6 +343,13 @@ func RedactWithPolicy(in ControlPlaneReceipt, policy Policy) (ControlPlaneReceip
 	out.SeverityCounts = counts
 
 	seenCode := map[string]bool{}
+	if slices.Contains(issueViolations, "issue_severity_conflict") {
+		out.ErrorCodes = append(out.ErrorCodes, CodeIssueConflict)
+		seenCode[CodeIssueConflict] = true
+		out.Status = StatusGateFailed
+		out.GateSummary = CodeIssueConflict
+		out.NextActionType = NextActionEscalateInnerBrain
+	}
 	for _, code := range in.ErrorCodes {
 		c := strings.TrimSpace(code)
 		if c == "" {
@@ -362,7 +387,7 @@ func RedactWithPolicy(in ControlPlaneReceipt, policy Policy) (ControlPlaneReceip
 	}
 
 	if len(violations) > 0 {
-		if !seenCode[CodeControlPlaneLeakBlocked] {
+		if !seenCode[CodeControlPlaneLeakBlocked] && slices.ContainsFunc(violations, func(reason string) bool { return reason != "issue_severity_conflict" }) {
 			out.ErrorCodes = append(out.ErrorCodes, CodeControlPlaneLeakBlocked)
 		}
 		if out.Status == StatusOK {

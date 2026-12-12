@@ -109,7 +109,7 @@ func TestSeverityCountsDerivedOnlyFromDedupedIssues(t *testing.T) {
 		GateSummary: "REVIEW_DONE(issues=3)",
 		Issues: []Issue{
 			{IssueID: "SharedLoadLock", Severity: "P0"},
-			{IssueID: "SharedLoadLock", Severity: "P1"}, // duplicate keeps P0
+			{IssueID: "SharedLoadLock", Severity: "P0"},
 			{IssueID: "EditDelete", Severity: "p1"},
 			{IssueID: "bad id with spaces", Severity: "P0"},
 			{IssueID: "X-1", Severity: "CRITICAL"},
@@ -137,6 +137,42 @@ func TestSeverityCountsDerivedOnlyFromDedupedIssues(t *testing.T) {
 		if len(v) == 0 || out.GateSummary != "REDACTED_BY_CONTROL_PLANE_GATE" {
 			t.Fatalf("summary %q must be redacted, got %q %v", s, out.GateSummary, v)
 		}
+	}
+}
+
+func TestIssueConflictBlocksInEitherOrder(t *testing.T) {
+	for _, levels := range [][]string{{"P1", "P0", "P1"}, {"p0", "P1", "P0"}} {
+		out := BuildReviewReceipt(ReviewReceiptRequest{TaskID: "review", Issues: []Issue{
+			{"same", levels[0]}, {"same ", levels[1]}, {"same", levels[2]}, {"other", "P2"},
+		}}, Policy{})
+		if out.Status != StatusGateFailed || len(out.ErrorCodes) != 1 || out.ErrorCodes[0] != CodeIssueConflict || out.SeverityCounts != (SeverityCounts{P2: 1}) || len(out.Issues) != 1 {
+			t.Fatalf("conflict passed: %+v", out)
+		}
+		raw, _ := json.Marshal(out)
+		if err := ValidateControlPlaneJSON(raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestCheckpointBindsPlanBaseAndArtifact(t *testing.T) {
+	first := Checkpoint("repo", map[string]int{"a": 1, "b": 2}, "base", "out")
+	if first != Checkpoint("repo", map[string]int{"b": 2, "a": 1}, "base", "out") {
+		t.Fatal("unstable map")
+	}
+	for _, other := range []string{Checkpoint("repo", nil, "base", "out"), Checkpoint("repo", map[string]int{"a": 1, "b": 2}, "changed", "out"), Checkpoint("repo", map[string]int{"a": 1, "b": 2}, "base", "new")} {
+		if first == other {
+			t.Fatal("stale checkpoint reused")
+		}
+	}
+	packet := ControlPlaneReceipt{Domain: "repo", TaskID: "p", Status: StatusOK, GateSummary: "PASS", NextActionType: NextActionNone, Audit: &AuditStatus{Level: AuditLevelPacket, ArtifactBinding: BindingDisabled}, CheckpointSHA256: first}
+	clean, issues := RedactForControlPlane(packet)
+	if len(issues) != 0 || clean.CheckpointSHA256 != first {
+		t.Fatalf("%+v %v", clean, issues)
+	}
+	packet.CheckpointSHA256 = "invalid"
+	if clean, _ = RedactForControlPlane(packet); clean.Status == StatusOK || clean.CheckpointSHA256 != "" {
+		t.Fatal("invalid digest accepted")
 	}
 }
 

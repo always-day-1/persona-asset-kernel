@@ -1,12 +1,12 @@
 # persona-asset-kernel
 
-Generic two-layer Asset Kernel extension for Persona: **0-LLM deterministic primitives** + **bounded inner-model execution packets**, guarded by transport-bound caller tiers and a strict **ControlPlaneReceipt v2** redaction boundary.
+**[Read the design and data boundary first](DESIGN.md)**. The external commander plans and coordinates. Only in-domain workers and tools operate on source files and document bodies.
 
 ## Architecture Overview
 
 `persona-asset-kernel` aligns tier numbering with asset-classification depth from outside in:
 
-- **L1 Control Plane (Outermost Master Brain)**: Orchestrates goals, physically isolated from high-classification asset bodies, and consumes only structured `ControlPlaneReceipt.v2` receipts.
+- **L1 control plane** uses real titles, outlines, repository names, paths, abstract evidence, safe original errors and `ControlPlaneReceipt.v2` results.
 - **L2 Optional Domain Reasoner (Detachable Middle Layer)**: Authorized in-domain reasoning model engaged on demand for ambiguous or exploratory tasks. Routine bounded tasks support direct **`L1 -> L3`** two-layer execution without requiring L2.
 - **L3 Asset Kernel (Innermost Layer — this plugin)**: Exposes deterministic 0-LLM primitives plus short-session bounded execution packets (`max_turns <= 3`) backed exclusively by whitelisted `inner_llm` pools and pluggable `doc_provider` / `vcs_provider` adapters.
 
@@ -27,7 +27,7 @@ This repository contains zero organization-specific hostnames, endpoints, provid
 
 See [`config.example.yaml`](config.example.yaml) for the complete schema covering:
 
-- `domains.controlled_hosts`, `domains.controlled_paths`, `domains.open_hosts`
+- `domains.controlled_hosts`, `domains.controlled_paths`, `domains.open_hosts`, `domains.controlled_docs`, `domains.allowed_folders`
 - `providers.doc` / `providers.vcs` external JSON CLI bridges
 - `inner_llm.pools` whitelisted endpoints (`openai_compatible` or `command`)
 - `gates.allowed_commands` and named `gates.presets`
@@ -38,7 +38,7 @@ The caller tier is **never** read from request arguments. It is bound to the tra
 
 | Transport | Tier | Tools routed |
 |---|---|---|
-| `$RUNTIME_DIR/l1.sock` (`--l1-socket`, mode `0600`) | L1 control plane | every tool except `repo_slice` and `review_receipt` |
+| `$RUNTIME_DIR/l1.sock` (`--l1-socket`, mode `0600`) | L1 control plane | 8 tools |
 | `$RUNTIME_DIR/l2.sock` (`--l2-socket`, mode `0600`) | L2 domain reasoner | all tools, including `repo_slice` |
 | stdio | `--stdio-tier` (default `L1`) | as above for the chosen tier |
 
@@ -46,19 +46,24 @@ The caller tier is **never** read from request arguments. It is bound to the tra
 - Any argument named `caller_tier` (or `tier`) is rejected with `-32002 tier_claim_forbidden`; all tool arguments are decoded strictly (unknown fields fail).
 - Sockets are created in a `0700` runtime directory, chmod `0600`, and on Linux peers with a different uid are dropped (`SO_PEERCRED`).
 - Give the L1 sandbox only `l1.sock`; mount `l2.sock` only into authorized in-domain sessions.
+- Keep the private directory at `0700`. Leave the persistent lock files in place after shutdown.
 
 ## Exposed MCP Tools
 
 | Domain | Layer | Tool | Tiers | Behavior |
 |---|---|---|---|---|
-| Document | 0-LLM | `doc_outline` / `doc_meta` / `doc_move` / `doc_patch` | L1, L2 | Provider-backed deterministic primitives |
+| Document | 0-LLM | `doc_outline` / `doc_meta` | L1, L2 | Structure and metadata |
+| Document | 0-LLM | `doc_move` / `doc_patch` | L2 | Scoped move or conditional patch |
 | Document | Bounded LLM | `doc_exec_packet` | L1, L2 | Section-scoped rewrite under an acceptance contract; checked before the write and re-checked on the bytes read back by section id |
-| Repository | 0-LLM | `repo_classify` / `repo_tree` / `repo_draft_pr` | L1, L2 | Classification, bounded listing, draft PR |
+| Repository | 0-LLM | `repo_classify` / `repo_tree` | L1, L2 | Classification and bounded listing |
+| Repository | 0-LLM | `repo_draft_pr` | L2 | Draft PR |
 | Repository | 0-LLM | `repo_verify_gate` | L1, L2 | Whitelisted command, raw `exit_code` + `rule_codes`, byproducts cleaned |
 | Repository | 0-LLM | `repo_slice` | L2 | `lines` / `symbol` / `const` / `callers` slices with audit fields |
 | Repository | Bounded LLM | `repo_exec_packet` | L1, L2 | Scoped edits under an acceptance contract with auto-revert |
 | Repository | 0-LLM | `repo_bundle_close` | L1, L2 | Cross-packet joint gates and invariants |
 | Review | 0-LLM | `review_receipt` | L2 | Receipt whose severity counts derive from structured issues |
+
+The default extension allows the four metadata tools and `repo_verify_gate` over L1 stdio. See the [full transport contract](DESIGN.md#two-capability-layers-and-two-caller-tiers) for separately provisioned sessions.
 
 ## Symbol and Call-Chain Slices (`repo_slice`)
 
@@ -80,7 +85,7 @@ Every slice reports `resolved_path`, `start_line`, `end_line`, `truncated`, `nex
   "task_id": "d1-r4",
   "bundle_id": "dr-rewrite",
   "intent": "replace the git backup step with incremental snapshots",
-  "worktree": "/srv/work/docs",
+  "worktree": "/srv/workspace/worktrees/managed/docs",
   "allowed_paths": ["runbook/backup.md"],
   "must_change": [{"id": "step", "path": "runbook/backup.md", "pattern": "incremental"}],
   "must_not": [{"id": "zero-creds", "pattern": "(?i)credential|token|\\.ssh"}],
@@ -89,7 +94,7 @@ Every slice reports `resolved_path`, `start_line`, `end_line`, `truncated`, `nex
     {"id": "links", "paths": ["runbook/**"], "pattern": "\\]\\(https://", "mode": "non_decreasing"}
   ],
   "executable_gates": [
-    {"id": "lint", "command": "make lint", "byproduct_globs": ["build/*.tmp"]}
+    {"id": "lint", "command": "go_vet"}
   ]
 }
 ```
@@ -97,7 +102,7 @@ Every slice reports `resolved_path`, `start_line`, `end_line`, `truncated`, `nex
 - The packet delta is measured against a snapshot taken when the packet starts, so earlier packets of a bundle and pre-existing local edits are never attributed to it.
 - `must_not` is a hard deny over lines the packet **added** (or, with `path_glob` only, over touching matching paths); the whole delta is reverted.
 - `invariants` count `literal` / `pattern` occurrences over `paths` before and after (`preserve`, `non_decreasing`, `exact`).
-- `executable_gates` run with `PYTHONDONTWRITEBYTECODE=1`, a private `PYTHONPYCACHEPREFIX` and `TMPDIR`; paths matching `gates.byproduct_globs` or the gate's `byproduct_globs` are removed afterwards and never trigger an out-of-bounds revert. Any other change outside `allowed_paths` made by a gate is reverted and fails the gate (`GATE_SIDE_EFFECT_REVERTED`).
+- `executable_gates` accept only the configured `go_test` and `go_vet` presets, with a maximum timeout of 180 seconds. Linux gates require `/usr/bin/bwrap` and `/usr/local/go`. They use a private, offline copy with CGO disabled. The snapshot limit is 50,000 files and 256 MiB.
 - `OK` requires every gate, `must_change` and invariant to pass. Violations surface as error codes such as `MUST_NOT_HIT:ZERO_CREDS`, `INVARIANT_BROKEN:TOTALS`, `MUST_CHANGE_UNMET:STEP`.
 - `repo_bundle_close {bundle_id, worktree, required_packets, joint_gates, invariants}` requires every listed packet to have finished `OK`, then runs the joint gates and checks invariants against the bundle baseline.
 
@@ -120,7 +125,7 @@ Every slice reports `resolved_path`, `start_line`, `end_line`, `truncated`, `nex
 }
 ```
 
-- `severity_counts` is always derived from `issues[]` deduplicated by `issue_id` (a repeated id keeps its most severe level). Supplied counts that disagree are a violation; severity tokens such as `P0=1` in `gate_summary` are rejected.
+- `severity_counts` is derived from `issues[]`. Identical findings count once. Conflicting levels block acceptance with `ISSUE_SEVERITY_CONFLICT`. Accepted packets include `checkpoint_sha256` for optional `checkpoints` comparison at bundle close.
 - `gate_summary` must match `TOKEN` or `TOKEN(args)` (≤128 chars); `title_alias` is a short ASCII public alias.
 - `artifact_urls` accept only `https` URLs without userinfo, query, fragment or percent-escapes, optionally restricted to `receipt.allowed_artifact_hosts`.
 - Strict validation rejects unknown fields, duplicate JSON keys and `v1` receipts; any violation adds `CONTROL_PLANE_LEAK_BLOCKED` and prevents `OK`.
@@ -128,17 +133,21 @@ Every slice reports `resolved_path`, `start_line`, `end_line`, `truncated`, `nex
 
 ## Document Read-Back Gate
 
+Configure exact document IDs and move destinations. Supply `expected_revision` for `doc_patch` and `doc_exec_packet`. A missing condition or a provider without conditional writes yields `DOC_DRAFT_ONLY`. Set `ASSET_KERNEL_DOC_JOURNAL_DIR` to a private directory for snapshots, operation steps and recovery observations. Reconcile `DOC_WRITE_UNCERTAIN` before retrying.
+
 `doc_exec_packet` pins every allowed section (id, heading, level, outline position, full content) before prompting, re-reads the document right before writing (`DOC_BASE_CHANGED` if anything moved, nothing written), then reads the committed state back by the same section ids. `OK` requires every patched section to have changed (`DOC_READBACK_TARGET_UNCHANGED`), no new duplicate top-level or same-named sibling heading (`DOC_READBACK_DUPLICATE_HEADING`), an identical outline outside the allowed subtrees (`DOC_READBACK_BOUNDARY_CHANGED`), byte-identical protected sections (`DOC_READBACK_PROTECTED_CHANGED`), and the acceptance contract to hold on the committed bytes. `artifact_sha256` is computed from the read-back bytes, never from the proposed text.
 
 ## Inner-Model Audit Trace
+
+The example enables `inner_llm.require_audit`. Set both trace and witness locations before running packets. Missing evidence or a write error prevents acceptance. With this option off, unconfigured sinks remain optional.
 
 Set `ASSET_KERNEL_LLM_TRACE_FILE=/path/llm_trace.jsonl` to append one line per inner-model **attempt** with `ts` (RFC3339), `trace_tag` (`task_id/turn-N`), `attempt`, `pool`, `model`, `http_status`, `request_id` (gateway `x-request-id`), `upstream_id` (response `id`), `request_sha256`, `response_sha256` (exact bytes received), token usage, `content_sha256`, and per-call slice/artifact audit fields: `slice_audit` (`"attached"` or `"not_applicable"`), `slice_manifest_sha256`, `slice_count`, `any_truncated`, and `artifact_sha256` (bound automatically on accepted `repo_exec_packet` / `doc_exec_packet` runs, or via `review_receipt` `artifact_sha256` + `trace_tags`). Prompts, source slices, and completions are never written.
 
 Input-manifest fields extend that contract without changing it: `raw_slice_manifest_sha256` (file versions and slices before budget trimming), `effective_slice_manifest_sha256` (exactly the bytes that reached the model, omitted inputs excluded), `truncation_reason` (`window`, `budget_trimmed`, `budget_exhausted`), `witness_sha256`, and `attempt_status` (`ok`/`error`).
 
-Artifact binding is strict: when tracing is on, an accepted packet must bind its digest to at least one successful trace line of its own, otherwise the receipt is `ERROR` / `TRACE_ARTIFACT_BIND_FAILED`; `review_receipt` fails the call when a requested binding cannot be made (including tracing off).
+With tracing on, a packet needs a successful trace binding. Strong audit checks the attempt IDs and input witnesses for the current run, including retries. Missing or unwritable sinks fail explicitly. Strong review receipts require both `trace_tags` and `artifact_sha256`.
 
-Set `ASSET_KERNEL_AUDIT_WITNESS_DIR=/path/in-domain/witness` (off by default) to write, before each attempt is sent, an in-domain input witness (`attempts/<tag>/attempt-<n>-<ns>.json`, mode `0600` in `0700` directories) listing every input with `worktree_file_sha256`, `effective_start_line`/`effective_end_line`/`effective_ranges`, `effective_bytes`, `truncated`, `budget_trimmed`, `truncation_reason` and `effective_slice_sha256`, plus content-addressed `blobs/<sha256>` of each input version and both prompts, so retries and later turns stay replayable after earlier turns edited the files. Accepted packets also write an artifact read-back record under `records/`. If the witness cannot be written the attempt fails closed and nothing is sent. Witness files never leave the domain and are never returned to L1 or sent to the gateway.
+Set `ASSET_KERNEL_AUDIT_WITNESS_DIR=/path/in-domain/witness` to record input versions, ranges and truncation before each attempt. Each `attempts/<tag>/attempt-<n>-<id>.json` has a random attempt ID. Private directories use `0700` and files use `0600`. The `blobs/` directory holds content-addressed inputs and prompts. The `records/` directory holds artifact read-back evidence. Keep both in-domain. A failed witness write stops the request.
 
 ## Build, Install & Verify
 

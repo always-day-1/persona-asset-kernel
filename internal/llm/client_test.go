@@ -5,10 +5,25 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
 )
+
+func TestRouterRejectsRedirectBeforeForwarding(t *testing.T) {
+	var hits atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { hits.Add(1) }))
+	defer other.Close()
+	route := httptest.NewServer(http.RedirectHandler(other.URL, http.StatusTemporaryRedirect))
+	defer route.Close()
+	router := NewRouter(config.InnerLLMConfig{DefaultPool: "worker", Pools: map[string]config.LLMPoolConfig{
+		"worker": {Kind: "openai_compatible", Model: "inner", Endpoint: route.URL},
+	}})
+	if _, err := router.Complete(context.Background(), CompletionRequest{UserPrompt: "domain input"}); err == nil || hits.Load() != 0 {
+		t.Fatalf("redirect reached %d unapproved targets: %v", hits.Load(), err)
+	}
+}
 
 func TestRouterWhitelistAndOpenAICompatible(t *testing.T) {
 	var gotAuth string

@@ -21,6 +21,9 @@ func ParseYAMLToMap(data []byte) (map[string]any, error) {
 		if err := json.Unmarshal([]byte(trimmed), &out); err != nil {
 			return nil, fmt.Errorf("parse json config: %w", err)
 		}
+		if err := checkJSONDuplicates(json.NewDecoder(strings.NewReader(trimmed))); err != nil {
+			return nil, fmt.Errorf("parse json config: %w", err)
+		}
 		return expandEnvInMap(out), nil
 	}
 
@@ -37,7 +40,7 @@ func ParseYAMLToMap(data []byte) (map[string]any, error) {
 			continue
 		}
 		indent := countLeadingSpaces(cleaned)
-		if strings.Contains(cleaned[:indent], "\t") {
+		if strings.HasPrefix(cleaned[indent:], "\t") {
 			return nil, fmt.Errorf("yaml line %d: tabs are not supported for indentation", idx+1)
 		}
 		lines = append(lines, lineItem{
@@ -93,6 +96,9 @@ func ParseYAMLToMap(data []byte) (map[string]any, error) {
 			}
 			key := strings.TrimSpace(txt[:colon])
 			key = unquoteYAML(key)
+			if _, exists := obj[key]; exists {
+				return nil, pos, fmt.Errorf("yaml line %d: duplicate key %q", lineNum, key)
+			}
 			valStr := strings.TrimSpace(txt[colon+1:])
 			pos++
 			if valStr == "" {
@@ -135,15 +141,48 @@ func ParseYAMLToMap(data []byte) (map[string]any, error) {
 		return obj, pos, nil
 	}
 
-	root, _, err := parseBlock(0, lines[0].indent)
+	root, next, err := parseBlock(0, lines[0].indent)
 	if err != nil {
 		return nil, err
+	}
+	if next != len(lines) {
+		return nil, fmt.Errorf("yaml line %d: unexpected indentation or list item", lines[next].num)
 	}
 	m, ok := root.(map[string]any)
 	if !ok {
 		return nil, fmt.Errorf("yaml root must be a mapping")
 	}
 	return expandEnvInMap(m), nil
+}
+
+func checkJSONDuplicates(decoder *json.Decoder) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := token.(json.Delim)
+	if !ok {
+		return nil
+	}
+	keys := make(map[string]bool)
+	for decoder.More() {
+		if delim == '{' {
+			key, err := decoder.Token()
+			if err != nil {
+				return err
+			}
+			name, ok := key.(string)
+			if !ok || keys[name] {
+				return fmt.Errorf("invalid or duplicate key %q", name)
+			}
+			keys[name] = true
+		}
+		if err := checkJSONDuplicates(decoder); err != nil {
+			return err
+		}
+	}
+	_, err = decoder.Token()
+	return err
 }
 
 func stripYAMLComment(line string) string {

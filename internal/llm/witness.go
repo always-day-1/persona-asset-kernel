@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -20,8 +21,8 @@ import (
 // Layout:
 //
 //	<dir>/blobs/<sha256>                               content-addressed input bytes
-//	<dir>/attempts/<tag-dir>/attempt-<n>-<ns>.json     one record per HTTP attempt
-//	<dir>/records/<kind>/<tag-dir>-<ns>.json           artifact read-back records
+//	<dir>/attempts/<tag-dir>/attempt-<n>-<id>.json     one record per HTTP attempt
+//	<dir>/records/<kind>/<tag-dir>-<id>.json           artifact read-back records
 const (
 	WitnessDirEnv = "ASSET_KERNEL_AUDIT_WITNESS_DIR"
 	WitnessSchema = "AssetKernelInputWitness.v1"
@@ -218,10 +219,17 @@ func ensurePrivateDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	return os.Chmod(dir, 0o700)
+	info, err := os.Lstat(filepath.Clean(dir))
+	if err != nil {
+		return err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || int(stat.Uid) != os.Geteuid() || !info.IsDir() || info.Mode().Perm() != 0o700 {
+		return errors.New("witness directory must be private with mode 0700")
+	}
+	return nil
 }
 
-// writePrivateFileAtomic writes data to path (0600) via tmp+rename.
 func writePrivateFileAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	if err := ensurePrivateDir(dir); err != nil {
@@ -242,33 +250,49 @@ func writePrivateFileAtomic(path string, data []byte) error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	if err := tmp.Close(); err != nil {
+	if err := errors.Join(tmp.Sync(), tmp.Close()); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		_ = os.Remove(tmpPath)
+	linkErr := os.Link(tmpPath, path)
+	if err := os.Remove(tmpPath); err != nil {
 		return err
 	}
-	return nil
+	if linkErr != nil {
+		return linkErr
+	}
+	return syncDirectory(dir)
 }
 
 // writeWitnessBlobs persists content-addressed blobs, verifying any existing
 // blob instead of overwriting it.
 func writeWitnessBlobs(dir string, blobs map[string][]byte) error {
+	if err := ensurePrivateDir(dir); err != nil {
+		return err
+	}
+	if err := ensurePrivateDir(filepath.Join(dir, "blobs")); err != nil {
+		return err
+	}
 	for sum, data := range blobs {
 		if SHA256Hex(data) != sum {
 			return fmt.Errorf("blob digest mismatch for %s", sum)
 		}
 		path := filepath.Join(dir, "blobs", sum)
-		if existing, err := os.ReadFile(path); err == nil {
+		if existing, err := readPrivate(path); err == nil {
 			if SHA256Hex(existing) != sum {
 				return fmt.Errorf("existing blob %s is corrupt", sum)
 			}
 			continue
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
 		}
 		if err := writePrivateFileAtomic(path, data); err != nil {
-			return err
+			if !errors.Is(err, os.ErrExist) {
+				return err
+			}
+			if existing, err := readPrivate(path); err != nil || SHA256Hex(existing) != sum {
+				return errors.New("cannot verify concurrent blob")
+			}
 		}
 	}
 	return nil
@@ -278,6 +302,7 @@ func writeWitnessBlobs(dir string, blobs map[string][]byte) error {
 // as blobs so request_sha256 can be recomputed in-domain.
 type attemptWitness struct {
 	Schema                       string              `json:"schema"`
+	AttemptID                    string              `json:"attempt_id"`
 	TS                           string              `json:"ts"`
 	TraceTag                     string              `json:"trace_tag"`
 	Attempt                      int                 `json:"attempt"`
@@ -299,6 +324,7 @@ type attemptWitness struct {
 }
 
 type attemptWitnessInput struct {
+	id        string
 	tag       string
 	attempt   int
 	pool      string
@@ -335,6 +361,7 @@ func writeAttemptWitness(dir string, in attemptWitnessInput) (string, error) {
 	}
 	rec := attemptWitness{
 		Schema:                       WitnessSchema,
+		AttemptID:                    in.id,
 		TS:                           time.Now().UTC().Format(time.RFC3339Nano),
 		TraceTag:                     in.tag,
 		Attempt:                      in.attempt,
@@ -359,12 +386,83 @@ func writeAttemptWitness(dir string, in attemptWitnessInput) (string, error) {
 		return "", err
 	}
 	raw = append(raw, '\n')
-	name := fmt.Sprintf("attempt-%d-%d.json", in.attempt, time.Now().UnixNano())
-	path := filepath.Join(dir, "attempts", witnessTagDir(in.tag), name)
+	if err := ensurePrivateDir(filepath.Join(dir, "attempts")); err != nil {
+		return "", err
+	}
+	path := attemptWitnessPath(dir, in.tag, in.attempt, in.id)
 	if err := writePrivateFileAtomic(path, raw); err != nil {
 		return "", err
 	}
 	return SHA256Hex(raw), nil
+}
+
+func attemptWitnessPath(dir, tag string, attempt int, id string) string {
+	name := fmt.Sprintf("attempt-%d-%s.json", attempt, id)
+	return filepath.Join(dir, "attempts", witnessTagDir(tag), name)
+}
+
+func checkWitnessInputs(audit TraceAudit) error {
+	count := 0
+	if audit.Witness != nil {
+		for _, input := range audit.Witness.Entries {
+			source, ok := audit.Witness.Blobs[input.WorktreeFileSHA256]
+			if !ok || len(source) != input.SourceBytes || SHA256Hex(source) != input.WorktreeFileSHA256 {
+				return errors.New("AUDIT_WITNESS_INPUT_MISSING")
+			}
+			if input.Mode != InputModeOmitted {
+				count++
+			}
+		}
+	}
+	if audit.SliceAudit == SliceAuditAttached && count != audit.SliceCount {
+		return errors.New("AUDIT_WITNESS_INPUT_MISSING")
+	}
+	return nil
+}
+
+var attemptIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+func verifyAttempt(rec map[string]any, expected attemptProof, exact bool) bool {
+	id, _ := rec["attempt_id"].(string)
+	tag, _ := rec["trace_tag"].(string)
+	attempt, _ := rec["attempt"].(float64)
+	witness, _ := rec["witness_sha256"].(string)
+	success := rec["attempt_status"] == AttemptStatusOK
+	if !attemptIDPattern.MatchString(id) || rec["audit_required"] != true || !WitnessEnabled() ||
+		attempt < 1 || attempt > 3 || float64(int(attempt)) != attempt || !ValidSHA256Hex(witness) ||
+		(!success && rec["attempt_status"] != AttemptStatusError) || success != (rec["error"] == nil) {
+		return false
+	}
+	if exact && (expected.tag != tag || expected.attempt != int(attempt) || expected.success != success ||
+		expected.witness != witness || expected.request != rec["request_sha256"] || expected.response != rec["response_sha256"]) {
+		return false
+	}
+	dir := WitnessDir()
+	raw, err := readPrivate(attemptWitnessPath(dir, tag, int(attempt), id))
+	if err != nil || SHA256Hex(raw) != witness {
+		return false
+	}
+	var stored attemptWitness
+	if json.Unmarshal(raw, &stored) != nil || stored.Schema != WitnessSchema || stored.AttemptID != id ||
+		stored.TraceTag != tag || stored.Attempt != int(attempt) || stored.SliceManifestSHA256 != rec["slice_manifest_sha256"] ||
+		stored.RawSliceManifestSHA256 != rec["raw_slice_manifest_sha256"] ||
+		stored.EffectiveSliceManifestSHA256 != rec["effective_slice_manifest_sha256"] {
+		return false
+	}
+	digests := []string{stored.SystemPromptSHA256, stored.UserPromptSHA256}
+	for _, input := range stored.Inputs {
+		digests = append(digests, input.WorktreeFileSHA256)
+	}
+	for _, digest := range digests {
+		if !sha256HexPattern.MatchString(digest) {
+			return false
+		}
+		blob, err := readPrivate(filepath.Join(dir, "blobs", digest))
+		if err != nil || SHA256Hex(blob) != digest {
+			return false
+		}
+	}
+	return true
 }
 
 var witnessKindPattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
@@ -391,7 +489,14 @@ func WriteWitnessRecord(kind, tag string, rec any, blobs map[string][]byte) (str
 		return "", fmt.Errorf("AUDIT_WITNESS_WRITE_FAILED: %w", err)
 	}
 	raw = append(raw, '\n')
-	name := fmt.Sprintf("%s-%d.json", witnessTagDir(tag), time.Now().UnixNano())
+	id, err := newAuditID()
+	if err != nil {
+		return "", err
+	}
+	if err := ensurePrivateDir(filepath.Join(dir, "records")); err != nil {
+		return "", fmt.Errorf("AUDIT_WITNESS_WRITE_FAILED: %w", err)
+	}
+	name := fmt.Sprintf("%s-%s.json", witnessTagDir(tag), id)
 	if err := writePrivateFileAtomic(filepath.Join(dir, "records", kind, name), raw); err != nil {
 		return "", fmt.Errorf("AUDIT_WITNESS_WRITE_FAILED: %w", err)
 	}

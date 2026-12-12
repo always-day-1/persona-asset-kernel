@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -135,29 +136,16 @@ func ListenUnix(socketPath string, bound tier.Tier) (*TierListener, error) {
 	if strings.TrimSpace(socketPath) == "" {
 		return nil, errors.New("socket path is required")
 	}
-	socketPath = filepath.Clean(socketPath)
+	socketPath, err := filepath.Abs(socketPath)
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(filepath.Dir(socketPath), 0o700); err != nil {
 		return nil, fmt.Errorf("create socket dir: %w", err)
 	}
-	if st, err := os.Lstat(socketPath); err == nil {
-		if st.Mode()&os.ModeSocket == 0 {
-			return nil, fmt.Errorf("refusing to replace non-socket file %s", socketPath)
-		}
-		if err := os.Remove(socketPath); err != nil {
-			return nil, fmt.Errorf("remove stale socket %s: %w", socketPath, err)
-		}
-	}
-	ln, err := net.Listen("unix", socketPath)
+	ln, err := listenLocked(socketPath)
 	if err != nil {
 		return nil, fmt.Errorf("listen unix %s: %w", socketPath, err)
-	}
-	if err := os.Chmod(socketPath, 0o600); err != nil {
-		_ = ln.Close()
-		return nil, fmt.Errorf("chmod socket %s: %w", socketPath, err)
-	}
-	if st, err := os.Stat(socketPath); err != nil || st.Mode().Perm() != 0o600 {
-		_ = ln.Close()
-		return nil, fmt.Errorf("socket %s does not have mode 0600", socketPath)
 	}
 	return &TierListener{Tier: bound, Path: socketPath, ln: ln}, nil
 }
@@ -174,10 +162,15 @@ func (s *Server) ServeUnixSocket(ctx context.Context, socketPath string, bound t
 // ServeListeners serves every tier-bound listener concurrently. It returns when
 // ctx is cancelled or any listener fails, closing all listeners, open sessions
 // and socket files before returning.
-func (s *Server) ServeListeners(ctx context.Context, listeners ...*TierListener) error {
+func (s *Server) ServeListeners(ctx context.Context, listeners ...*TierListener) (result error) {
 	if len(listeners) == 0 {
 		return errors.New("no listeners")
 	}
+	defer func() {
+		for _, listener := range listeners {
+			result = errors.Join(result, listener.Close())
+		}
+	}()
 	seenPath := map[string]bool{}
 	for _, tl := range listeners {
 		if seenPath[tl.Path] {
@@ -214,6 +207,11 @@ func (s *Server) ServeListeners(ctx context.Context, listeners ...*TierListener)
 					continue
 				}
 				connMu.Lock()
+				if ctx.Err() != nil || len(conns) >= 128 {
+					connMu.Unlock()
+					_ = conn.Close()
+					continue
+				}
 				conns[conn] = struct{}{}
 				connMu.Unlock()
 				wg.Add(1)
@@ -238,7 +236,11 @@ func (s *Server) ServeListeners(ctx context.Context, listeners ...*TierListener)
 	}
 	cancel()
 	for _, tl := range listeners {
-		_ = tl.ln.Close()
+		if listener, ok := tl.ln.(*lockedSocket); ok {
+			_ = listener.UnixListener.Close()
+		} else {
+			_ = tl.ln.Close()
+		}
 	}
 	connMu.Lock()
 	for c := range conns {
@@ -246,9 +248,6 @@ func (s *Server) ServeListeners(ctx context.Context, listeners ...*TierListener)
 	}
 	connMu.Unlock()
 	wg.Wait()
-	for _, tl := range listeners {
-		_ = os.Remove(tl.Path)
-	}
 	return firstErr
 }
 
@@ -334,13 +333,17 @@ func (s *Server) handleToolCall(ctx context.Context, caller tier.Tier, id json.R
 
 	resObj, err := def.handler(ctx, caller, call.Arguments)
 	if err != nil {
+		message := err.Error()
+		if caller == tier.L1 && unsafeMetadata.MatchString(message) {
+			message = receipt.CodeControlPlaneLeakBlocked
+		}
 		return &rpcResponse{
 			JSONRPC: "2.0",
 			ID:      id,
 			Result: map[string]any{
 				"isError": true,
 				"content": []map[string]any{
-					{"type": "text", "text": err.Error()},
+					{"type": "text", "text": message},
 				},
 			},
 		}
@@ -349,6 +352,9 @@ func (s *Server) handleToolCall(ctx context.Context, caller tier.Tier, id json.R
 	payload, err := json.Marshal(resObj)
 	if err != nil {
 		return rpcErr(id, -32603, "marshal tool output failed", nil)
+	}
+	if caller == tier.L1 && containsRestrictedValue(payload) {
+		return rpcErr(id, -32003, receipt.CodeControlPlaneLeakBlocked, nil)
 	}
 	return &rpcResponse{
 		JSONRPC: "2.0",
@@ -360,6 +366,21 @@ func (s *Server) handleToolCall(ctx context.Context, caller tier.Tier, id json.R
 			},
 			"structuredContent": resObj,
 		},
+	}
+}
+
+var unsafeMetadata = regexp.MustCompile("```" + `|(?im)^(?:diff --git |@@ -|--- [ab]/|\+\+\+ [ab]/)|-----BEGIN [A-Z ]*PRIVATE\s+KEY-----|\b(?:bearer\s+\S+|(?:access[_-]?token|token|password|api[_-]?key|secret)\s*[:=]\s*\S+|(?:sk-|ghp_|github_pat_)[a-z0-9_-]{8,}|eyJ[a-z0-9_-]{6,}\.)|://[^\s/]+:[^\s/]+@|\b(?:func|def|class)\s+[^{}\n]+\{`)
+
+func containsRestrictedValue(payload []byte) bool {
+	decoder := json.NewDecoder(bytes.NewReader(payload))
+	for {
+		token, err := decoder.Token()
+		if err != nil {
+			return err != io.EOF
+		}
+		if value, ok := token.(string); ok && unsafeMetadata.MatchString(value) {
+			return true
+		}
 	}
 }
 
@@ -424,6 +445,17 @@ func (s *Server) receiptPolicy() receipt.Policy {
 	return receipt.Policy{AllowedArtifactHosts: s.cfg.Receipt.AllowedArtifactHosts}
 }
 
+func (s *Server) allowPool(caller tier.Tier, pool string) bool {
+	return pool == "" || pool == s.cfg.InnerLLM.DefaultPool ||
+		caller == tier.L2 && pool == s.cfg.InnerLLM.ReasoningPool
+}
+
+func (s *Server) allowDoc(id string) bool {
+	return id != "" && strings.TrimSpace(id) == id && slices.Contains(s.cfg.Domains.ControlledDocs, id)
+}
+
+var errTargetDenied = errors.New("ASSET_TARGET_DENIED")
+
 var (
 	controlAndDomain = []tier.Tier{tier.L1, tier.L2}
 	domainOnly       = []tier.Tier{tier.L2}
@@ -473,16 +505,17 @@ func (s *Server) buildTools() []toolDef {
 		repoPacketProps[k] = v
 	}
 	docPacketProps := map[string]any{
-		"task_id":          strT,
-		"doc_id":           strT,
-		"intent":           strT,
-		"allowed_sections": strList,
-		"max_output_chars": intT,
-		"max_turns":        intT,
-		"pool":             strT,
-		"must_change":      objList,
-		"must_not":         objList,
-		"invariants":       objList,
+		"expected_revision": strT,
+		"task_id":           strT,
+		"doc_id":            strT,
+		"intent":            strT,
+		"allowed_sections":  strList,
+		"max_output_chars":  intT,
+		"max_turns":         intT,
+		"pool":              strT,
+		"must_change":       objList,
+		"must_not":          objList,
+		"invariants":        objList,
 	}
 
 	return []toolDef{
@@ -497,6 +530,9 @@ func (s *Server) buildTools() []toolDef {
 				}
 				if err := decodeArgs(args, &in); err != nil {
 					return nil, err
+				}
+				if !s.allowDoc(in.DocID) {
+					return nil, errTargetDenied
 				}
 				nodes, err := s.docs.Outline(ctx, in.DocID)
 				if err != nil {
@@ -517,12 +553,15 @@ func (s *Server) buildTools() []toolDef {
 				if err := decodeArgs(args, &in); err != nil {
 					return nil, err
 				}
+				if !s.allowDoc(in.DocID) {
+					return nil, errTargetDenied
+				}
 				return s.docs.Meta(ctx, in.DocID)
 			},
 		},
 		{
 			name:  "doc_move",
-			tiers: controlAndDomain,
+			tiers: domainOnly,
 			spec: spec("doc_move", "0-LLM deterministic primitive: move a document into a target folder via configured doc_provider.",
 				obj([]string{"doc_id", "target_folder"}, map[string]any{"doc_id": strT, "target_folder": strT})),
 			handler: func(ctx context.Context, _ tier.Tier, args json.RawMessage) (any, error) {
@@ -533,23 +572,30 @@ func (s *Server) buildTools() []toolDef {
 				if err := decodeArgs(args, &in); err != nil {
 					return nil, err
 				}
+				if !s.allowDoc(in.DocID) || !slices.Contains(s.cfg.Domains.AllowedFolders, in.TargetFolder) {
+					return nil, errTargetDenied
+				}
 				return s.docs.Move(ctx, in.DocID, in.TargetFolder)
 			},
 		},
 		{
 			name:  "doc_patch",
-			tiers: controlAndDomain,
+			tiers: domainOnly,
 			spec: spec("doc_patch", "0-LLM deterministic primitive: patch a single named section of a document with bounded content.",
 				obj([]string{"doc_id", "section_id", "content"}, map[string]any{
-					"doc_id":     strT,
-					"section_id": strT,
-					"mode":       map[string]any{"type": "string", "enum": []string{"replace", "append"}},
-					"content":    strT,
+					"expected_revision": strT,
+					"doc_id":            strT,
+					"section_id":        strT,
+					"mode":              map[string]any{"type": "string", "enum": []string{"replace", "append"}},
+					"content":           strT,
 				})),
 			handler: func(ctx context.Context, _ tier.Tier, args json.RawMessage) (any, error) {
 				var in dockernel.PatchRequest
 				if err := decodeArgs(args, &in); err != nil {
 					return nil, err
+				}
+				if !s.allowDoc(in.DocID) {
+					return nil, errTargetDenied
 				}
 				return s.docs.Patch(ctx, in)
 			},
@@ -559,10 +605,13 @@ func (s *Server) buildTools() []toolDef {
 			tiers: controlAndDomain,
 			spec: spec("doc_exec_packet", "Bounded inner-LLM execution packet over explicit allowed_sections with char caps and an acceptance contract (must_change, must_not, invariants); returns a ControlPlaneReceipt.",
 				obj([]string{"doc_id", "intent", "allowed_sections"}, docPacketProps)),
-			handler: func(ctx context.Context, _ tier.Tier, args json.RawMessage) (any, error) {
+			handler: func(ctx context.Context, caller tier.Tier, args json.RawMessage) (any, error) {
 				var in dockernel.DocExecPacketRequest
 				if err := decodeArgs(args, &in); err != nil {
 					return nil, err
+				}
+				if !s.allowDoc(in.DocID) || !s.allowPool(caller, in.Pool) {
+					return nil, errTargetDenied
 				}
 				return s.docs.ExecPacket(ctx, in), nil
 			},
@@ -619,7 +668,9 @@ func (s *Server) buildTools() []toolDef {
 				if err != nil {
 					return nil, err
 				}
-				recordSessionSlice(ctx, res)
+				if err := recordSessionSlice(ctx, res); err != nil {
+					return nil, err
+				}
 				return res, nil
 			},
 		},
@@ -638,7 +689,7 @@ func (s *Server) buildTools() []toolDef {
 		},
 		{
 			name:  "repo_draft_pr",
-			tiers: controlAndDomain,
+			tiers: domainOnly,
 			spec: spec("repo_draft_pr", "0-LLM deterministic primitive: open a draft pull/merge request via configured vcs_provider.",
 				obj([]string{"worktree", "title"}, map[string]any{
 					"worktree":    strT,
@@ -661,10 +712,13 @@ func (s *Server) buildTools() []toolDef {
 			tiers: controlAndDomain,
 			spec: spec("repo_exec_packet", "Bounded inner-LLM execution packet governed by an acceptance contract: allowed_paths delta check with auto-revert, must_change, must_not (diff hard-deny), invariants (conservation counts), executable_gates with byproduct isolation, optional bundle_id for joint gates; returns a ControlPlaneReceipt.",
 				obj([]string{"intent", "worktree", "allowed_paths"}, repoPacketProps)),
-			handler: func(ctx context.Context, _ tier.Tier, args json.RawMessage) (any, error) {
+			handler: func(ctx context.Context, caller tier.Tier, args json.RawMessage) (any, error) {
 				var in repokernel.RepoExecPacketRequest
 				if err := decodeArgs(args, &in); err != nil {
 					return nil, err
+				}
+				if !s.allowPool(caller, in.Pool) {
+					return nil, errTargetDenied
 				}
 				return s.repo.ExecPacket(ctx, in), nil
 			},
@@ -677,6 +731,7 @@ func (s *Server) buildTools() []toolDef {
 					"bundle_id":        strT,
 					"worktree":         strT,
 					"required_packets": strList,
+					"checkpoints":      map[string]any{"type": "object", "additionalProperties": strT},
 					"joint_gates":      objList,
 					"invariants":       objList,
 				})),
@@ -705,10 +760,14 @@ func (s *Server) buildTools() []toolDef {
 				if err := decodeArgs(args, &in); err != nil {
 					return nil, err
 				}
-				if err := bindReviewReceiptTrace(in); err != nil {
+				result := receipt.BuildReviewReceipt(in.ReviewReceiptRequest, s.receiptPolicy())
+				if result.Status != receipt.StatusOK {
+					return result, nil
+				}
+				if err := bindReviewReceiptTrace(in, s.cfg.InnerLLM.RequireAudit); err != nil {
 					return nil, err
 				}
-				return receipt.BuildReviewReceipt(in.ReviewReceiptRequest, s.receiptPolicy()), nil
+				return result, nil
 			},
 		},
 	}
@@ -722,11 +781,14 @@ type reviewReceiptArgs struct {
 	TraceTags      []string `json:"trace_tags,omitempty"`
 }
 
-func bindReviewReceiptTrace(in reviewReceiptArgs) error {
+func bindReviewReceiptTrace(in reviewReceiptArgs, required bool) error {
 	art := strings.TrimSpace(in.ArtifactSHA256)
 	hasArt := art != ""
 	hasTags := len(in.TraceTags) > 0
 	if !hasArt && !hasTags {
+		if required {
+			return errors.New("TRACE_REQUIRED")
+		}
 		return nil
 	}
 	if hasArt != hasTags {
@@ -745,7 +807,11 @@ func bindReviewReceiptTrace(in reviewReceiptArgs) error {
 	}
 	// Binding is strict: a disabled trace, a missing trace file or no
 	// successful line for the tags fails the call instead of being ignored.
-	if err := llm.BindTraceArtifacts(in.TraceTags, art); err != nil {
+	bind := llm.BindTraceArtifacts
+	if required {
+		bind = llm.BindRequiredTraceArtifacts
+	}
+	if err := bind(in.TraceTags, art); err != nil {
 		return fmt.Errorf("trace_bind_failed: %w", err)
 	}
 	return nil
@@ -755,6 +821,8 @@ type sessionSliceAuditKey struct{}
 
 type sessionSliceAudit struct {
 	mu           sync.Mutex
+	witness      llm.InputWitness
+	bytes        int
 	entries      []llm.SliceAuditEntry
 	anyTruncated bool
 }
@@ -764,18 +832,41 @@ func WithSessionSliceAudit(ctx context.Context) context.Context {
 	return context.WithValue(ctx, sessionSliceAuditKey{}, &sessionSliceAudit{})
 }
 
-func recordSessionSlice(ctx context.Context, res repokernel.SliceResult) {
+func recordSessionSlice(ctx context.Context, res repokernel.SliceResult) error {
 	sa, ok := ctx.Value(sessionSliceAuditKey{}).(*sessionSliceAudit)
 	if !ok || sa == nil {
-		return
+		return nil
 	}
 	entries, tr := res.AuditEntries()
 	sa.mu.Lock()
 	defer sa.mu.Unlock()
+	if len(sa.entries)+len(entries) > 4096 {
+		return errors.New("SLICE_AUDIT_LIMIT")
+	}
+	if llm.WitnessEnabled() && len(entries) > 0 {
+		var input llm.InputWitness
+		res.AppendWitness(&input)
+		total := sa.bytes
+		for digest, source := range input.Blobs {
+			if _, exists := sa.witness.Blobs[digest]; !exists {
+				total += len(source)
+			}
+		}
+		if total > 64<<20 || len(input.Entries) != len(entries) {
+			return errors.New("SLICE_WITNESS_LIMIT")
+		}
+		if sa.witness.Blobs == nil {
+			sa.witness.Blobs = map[string][]byte{}
+		}
+		maps.Copy(sa.witness.Blobs, input.Blobs)
+		sa.witness.Entries = append(sa.witness.Entries, input.Entries...)
+		sa.bytes = total
+	}
 	sa.entries = append(sa.entries, entries...)
 	if tr {
 		sa.anyTruncated = true
 	}
+	return nil
 }
 
 // SessionSliceAudit returns the normalized llm.TraceAudit aggregated from all
@@ -787,5 +878,9 @@ func SessionSliceAudit(ctx context.Context) llm.TraceAudit {
 	}
 	sa.mu.Lock()
 	defer sa.mu.Unlock()
-	return llm.BuildSliceAudit(sa.entries, sa.anyTruncated)
+	audit := llm.BuildSliceAudit(sa.entries, sa.anyTruncated)
+	if len(sa.witness.Entries) > 0 {
+		audit.Witness = &llm.InputWitness{Entries: slices.Clone(sa.witness.Entries), Blobs: maps.Clone(sa.witness.Blobs)}
+	}
+	return llm.NormalizeTraceAudit(audit)
 }

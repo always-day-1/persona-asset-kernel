@@ -19,6 +19,14 @@ type mockVCS struct {
 	last DraftPRRequest
 }
 
+func repoTestConfig(dir string) *config.Config {
+	cfg := config.Default()
+	cfg.Domains.ControlledPaths = []string{dir}
+	cfg.Gates.Presets["go_test"] = "go test ./..."
+	cfg.Gates.Presets["go_vet"] = "go vet ./..."
+	return cfg
+}
+
 func (m *mockVCS) CreateDraftPR(ctx context.Context, req DraftPRRequest) (DraftPRResult, error) {
 	m.last = req
 	return DraftPRResult{
@@ -95,9 +103,8 @@ func TestRepoClassifyTreeSliceAndVerifyGate(t *testing.T) {
 	controlledDir := initTempGitGoRepo(t, "git@example.com:team/demo.git")
 	openDir := initTempGitGoRepo(t, "https://github.com/always-day-1/open-demo.git")
 
-	cfg := config.Default()
+	cfg := repoTestConfig(controlledDir)
 	cfg.Domains.ControlledHosts = []string{"example.com"}
-	cfg.Gates.Presets["go_test"] = "go test ./..."
 	vcs := &mockVCS{}
 	k := New(cfg, vcs, nil)
 
@@ -161,8 +168,7 @@ func TestRepoClassifyTreeSliceAndVerifyGate(t *testing.T) {
 
 func TestRepoExecPacketOutOfBoundsAutoRevert(t *testing.T) {
 	dir := initTempGitGoRepo(t, "https://git.internal.example.com/team/demo.git")
-	cfg := config.Default()
-	cfg.Gates.Presets["go_test"] = "go test ./..."
+	cfg := repoTestConfig(dir)
 
 	oobLLM := &mockRepoLLM{
 		fn: func(turn int, req llm.CompletionRequest) (llm.CompletionResponse, error) {
@@ -207,8 +213,7 @@ func TestRepoExecPacketOutOfBoundsAutoRevert(t *testing.T) {
 
 func TestRepoExecPacketGateFailureBlocksOK(t *testing.T) {
 	dir := initTempGitGoRepo(t, "https://git.internal.example.com/team/demo.git")
-	cfg := config.Default()
-	cfg.Gates.Presets["go_test"] = "go test ./..."
+	cfg := repoTestConfig(dir)
 
 	badCodeLLM := &mockRepoLLM{
 		fn: func(turn int, req llm.CompletionRequest) (llm.CompletionResponse, error) {
@@ -244,8 +249,7 @@ func TestRepoExecPacketGateFailureBlocksOK(t *testing.T) {
 
 func TestRepoExecPacketHappyPathPassesGate(t *testing.T) {
 	dir := initTempGitGoRepo(t, "https://git.internal.example.com/team/demo.git")
-	cfg := config.Default()
-	cfg.Gates.Presets["go_test"] = "go test ./..."
+	cfg := repoTestConfig(dir)
 
 	goodLLM := &mockRepoLLM{
 		fn: func(turn int, req llm.CompletionRequest) (llm.CompletionResponse, error) {
@@ -282,8 +286,7 @@ func TestRepoExecPacketHappyPathPassesGate(t *testing.T) {
 
 func TestRepoExecPacketIncludesFileContextAndSupportsReplacements(t *testing.T) {
 	dir := initTempGitGoRepo(t, "https://git.internal.example.com/team/demo.git")
-	cfg := config.Default()
-	cfg.Gates.Presets["go_test"] = "go test ./..."
+	cfg := repoTestConfig(dir)
 
 	var sawExistingContent bool
 	surgicalLLM := &mockRepoLLM{

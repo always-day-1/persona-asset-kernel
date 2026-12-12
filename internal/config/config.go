@@ -1,10 +1,12 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 )
 
@@ -36,6 +38,8 @@ type ReceiptConfig struct {
 }
 
 type DomainsConfig struct {
+	ControlledDocs  []string `json:"controlled_docs"`
+	AllowedFolders  []string `json:"allowed_folders"`
 	ControlledHosts []string `json:"controlled_hosts"`
 	ControlledPaths []string `json:"controlled_paths"`
 	OpenHosts       []string `json:"open_hosts"`
@@ -54,6 +58,7 @@ type CommandProviderConfig struct {
 }
 
 type InnerLLMConfig struct {
+	RequireAudit  bool                     `json:"require_audit"`
 	DefaultPool   string                   `json:"default_pool"`
 	ReasoningPool string                   `json:"reasoning_pool"`
 	Pools         map[string]LLMPoolConfig `json:"pools"`
@@ -97,7 +102,7 @@ func Default() *Config {
 			OpenHosts: []string{"github.com"},
 		},
 		Gates: GatesConfig{
-			AllowedCommands: []string{"go", "pytest", "python3", "npm", "make", "sh"},
+			AllowedCommands: []string{"go"},
 			Presets:         map[string]string{},
 			ByproductGlobs:  append([]string(nil), DefaultByproductGlobs...),
 		},
@@ -147,18 +152,66 @@ func ParseBytes(data []byte) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := checkConfigKeys(rawMap, reflect.TypeOf(Config{}), "config"); err != nil {
+		return nil, err
+	}
 	encoded, err := json.Marshal(rawMap)
 	if err != nil {
 		return nil, err
 	}
 	cfg := Default()
-	if err := json.Unmarshal(encoded, cfg); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(encoded))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(cfg); err != nil {
 		return nil, fmt.Errorf("decode config structure: %w", err)
+	}
+	if cfg.Version == 0 {
+		return nil, fmt.Errorf("unsupported config version 0 (expected 1)")
 	}
 	if err := cfg.NormalizeAndValidate(); err != nil {
 		return nil, err
 	}
 	return cfg, nil
+}
+
+func checkConfigKeys(value any, target reflect.Type, path string) error {
+	switch node := value.(type) {
+	case nil:
+		return fmt.Errorf("%s: null is not allowed", path)
+	case map[string]any:
+		for key, child := range node {
+			if strings.TrimSpace(key) == "" {
+				return fmt.Errorf("%s: empty key", path)
+			}
+			var fieldType reflect.Type
+			switch target.Kind() {
+			case reflect.Map:
+				fieldType = target.Elem()
+			case reflect.Struct:
+				for index := 0; index < target.NumField(); index++ {
+					field := target.Field(index)
+					name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+					if name == key {
+						fieldType = field.Type
+						break
+					}
+				}
+			}
+			if fieldType == nil {
+				return fmt.Errorf("%s: unknown field %q", path, key)
+			}
+			if err := checkConfigKeys(child, fieldType, path+"."+key); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for index, child := range node {
+			if child == nil {
+				return fmt.Errorf("%s[%d]: null is not allowed", path, index)
+			}
+		}
+	}
+	return nil
 }
 
 func (c *Config) NormalizeAndValidate() error {
@@ -190,7 +243,28 @@ func (c *Config) NormalizeAndValidate() error {
 		c.Domains.OpenHosts[i] = strings.ToLower(strings.TrimSpace(h))
 	}
 	for i, p := range c.Domains.ControlledPaths {
-		c.Domains.ControlledPaths[i] = filepath.Clean(expandHome(strings.TrimSpace(p)))
+		root := filepath.Clean(expandHome(strings.TrimSpace(p)))
+		if !filepath.IsAbs(root) || root == string(filepath.Separator) {
+			return fmt.Errorf("domains.controlled_paths[%d] must name an absolute non-root directory", i)
+		}
+		c.Domains.ControlledPaths[i] = root
+	}
+	for _, values := range [][]string{c.Domains.ControlledDocs, c.Domains.AllowedFolders} {
+		for _, value := range values {
+			if value == "" || value != strings.TrimSpace(value) || strings.ContainsAny(value, "\x00\r\n*") {
+				return fmt.Errorf("document and folder IDs must be explicit")
+			}
+		}
+	}
+	for _, command := range c.Gates.AllowedCommands {
+		if command != "go" {
+			return fmt.Errorf("gates.allowed_commands only supports go")
+		}
+	}
+	for name, command := range c.Gates.Presets {
+		if command != "go vet ./..." && command != "go test ./..." || name == "go_test" && command != "go test ./..." || name == "go_vet" && command != "go vet ./..." {
+			return fmt.Errorf("gates.presets: unsupported recipe %q", name)
+		}
 	}
 	if c.Providers.Doc.Command != "" {
 		c.Providers.Doc.Command = expandHome(c.Providers.Doc.Command)
@@ -228,9 +302,6 @@ func (c *Config) NormalizeAndValidate() error {
 		if _, ok := c.InnerLLM.Pools[c.InnerLLM.ReasoningPool]; !ok {
 			return fmt.Errorf("inner_llm.reasoning_pool %q not found in inner_llm.pools", c.InnerLLM.ReasoningPool)
 		}
-	}
-	if len(c.Gates.AllowedCommands) == 0 {
-		c.Gates.AllowedCommands = []string{"go", "pytest", "python3", "npm", "make", "sh"}
 	}
 	if c.Gates.Presets == nil {
 		c.Gates.Presets = map[string]string{}

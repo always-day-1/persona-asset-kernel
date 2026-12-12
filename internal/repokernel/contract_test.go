@@ -9,14 +9,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/always-day-1/persona-asset-kernel/internal/config"
 	"github.com/always-day-1/persona-asset-kernel/internal/llm"
 	"github.com/always-day-1/persona-asset-kernel/internal/packet"
 	"github.com/always-day-1/persona-asset-kernel/internal/receipt"
 )
 
-// initDocRepo creates a git repo with a runbook and gate scripts. The scripts
-// simulate gates that leave cache byproducts or undeclared side effects.
 func initDocRepo(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -32,11 +29,10 @@ func initDocRepo(t *testing.T) string {
 	run("config", "user.name", "test-user")
 	run("config", "user.email", "test@example.com")
 	files := map[string]string{
-		"docs/runbook.md":    "# Backup\n\nTotals: 72=35/32/5\n\nSee [guide](https://example.com/guide).\nOld step: copy git repo.\n",
-		"docs/other.md":      "untouched\n",
-		"scripts/ok.sh":      "exit 0\n",
-		"scripts/pycache.sh": "mkdir -p docs/__pycache__ && echo x > docs/__pycache__/m.pyc && echo cov > coverage.out && echo tmp > build.tmp\n",
-		"scripts/rogue.sh":   "echo rogue > docs/other.md\n",
+		"docs/runbook.md": "# Backup\n\nTotals: 72=35/32/5\n\nSee [guide](https://example.com/guide).\nOld step: copy git repo.\n",
+		"docs/other.md":   "untouched\n",
+		"go.mod":          "module example.com/check\n\ngo 1.23\n",
+		"check.go":        "package check\n",
 	}
 	for rel, content := range files {
 		full := filepath.Join(dir, filepath.FromSlash(rel))
@@ -49,6 +45,28 @@ func initDocRepo(t *testing.T) string {
 	run("commit", "-m", "init")
 	return dir
 }
+
+func installGateFixture(t *testing.T, dir, run string) {
+	t.Helper()
+	src := `package check
+import ("testing"; "os")
+func TestGate(test *testing.T) {
+	if os.Getuid() != 65534 || os.Getenv("REPO_GATE_PRIVATE") != "" || os.Getenv("GOPROXY") != "off" {
+		test.Fatal("unexpected gate environment")
+	}
+	if _, err := os.Stat(".git"); !os.IsNotExist(err) { test.Fatal("git metadata visible") }
+	` + run + `
+}`
+	if err := os.WriteFile(filepath.Join(dir, "check_test.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const writeGateByproducts = `
+	os.MkdirAll("docs/__pycache__", 0755)
+	os.WriteFile("docs/__pycache__/m.pyc", []byte("x"), 0644)
+	os.WriteFile("coverage.out", []byte("cov"), 0644)
+	os.WriteFile("build.tmp", []byte("tmp"), 0644)`
 
 func fixedLLM(content string) *mockRepoLLM {
 	return &mockRepoLLM{fn: func(int, llm.CompletionRequest) (llm.CompletionResponse, error) {
@@ -91,7 +109,8 @@ const goodRunbook = "# Backup\n\nTotals: 72=35/32/5\n\nSee [guide](https://examp
 
 func TestExecPacketContractHappyPathWithByproductIsolation(t *testing.T) {
 	dir := initDocRepo(t)
-	k := New(config.Default(), nil, fixedLLM(editJSON("docs/runbook.md", goodRunbook)))
+	installGateFixture(t, dir, writeGateByproducts)
+	k := New(repoTestConfig(dir), nil, fixedLLM(editJSON("docs/runbook.md", goodRunbook)))
 	r := k.ExecPacket(context.Background(), RepoExecPacketRequest{
 		TaskID:       "d1-ok",
 		Intent:       "rewrite backup step",
@@ -107,8 +126,8 @@ func TestExecPacketContractHappyPathWithByproductIsolation(t *testing.T) {
 			ExecutableGates: []packet.ExecutableGate{
 				// Default byproduct globs cover __pycache__ and coverage.out;
 				// build.tmp is declared explicitly.
-				{ID: "cache-gate", Command: "sh scripts/pycache.sh", ByproductGlobs: []string{"*.tmp"}},
-				{ID: "ok", Command: "sh scripts/ok.sh"},
+				{ID: "cache-gate", Command: "go_test", ByproductGlobs: []string{"*.tmp"}},
+				{ID: "ok", Command: "go_vet"},
 			},
 		},
 	})
@@ -130,13 +149,13 @@ func TestExecPacketMustNotHardDenyReverts(t *testing.T) {
 	dir := initDocRepo(t)
 	bad := strings.Replace(goodRunbook, "with checksum.", "with checksum.\nAlso archive ~/.ssh and credential files.", 1)
 	llmMock := fixedLLM(editJSON("docs/runbook.md", bad))
-	k := New(config.Default(), nil, llmMock)
+	k := New(repoTestConfig(dir), nil, llmMock)
 	r := k.ExecPacket(context.Background(), RepoExecPacketRequest{
 		TaskID:            "d1-creds",
 		Intent:            "rewrite backup step",
 		Worktree:          dir,
 		AllowedPaths:      []string{"docs/runbook.md"},
-		RequiredGates:     []string{"sh scripts/ok.sh"},
+		RequiredGates:     []string{"go_vet"},
 		Contract:          packet.Contract{MustNot: []packet.MustNot{{ID: "no-creds", Pattern: `(?i)credential|\.ssh`}}},
 		MaxTurns:          3,
 		ForbiddenPatterns: nil,
@@ -154,10 +173,10 @@ func TestExecPacketMustNotHardDenyReverts(t *testing.T) {
 	seed := strings.Replace(readFile(t, dir2, "docs/runbook.md"), "# Backup", "# Backup\nLegacy token note.", 1)
 	_ = os.WriteFile(filepath.Join(dir2, "docs/runbook.md"), []byte(seed), 0o644)
 	exec.Command("git", "-C", dir2, "commit", "-am", "seed").Run()
-	k2 := New(config.Default(), nil, fixedLLM(editJSON("docs/runbook.md", strings.Replace(seed, "Old step: copy git repo.", "New step: incremental snapshot.", 1))))
+	k2 := New(repoTestConfig(dir2), nil, fixedLLM(editJSON("docs/runbook.md", strings.Replace(seed, "Old step: copy git repo.", "New step: incremental snapshot.", 1))))
 	r2 := k2.ExecPacket(context.Background(), RepoExecPacketRequest{
 		TaskID: "d1-legacy", Intent: "x", Worktree: dir2, AllowedPaths: []string{"docs/runbook.md"},
-		RequiredGates: []string{"sh scripts/ok.sh"},
+		RequiredGates: []string{"go_vet"},
 		Contract:      packet.Contract{MustNot: []packet.MustNot{{ID: "no-token", Pattern: `(?i)token`}}},
 	})
 	if r2.Status != receipt.StatusOK {
@@ -170,10 +189,10 @@ func TestExecPacketInvariantAndMustChangeBlockOK(t *testing.T) {
 	// Drops the key numbers and the link: both invariants break.
 	broken := "# Backup\n\nTotals: 72=36/31/5\n\nNew step: incremental snapshot.\n"
 	llmMock := fixedLLM(editJSON("docs/runbook.md", broken))
-	k := New(config.Default(), nil, llmMock)
+	k := New(repoTestConfig(dir), nil, llmMock)
 	r := k.ExecPacket(context.Background(), RepoExecPacketRequest{
 		TaskID: "d2-inv", Intent: "x", Worktree: dir, AllowedPaths: []string{"docs/runbook.md"},
-		RequiredGates: []string{"sh scripts/ok.sh"},
+		RequiredGates: []string{"go_vet"},
 		MaxTurns:      2,
 		Contract: packet.Contract{
 			MustChange: []packet.MustChange{{ID: "other", Path: "docs/other.md"}},
@@ -194,11 +213,11 @@ func TestExecPacketInvariantAndMustChangeBlockOK(t *testing.T) {
 	mustValid(t, r)
 
 	// Invalid contracts are refused before any model call.
-	k2 := New(config.Default(), nil, llmMock)
+	k2 := New(repoTestConfig(dir), nil, llmMock)
 	before := llmMock.calls
 	r2 := k2.ExecPacket(context.Background(), RepoExecPacketRequest{
 		TaskID: "bad-contract", Intent: "x", Worktree: dir, AllowedPaths: []string{"docs/runbook.md"},
-		RequiredGates: []string{"sh scripts/ok.sh"},
+		RequiredGates: []string{"go_vet"},
 		Contract:      packet.Contract{Invariants: []packet.Invariant{{ID: "x", Paths: []string{"/etc/passwd"}, Literal: "a"}}},
 	})
 	if r2.Status != receipt.StatusPolicyDenied || !hasCode(r2, packet.CodeContractInvalid) || llmMock.calls != before {
@@ -213,11 +232,12 @@ func TestExecPacketInvariantAndMustChangeBlockOK(t *testing.T) {
 
 func TestExecPacketGateSideEffectIsRevertedAndFails(t *testing.T) {
 	dir := initDocRepo(t)
-	k := New(config.Default(), nil, fixedLLM(editJSON("docs/runbook.md", goodRunbook)))
+	installGateFixture(t, dir, `os.WriteFile("docs/other.md", []byte("rogue"), 0644)`)
+	k := New(repoTestConfig(dir), nil, fixedLLM(editJSON("docs/runbook.md", goodRunbook)))
 	r := k.ExecPacket(context.Background(), RepoExecPacketRequest{
 		TaskID: "rogue", Intent: "x", Worktree: dir, AllowedPaths: []string{"docs/runbook.md"},
 		MaxTurns: 1,
-		Contract: packet.Contract{ExecutableGates: []packet.ExecutableGate{{ID: "rogue", Command: "sh scripts/rogue.sh"}}},
+		Contract: packet.Contract{ExecutableGates: []packet.ExecutableGate{{ID: "rogue", Command: "go_test", ByproductGlobs: []string{"docs/*.md"}}}},
 	})
 	if r.Status != receipt.StatusGateFailed || !hasCode(r, packet.CodeGateSideEffect) {
 		t.Fatalf("expected side-effect failure, got %+v", r)
@@ -232,10 +252,10 @@ func TestExecPacketPreexistingDirtyFilesAreNotAttributed(t *testing.T) {
 	// An unrelated pre-existing edit and untracked file outside allowed_paths.
 	_ = os.WriteFile(filepath.Join(dir, "docs/other.md"), []byte("local edit\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("scratch\n"), 0o644)
-	k := New(config.Default(), nil, fixedLLM(editJSON("docs/runbook.md", goodRunbook)))
+	k := New(repoTestConfig(dir), nil, fixedLLM(editJSON("docs/runbook.md", goodRunbook)))
 	r := k.ExecPacket(context.Background(), RepoExecPacketRequest{
 		TaskID: "dirty", Intent: "x", Worktree: dir, AllowedPaths: []string{"docs/runbook.md"},
-		RequiredGates: []string{"sh scripts/ok.sh"},
+		RequiredGates: []string{"go_vet"},
 	})
 	if r.Status != receipt.StatusOK || r.Metrics.DiffFilesCount != 1 {
 		t.Fatalf("pre-existing edits must not be attributed to the packet: %+v", r)
@@ -255,9 +275,10 @@ func TestBundleJointGates(t *testing.T) {
 		}
 		return llm.CompletionResponse{Content: editJSON("docs/other.md", "registered 72=35/32/5\n")}, nil
 	}}
-	k := New(config.Default(), nil, multi)
+	installGateFixture(t, dir, writeGateByproducts)
+	k := New(repoTestConfig(dir), nil, multi)
 	ctx := context.Background()
-	gate := []string{"sh scripts/ok.sh"}
+	gate := []string{"go_vet"}
 
 	r1 := k.ExecPacket(ctx, RepoExecPacketRequest{TaskID: "p1", BundleID: "c1", Intent: "x", Worktree: dir, AllowedPaths: []string{"docs/runbook.md"}, RequiredGates: gate})
 	if r1.Status != receipt.StatusOK {
@@ -276,10 +297,16 @@ func TestBundleJointGates(t *testing.T) {
 	joint := packet.JointContract{
 		BundleID:        "c1",
 		RequiredPackets: []string{"p1", "p2"},
-		JointGates:      []packet.ExecutableGate{{ID: "final", Command: "sh scripts/pycache.sh", ByproductGlobs: []string{"*.tmp"}}},
+		JointGates:      []packet.ExecutableGate{{ID: "final", Command: "go_test", ByproductGlobs: []string{"*.tmp"}}},
 		Invariants:      []packet.Invariant{{ID: "totals", Paths: []string{"docs/*.md"}, Literal: "72=35/32/5", Mode: packet.InvariantExact, Expected: 2}},
 	}
-	rc = k.CloseBundle(ctx, BundleCloseRequest{Worktree: dir, JointContract: joint})
+	for _, invalid := range []map[string]string{{"p1": r1.CheckpointSHA256}, {"p1": r2.CheckpointSHA256, "p2": r1.CheckpointSHA256}} {
+		rejected := k.CloseBundle(ctx, BundleCloseRequest{Worktree: dir, JointContract: joint, Checkpoints: invalid})
+		if rejected.Status == receipt.StatusOK || !hasCode(rejected, "CHECKPOINT_MISMATCH") {
+			t.Fatalf("stale bundle: %+v", rejected)
+		}
+	}
+	rc = k.CloseBundle(ctx, BundleCloseRequest{Worktree: dir, JointContract: joint, Checkpoints: map[string]string{"p1": r1.CheckpointSHA256, "p2": r2.CheckpointSHA256}})
 	if rc.Status != receipt.StatusOK || rc.Metrics.DiffFilesCount != 2 {
 		t.Fatalf("expected bundle OK over 2 files, got %+v", rc)
 	}
@@ -302,12 +329,25 @@ func TestBundleJointGates(t *testing.T) {
 
 func TestVerifyGateCleansByproducts(t *testing.T) {
 	dir := initDocRepo(t)
-	k := New(config.Default(), nil, nil)
-	res, err := k.VerifyGate(context.Background(), VerifyGateRequest{Worktree: dir, Gate: "sh scripts/pycache.sh", ByproductGlobs: []string{"build.tmp"}})
+	installGateFixture(t, dir, writeGateByproducts)
+	if err := exec.Command("git", "-C", dir, "add", "check_test.go").Run(); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.Command("git", "-C", dir, "commit", "-m", "fixture").Run(); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("REPO_GATE_PRIVATE", "must-not-inherit")
+	t.Setenv("GOFLAGS", "-invalid")
+	t.Setenv("GIT_DIR", filepath.Join(dir, "untrusted"))
+	k := New(repoTestConfig(dir), nil, nil)
+	res, err := k.VerifyGate(context.Background(), VerifyGateRequest{Worktree: dir, Gate: "go_test", ByproductGlobs: []string{"build.tmp"}})
 	if err != nil || !res.Passed || res.ByproductsCleaned != 3 {
 		t.Fatalf("expected 3 cleaned byproducts, got %+v err=%v", res, err)
 	}
-	out, _ := exec.Command("git", "-C", dir, "status", "--porcelain").Output()
+	out, err := gitCommand(context.Background(), dir, "status", "--porcelain").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if strings.TrimSpace(string(out)) != "" {
 		t.Fatalf("worktree must be clean after gate, got %q", out)
 	}
@@ -315,11 +355,9 @@ func TestVerifyGateCleansByproducts(t *testing.T) {
 
 func TestVerifyGateFromSubdirectoryUsesRepoRoot(t *testing.T) {
 	dir := initDocRepo(t)
-	_ = os.WriteFile(filepath.Join(dir, "docs/mk.sh"), []byte("echo x > ../coverage.out\n"), 0o644)
-	exec.Command("git", "-C", dir, "add", ".").Run()
-	exec.Command("git", "-C", dir, "commit", "-m", "mk").Run()
-	k := New(config.Default(), nil, nil)
-	res, err := k.VerifyGate(context.Background(), VerifyGateRequest{Worktree: filepath.Join(dir, "docs"), Gate: "sh mk.sh"})
+	installGateFixture(t, dir, `os.WriteFile("coverage.out", []byte("x"), 0644)`)
+	k := New(repoTestConfig(dir), nil, nil)
+	res, err := k.VerifyGate(context.Background(), VerifyGateRequest{Worktree: filepath.Join(dir, "docs"), Gate: "go_test"})
 	if err != nil || !res.Passed || res.ByproductsCleaned != 1 {
 		t.Fatalf("expected byproduct cleaned from repo root, got %+v err=%v", res, err)
 	}

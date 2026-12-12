@@ -73,8 +73,7 @@ func TestRepoExecPacketTraceAuditAttachedTruncatedAndArtifact(t *testing.T) {
 	tracePath := filepath.Join(t.TempDir(), "llm_trace.jsonl")
 	t.Setenv("ASSET_KERNEL_LLM_TRACE_FILE", tracePath)
 
-	cfg := config.Default()
-	cfg.Gates.Presets["go_test"] = "go test ./..."
+	cfg := repoTestConfig(dir)
 	cfg.InnerLLM = config.InnerLLMConfig{
 		DefaultPool: "worker",
 		Pools: map[string]config.LLMPoolConfig{
@@ -181,7 +180,7 @@ func TestSliceAuditFromResultsCallersAndEmpty(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "demo.go"), []byte(src), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	k := New(config.Default(), nil, nil)
+	k := New(repoTestConfig(dir), nil, nil)
 	symRes, err := k.Slice(context.Background(), tier.L2, SliceRequest{Worktree: dir, Mode: SliceModeSymbol, Symbol: "Helper"})
 	if err != nil {
 		t.Fatalf("symbol slice failed: %v", err)

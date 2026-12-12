@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -56,6 +55,7 @@ type SliceLocation struct {
 // SHA-256 of the raw source lines start_line..end_line, each terminated by
 // "\n" (the output of `sed -n 'START,ENDp' FILE`), so auditors can recompute it.
 type SliceResult struct {
+	source        []byte
 	Audience      string          `json:"audience"`
 	Mode          string          `json:"mode"`
 	ResolvedPath  string          `json:"resolved_path"`
@@ -73,6 +73,32 @@ type SliceResult struct {
 	Content       string          `json:"content"`
 	Candidates    []SliceLocation `json:"candidates,omitempty"`
 	Callers       []SliceResult   `json:"callers,omitempty"`
+}
+
+func (result SliceResult) AppendWitness(input *llm.InputWitness) {
+	if len(result.Callers) > 0 {
+		for _, call := range result.Callers {
+			call.AppendWitness(input)
+		}
+		return
+	}
+	if result.SliceSHA256 == "" || result.ResolvedPath == "" {
+		return
+	}
+	entry := llm.InputWitnessEntry{
+		Path: result.ResolvedPath, Mode: result.Mode,
+		WorktreeFileSHA256: input.AddBlob(result.source), SourceBytes: len(result.source), SourceLines: result.TotalLines,
+		EffectiveStartLine: result.StartLine, EffectiveEndLine: result.EndLine, Truncated: result.Truncated,
+		EffectiveBytes: len(result.Content), EffectiveSliceSHA256: llm.SHA256Hex([]byte(result.Content)),
+	}
+	entry.RawBytes, entry.RawSliceSHA256 = entry.EffectiveBytes, entry.EffectiveSliceSHA256
+	if entry.EffectiveBytes > 0 {
+		entry.EffectiveRanges = [][2]int{{result.StartLine, result.EndLine}}
+	}
+	if result.Truncated {
+		entry.TruncationReason = "window"
+	}
+	input.Entries = append(input.Entries, entry)
 }
 
 // AuditEntries converts a SliceResult (including callers fan-out) into
@@ -139,12 +165,9 @@ func (k *Kernel) Slice(ctx context.Context, caller tier.Tier, req SliceRequest) 
 	if strings.TrimSpace(req.Worktree) == "" {
 		return SliceResult{}, errors.New("worktree is required")
 	}
-	base, err := filepath.Abs(req.Worktree)
+	base, err := k.authorizedDir(req.Worktree)
 	if err != nil {
 		return SliceResult{}, err
-	}
-	if resolved, err := filepath.EvalSymlinks(base); err == nil {
-		base = resolved
 	}
 	mode := strings.ToLower(strings.TrimSpace(req.Mode))
 	if mode == "" {
@@ -193,33 +216,11 @@ func (k *Kernel) sliceBudget(mode string) int {
 // readSource resolves rel inside base (rejecting traversal and symlink escape)
 // and loads it.
 func (k *Kernel) readSource(base, rel string) (sourceFile, error) {
-	full, err := safeJoin(base, rel)
+	state, err := readObject(base, rel, maxSliceFileBytes)
 	if err != nil {
 		return sourceFile{}, err
 	}
-	real, err := filepath.EvalSymlinks(full)
-	if err != nil {
-		return sourceFile{}, err
-	}
-	if !hasPathPrefix(real, base) {
-		return sourceFile{}, fmt.Errorf("PATH_TRAVERSAL_DENIED: %q resolves outside worktree", rel)
-	}
-	st, err := os.Stat(real)
-	if err != nil {
-		return sourceFile{}, err
-	}
-	if st.IsDir() {
-		return sourceFile{}, fmt.Errorf("%q is a directory", rel)
-	}
-	if st.Size() > maxSliceFileBytes {
-		return sourceFile{}, fmt.Errorf("SLICE_FILE_TOO_LARGE: %q", rel)
-	}
-	src, err := os.ReadFile(real)
-	if err != nil {
-		return sourceFile{}, err
-	}
-	relClean, _ := filepath.Rel(base, real)
-	return sourceFile{rel: filepath.ToSlash(relClean), src: src, lines: splitSourceLines(src)}, nil
+	return sourceFile{rel: filepath.ToSlash(filepath.Clean(rel)), src: state.data, lines: splitSourceLines(state.data)}, nil
 }
 
 func splitSourceLines(src []byte) []string {
@@ -250,6 +251,9 @@ func render(lines []string, start, end, budget int) (content, sum string, actual
 }
 
 func (k *Kernel) fillRange(res *SliceResult, sf sourceFile, start, end int, mode string) {
+	if llm.WitnessEnabled() {
+		res.source = sf.src
+	}
 	total := len(sf.lines)
 	res.TotalLines = total
 	res.ResolvedPath = sf.rel
@@ -446,9 +450,9 @@ func (k *Kernel) searchFiles(ctx context.Context, base, subpath string) ([]strin
 		root = joined
 	}
 	var files []string
-	out, err := exec.CommandContext(ctx, "git", "-C", root, "-c", "core.quotePath=false", "ls-files", "--full-name", "--", ".").Output()
+	out, err := gitCommand(ctx, root, "ls-files", "-z", "--full-name", "--", ".").Output()
 	if err == nil && gitTopLevelMatches(ctx, base) {
-		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		for _, line := range strings.Split(string(out), "\x00") {
 			if line == "" {
 				continue
 			}
@@ -484,7 +488,10 @@ func (k *Kernel) searchFiles(ctx context.Context, base, subpath string) ([]strin
 		if lang, _ := languageOf(f); lang == "" {
 			continue
 		}
-		full := filepath.Join(base, filepath.FromSlash(f))
+		full, err := safeJoin(base, f)
+		if err != nil {
+			continue
+		}
 		st, err := os.Lstat(full)
 		if err != nil || !st.Mode().IsRegular() || st.Size() > maxSliceFileBytes {
 			continue

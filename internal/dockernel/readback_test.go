@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -48,7 +49,9 @@ func (d *adapterDoc) Outline(ctx context.Context, docID string) ([]OutlineNode, 
 	return append([]OutlineNode(nil), d.outline...), nil
 }
 func (d *adapterDoc) Meta(ctx context.Context, docID string) (DocMeta, error) {
-	return DocMeta{DocID: docID, Title: "Harness", DocType: "docx", URL: "https://docs.internal.example.com/" + docID}, nil
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return DocMeta{DocID: docID, Revision: strconv.Itoa(d.patches + 1), ConditionalWrite: true, Title: "Harness", DocType: "docx", URL: "https://docs.internal.example.com/" + docID}, nil
 }
 func (d *adapterDoc) Move(ctx context.Context, docID, targetFolder string) (MoveResult, error) {
 	return MoveResult{DocID: docID, TargetFolder: targetFolder, Moved: true}, nil
@@ -56,13 +59,16 @@ func (d *adapterDoc) Move(ctx context.Context, docID, targetFolder string) (Move
 func (d *adapterDoc) Patch(ctx context.Context, req PatchRequest) (PatchResult, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if req.ExpectedRevision != strconv.Itoa(d.patches+1) || req.OperationID == "" {
+		return PatchResult{}, errBaseChanged
+	}
 	d.patches++
 	if d.onPatch != nil {
 		d.onPatch(d, req)
 	} else {
 		d.sections[req.SectionID] = req.Content
 	}
-	return PatchResult{DocID: req.DocID, SectionID: req.SectionID, Applied: true}, nil
+	return PatchResult{DocID: req.DocID, SectionID: req.SectionID, Revision: strconv.Itoa(d.patches + 1), Applied: true}, nil
 }
 func (d *adapterDoc) ReadSection(ctx context.Context, docID, sectionID string) (string, error) {
 	d.mu.Lock()
@@ -92,13 +98,14 @@ func basisPlan() *mockLLM {
 
 func basisRequest(taskID string) DocExecPacketRequest {
 	return DocExecPacketRequest{
-		TaskID:          taskID,
-		DocID:           "doc_harness",
-		Intent:          "refresh the basis section in place",
-		AllowedSections: []string{"sec_14"},
-		MaxOutputChars:  400,
-		MustChange:      []packet.MustChange{{ID: "revised", Path: "sec_14", Pattern: "verification revised"}},
-		Invariants:      []packet.Invariant{{ID: "links", Paths: []string{"sec_14"}, Pattern: `https://`}},
+		ExpectedRevision: "1",
+		TaskID:           taskID,
+		DocID:            "doc_harness",
+		Intent:           "refresh the basis section in place",
+		AllowedSections:  []string{"sec_14"},
+		MaxOutputChars:   400,
+		MustChange:       []packet.MustChange{{ID: "revised", Path: "sec_14", Pattern: "verification revised"}},
+		Invariants:       []packet.Invariant{{ID: "links", Paths: []string{"sec_14"}, Pattern: `https://`}},
 	}
 }
 
@@ -129,6 +136,7 @@ func assertBlocked(t *testing.T, r receipt.ControlPlaneReceipt) {
 // The D3 failure: the adapter inserts a same-named top-level section before
 // the old last section instead of replacing it, leaving the target intact.
 func TestDocReadbackBlocksMisplacedDuplicateInsert(t *testing.T) {
+	testJournal(t)
 	prov := newAdapterDoc()
 	prov.onPatch = func(d *adapterDoc, req PatchRequest) {
 		d.insertBefore(req.SectionID, OutlineNode{SectionID: "sec_new", Level: 1, Heading: "Basis and Scope"}, req.Content)
@@ -144,6 +152,7 @@ func TestDocReadbackBlocksMisplacedDuplicateInsert(t *testing.T) {
 // The target is replaced but the adapter also appends a duplicate top-level
 // section: the duplicate and boundary gates fire on their own.
 func TestDocReadbackBlocksDuplicateEvenWhenTargetChanged(t *testing.T) {
+	testJournal(t)
 	prov := newAdapterDoc()
 	prov.onPatch = func(d *adapterDoc, req PatchRequest) {
 		d.sections[req.SectionID] = req.Content
@@ -160,6 +169,7 @@ func TestDocReadbackBlocksDuplicateEvenWhenTargetChanged(t *testing.T) {
 
 // The adapter writes into the neighbouring section.
 func TestDocReadbackBlocksWriteIntoProtectedSection(t *testing.T) {
+	testJournal(t)
 	prov := newAdapterDoc()
 	prov.onPatch = func(d *adapterDoc, req PatchRequest) { d.sections["sec_13"] = req.Content }
 	r := New(config.Default(), prov, basisPlan()).ExecPacket(context.Background(), basisRequest("d3-neighbour"))
@@ -170,6 +180,7 @@ func TestDocReadbackBlocksWriteIntoProtectedSection(t *testing.T) {
 // The adapter drops the link while committing: the contract is re-checked on
 // the committed bytes, not on the proposal.
 func TestDocReadbackRechecksContractOnCommittedBytes(t *testing.T) {
+	testJournal(t)
 	prov := newAdapterDoc()
 	prov.onPatch = func(d *adapterDoc, req PatchRequest) {
 		d.sections[req.SectionID] = strings.ReplaceAll(req.Content, "https://example.com/basis", "[link]")
@@ -181,6 +192,7 @@ func TestDocReadbackRechecksContractOnCommittedBytes(t *testing.T) {
 
 // Someone edits the target between prompting and writing: nothing is written.
 func TestDocBaseChangedBeforeWriteIsNotWritten(t *testing.T) {
+	testJournal(t)
 	prov := newAdapterDoc()
 	llmc := &mockLLM{fn: func(req llm.CompletionRequest) (llm.CompletionResponse, error) {
 		prov.mu.Lock()
@@ -198,6 +210,7 @@ func TestDocBaseChangedBeforeWriteIsNotWritten(t *testing.T) {
 
 // Binding failure (trace enabled but no successful trace line) blocks OK.
 func TestDocArtifactBindFailureBlocksOK(t *testing.T) {
+	testJournal(t)
 	t.Setenv("ASSET_KERNEL_LLM_TRACE_FILE", filepath.Join(t.TempDir(), "missing", "trace.jsonl"))
 	prov := newAdapterDoc()
 	r := New(config.Default(), prov, basisPlan()).ExecPacket(context.Background(), basisRequest("d3-bindfail"))
@@ -213,6 +226,7 @@ func TestDocArtifactBindFailureBlocksOK(t *testing.T) {
 // is computed from the read-back bytes (not the proposal), and the witness
 // holds the pinned snapshot and the committed bytes.
 func TestDocReadbackDigestUsesCommittedBytesAndWitness(t *testing.T) {
+	testJournal(t)
 	plan, _ := json.Marshal(map[string]any{"patches": []map[string]string{{"section_id": "sec_14", "content": newBasis}}})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("x-request-id", "gw-doc-rb")

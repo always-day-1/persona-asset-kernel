@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -26,47 +25,36 @@ type bundleState struct {
 
 // packetLedger is the last receipt status and artifact binding of a packet.
 type packetLedger struct {
-	status  string
-	binding string
+	checkpoint string
+	status     string
+	binding    string
 }
 
-func (k *Kernel) openBundle(ctx context.Context, bundleID, root string) error {
-	k.mu.Lock()
-	b, ok := k.bundles[bundleID]
-	k.mu.Unlock()
-	if ok {
-		if b.root != root {
-			return errors.New("bundle bound to another worktree")
-		}
-		return nil
-	}
-	snap, err := takeSnapshot(ctx, root)
-	if err != nil {
-		return err
-	}
+func (k *Kernel) openBundle(bundleID string, snap *wtSnapshot) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if existing, ok := k.bundles[bundleID]; ok {
-		if existing.root != root {
+		if existing.closed || existing.root != snap.root {
 			return errors.New("bundle bound to another worktree")
 		}
 		return nil
 	}
-	k.bundles[bundleID] = &bundleState{root: root, baseline: snap, packets: map[string]packetLedger{}}
+	k.bundles[bundleID] = &bundleState{root: snap.root, baseline: snap, packets: map[string]packetLedger{}}
 	return nil
 }
 
-func (k *Kernel) recordBundlePacket(bundleID, root, taskID, status, binding string) {
+func (k *Kernel) recordBundlePacket(bundleID, root, taskID string, result receipt.ControlPlaneReceipt) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if b, ok := k.bundles[bundleID]; ok && b.root == root {
-		b.packets[taskID] = packetLedger{status: status, binding: binding}
+	if b, ok := k.bundles[bundleID]; ok && !b.closed && b.root == root {
+		b.packets[taskID] = packetLedger{status: result.Status, binding: result.Audit.ArtifactBinding, checkpoint: result.CheckpointSHA256}
 	}
 }
 
 // BundleCloseRequest closes a bundle with cross-packet joint gates.
 type BundleCloseRequest struct {
-	Worktree string `json:"worktree"`
+	Checkpoints map[string]string `json:"checkpoints,omitempty"`
+	Worktree    string            `json:"worktree"`
 	packet.JointContract
 }
 
@@ -97,18 +85,40 @@ func (k *Kernel) CloseBundle(ctx context.Context, req BundleCloseRequest) receip
 			NextActionType: receipt.NextActionConfirmPolicy,
 		})
 	}
-	root := ""
-	if abs, err := filepath.Abs(req.Worktree); err == nil {
-		root = gitTopLevel(ctx, abs)
+	if k.validateRecipes(joint.ExecutableGates) != nil {
+		return finalize(receipt.ControlPlaneReceipt{
+			Status: receipt.StatusPolicyDenied, GateSummary: "GATE_POLICY_DENIED",
+			ErrorCodes: []string{"GATE_COMMAND_DENIED"}, NextActionType: receipt.NextActionConfirmPolicy,
+		})
 	}
-	if resolved, err := filepath.EvalSymlinks(root); err == nil && root != "" {
-		root = resolved
+	root, err := k.authorizedRepo(ctx, req.Worktree)
+	if err != nil {
+		return finalize(receipt.ControlPlaneReceipt{
+			Status: receipt.StatusPolicyDenied, GateSummary: "WORKTREE_DENIED",
+			ErrorCodes: []string{"WORKTREE_DENIED"}, NextActionType: receipt.NextActionConfirmPolicy,
+		})
+	}
+	unlock := k.lockWorktree(root)
+	defer unlock()
+	if k.uncertain(root) {
+		return finalize(repoFailure(errUncertain.Error()))
 	}
 
 	k.mu.Lock()
 	b, ok := k.bundles[req.BundleID]
 	var missing, failed, disabled int
 	if ok && b.root == root {
+		if req.Checkpoints != nil {
+			valid := len(req.Checkpoints) == len(req.RequiredPackets)
+			for _, id := range req.RequiredPackets {
+				value := req.Checkpoints[id]
+				valid = valid && value != "" && b.packets[id].checkpoint == value
+			}
+			if !valid {
+				k.mu.Unlock()
+				return finalize(repoFailure("CHECKPOINT_MISMATCH"))
+			}
+		}
 		for _, id := range req.RequiredPackets {
 			led, seen := b.packets[strings.TrimSpace(id)]
 			switch {
@@ -174,20 +184,25 @@ func (k *Kernel) CloseBundle(ctx context.Context, req BundleCloseRequest) receip
 		})
 	}
 
-	unlock := k.lockWorktree(root)
-	defer unlock()
+	current, err := takeSnapshot(ctx, root)
+	if err != nil {
+		return finalize(repoFailure("GIT_DIFF_FAILED"))
+	}
 
 	passed := 0
 	var codes []string
 	for _, g := range joint.ExecutableGates {
 		// Joint gates must not edit the tree: only byproducts are tolerated.
-		res, _, _ := k.runGate(ctx, gateRun{
+		res, _, runErr := k.runGate(ctx, gateRun{
 			worktree:       root,
 			gate:           g.Command,
 			timeoutSeconds: g.TimeoutSeconds,
 			byproducts:     g.ByproductGlobs,
-			enforceScope:   true,
+			snapshot:       current,
 		})
+		if runErr != nil {
+			return finalize(repoFailure(res.RuleCodes[0]))
+		}
 		if res.Passed && res.ExitCode == 0 {
 			passed++
 			continue
@@ -195,16 +210,12 @@ func (k *Kernel) CloseBundle(ctx context.Context, req BundleCloseRequest) receip
 		codes = append(codes, "JOINT_GATE_FAILED:"+packet.CodeID(g.ID))
 		codes = append(codes, res.RuleCodes...)
 	}
-	delta, err := deltaSince(ctx, b.baseline)
-	if err != nil {
-		return finalize(receipt.ControlPlaneReceipt{
-			Status:         receipt.StatusError,
-			GateSummary:    "GIT_DIFF_CHECK_FAILED",
-			ErrorCodes:     []string{"GIT_DIFF_FAILED"},
-			NextActionType: receipt.NextActionEscalateInnerBrain,
-		})
+	if !current.matches(ctx) {
+		return finalize(repoFailure(errBaseChanged.Error()))
 	}
-	vs := joint.CheckInvariants(newRepoSnapshotView(ctx, b.baseline, delta))
+	view := repoSnapshotView{before: b.baseline, after: current}
+	delta := view.changes()
+	vs := joint.CheckInvariants(view)
 	codes = append(codes, violationCodes(vs)...)
 
 	if passed == len(joint.ExecutableGates) && len(vs) == 0 {

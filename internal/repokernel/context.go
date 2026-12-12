@@ -1,7 +1,6 @@
 package repokernel
 
 import (
-	"os"
 	"strings"
 	"unicode/utf8"
 
@@ -135,6 +134,16 @@ func trimToRuneBoundary(s string, n int) string {
 // reason; with ASSET_KERNEL_AUDIT_WITNESS_DIR set, the file versions are
 // kept as in-domain blobs so later attempts stay replayable after edits.
 func loadAllowedFileContextWithAudit(worktree string, allowed []string, hint string, perFileCap, totalCap int) (map[string]string, llm.TraceAudit) {
+	snap := &wtSnapshot{root: worktree, files: map[string]fileState{}}
+	for _, rel := range allowed {
+		if state, err := readState(worktree, rel); err == nil && state.exists {
+			snap.files[rel] = state
+		}
+	}
+	return snap.fileContext(allowed, hint, perFileCap, totalCap)
+}
+
+func (snap *wtSnapshot) fileContext(allowed []string, hint string, perFileCap, totalCap int) (map[string]string, llm.TraceAudit) {
 	ctxMap := map[string]string{}
 	used := 0
 	keywords := extractHintKeywords(hint)
@@ -149,18 +158,11 @@ func loadAllowedFileContextWithAudit(worktree string, allowed []string, hint str
 			continue
 		}
 		seen[rel] = true
-		full, err := safeJoin(worktree, rel)
-		if err != nil {
+		state := snap.files[rel]
+		if !state.exists {
 			continue
 		}
-		st, err := os.Stat(full)
-		if err != nil || st.IsDir() {
-			continue
-		}
-		data, err := os.ReadFile(full)
-		if err != nil {
-			continue
-		}
+		data := state.data
 		origText := string(data)
 		origLines := countTextLines(origText)
 		fileSHA := llm.SHA256Hex(data)

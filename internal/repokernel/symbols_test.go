@@ -9,7 +9,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/always-day-1/persona-asset-kernel/internal/config"
 	"github.com/always-day-1/persona-asset-kernel/internal/tier"
 )
 
@@ -148,8 +147,8 @@ func lineOf(t *testing.T, src, needle string) int {
 	return 0
 }
 
-func newSliceKernel() *Kernel {
-	return New(config.Default(), nil, nil)
+func newSliceKernel(dir string) *Kernel {
+	return New(repoTestConfig(dir), nil, nil)
 }
 
 func mustSlice(t *testing.T, k *Kernel, req SliceRequest) SliceResult {
@@ -174,7 +173,7 @@ func checkSpan(t *testing.T, src string, res SliceResult, start, end int) {
 
 func TestSliceGoSymbolsAndConsts(t *testing.T) {
 	dir := writeTree(t, map[string]string{"dal/cache/store.go": goSource})
-	k := newSliceKernel()
+	k := newSliceKernel(dir)
 
 	// Method with doc comment: the full body including the tail is returned.
 	res := mustSlice(t, k, SliceRequest{Worktree: dir, File: "dal/cache/store.go", Mode: "symbol", Symbol: "Store.Refresh"})
@@ -231,7 +230,7 @@ func TestSliceGoSymbolsAndConsts(t *testing.T) {
 
 func TestSlicePythonSymbolsAndConsts(t *testing.T) {
 	dir := writeTree(t, map[string]string{"svc/resolve.py": pySource})
-	k := newSliceKernel()
+	k := newSliceKernel(dir)
 
 	res := mustSlice(t, k, SliceRequest{Worktree: dir, File: "svc/resolve.py", Mode: "symbol", Symbol: "resolve"})
 	checkSpan(t, pySource, res, lineOf(t, pySource, "@functools.lru_cache"), lineOf(t, pySource, "return inner(key) or default"))
@@ -262,7 +261,7 @@ func TestSlicePythonSymbolsAndConsts(t *testing.T) {
 
 func TestSliceTLASymbolsAndConsts(t *testing.T) {
 	dir := writeTree(t, map[string]string{"spec/Cart.tla": tlaSource})
-	k := newSliceKernel()
+	k := newSliceKernel(dir)
 
 	res := mustSlice(t, k, SliceRequest{Worktree: dir, File: "spec/Cart.tla", Mode: "symbol", Symbol: "Add"})
 	checkSpan(t, tlaSource, res, lineOf(t, tlaSource, "Add(u, i) =="), lineOf(t, tlaSource, "cart' = [cart EXCEPT"))
@@ -295,7 +294,7 @@ func TestSliceCallersAcrossLanguages(t *testing.T) {
 		"svc/resolve.py":     pySource,
 		"spec/Cart.tla":      tlaSource,
 	})
-	k := newSliceKernel()
+	k := newSliceKernel(dir)
 
 	res := mustSlice(t, k, SliceRequest{Worktree: dir, Mode: "callers", Symbol: "Store.Refresh"})
 	if len(res.Callers) != 1 || res.Callers[0].Symbol != "Load" || res.Callers[0].ResolvedPath != "dal/cache/store.go" {
@@ -329,7 +328,7 @@ func TestSliceCallersAcrossLanguages(t *testing.T) {
 
 func TestSliceTruncationBoundaryAndSafety(t *testing.T) {
 	dir := writeTree(t, map[string]string{"dal/cache/store.go": goSource, "outside.txt": "x\n"})
-	cfg := config.Default()
+	cfg := repoTestConfig(dir)
 	cfg.MaxSliceBytes = 120
 	cfg.MaxSymbolSliceBytes = 120
 	k := New(cfg, nil, nil)
@@ -343,13 +342,13 @@ func TestSliceTruncationBoundaryAndSafety(t *testing.T) {
 		t.Fatalf("truncated slice hash must cover returned lines only")
 	}
 	// Continuing from next_start_line reaches the definition end.
-	next := mustSlice(t, New(config.Default(), nil, nil), SliceRequest{Worktree: dir, File: "dal/cache/store.go", StartLine: res.NextStartLine, EndLine: res.DefEndLine})
+	next := mustSlice(t, newSliceKernel(dir), SliceRequest{Worktree: dir, File: "dal/cache/store.go", StartLine: res.NextStartLine, EndLine: res.DefEndLine})
 	if next.EndLine != res.DefEndLine || next.Truncated {
 		t.Fatalf("continuation failed: %+v", next)
 	}
 
 	// Lines mode reports its own audit fields.
-	ln := mustSlice(t, New(config.Default(), nil, nil), SliceRequest{Worktree: dir, File: "dal/cache/store.go", StartLine: 1, EndLine: 3})
+	ln := mustSlice(t, newSliceKernel(dir), SliceRequest{Worktree: dir, File: "dal/cache/store.go", StartLine: 1, EndLine: 3})
 	checkSpan(t, goSource, ln, 1, 3)
 
 	// Symlink escape and traversal are denied; L1 is denied.

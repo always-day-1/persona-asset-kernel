@@ -68,6 +68,8 @@ Environment:
                          (default: ~/.config/persona-asset-kernel/config.yaml)
   RUNTIME_DIR            Socket directory used by --dual-socket
   ASSET_KERNEL_LLM_TRACE_FILE  Optional JSONL audit trace of inner-model calls
+  ASSET_KERNEL_AUDIT_WITNESS_DIR  Private directory for replayable input witnesses
+  Set both audit paths when inner_llm.require_audit is true.
 
 Domains:
   Document Kernel : doc_outline, doc_meta, doc_move, doc_patch, doc_exec_packet
@@ -94,6 +96,7 @@ func runValidateConfig(args []string) error {
 		"controlled_hosts":   len(cfg.Domains.ControlledHosts),
 		"controlled_paths":   len(cfg.Domains.ControlledPaths),
 		"inner_llm_pools":    len(cfg.InnerLLM.Pools),
+		"require_audit":      cfg.InnerLLM.RequireAudit,
 		"doc_provider_set":   cfg.Providers.Doc.Command != "",
 		"vcs_provider_set":   cfg.Providers.VCS.Command != "",
 	}
@@ -179,6 +182,11 @@ func runMCPServe(args []string) error {
 	if err != nil {
 		return err
 	}
+	if cfg.InnerLLM.RequireAudit {
+		if err := llm.CheckAudit(); err != nil {
+			return err
+		}
+	}
 
 	llmRouter := llm.NewRouter(cfg.InnerLLM)
 	docProvider := dockernel.NewCommandDocProvider(cfg.Providers.Doc)
@@ -194,14 +202,27 @@ func runMCPServe(args []string) error {
 	if len(bindings) == 0 {
 		return srv.ServeStdio(ctx, stdioTier, os.Stdin, os.Stdout)
 	}
-	var listeners []*mcp.TierListener
-	for _, b := range bindings {
-		tl, err := mcp.ListenUnix(b.path, b.tier)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(os.Stderr, "persona-asset-kernel: %s tier listening on %s\n", b.tier, b.path)
-		listeners = append(listeners, tl)
+	listeners, err := listenBindings(bindings)
+	if err != nil {
+		return err
+	}
+	for _, listener := range listeners {
+		fmt.Fprintf(os.Stderr, "persona-asset-kernel: %s tier listening on %s\n", listener.Tier, listener.Path)
 	}
 	return srv.ServeListeners(ctx, listeners...)
+}
+
+func listenBindings(bindings []socketBinding) ([]*mcp.TierListener, error) {
+	var listeners []*mcp.TierListener
+	for _, binding := range bindings {
+		listener, err := mcp.ListenUnix(binding.path, binding.tier)
+		if err != nil {
+			for _, opened := range listeners {
+				err = errors.Join(err, opened.Close())
+			}
+			return nil, err
+		}
+		listeners = append(listeners, listener)
+	}
+	return listeners, nil
 }

@@ -21,12 +21,13 @@ type OutlineNode struct {
 }
 
 type DocMeta struct {
-	DocID    string `json:"doc_id"`
-	Title    string `json:"title"`
-	DocType  string `json:"doc_type"`
-	FolderID string `json:"folder_id,omitempty"`
-	Revision string `json:"revision,omitempty"`
-	URL      string `json:"url,omitempty"`
+	DocID            string `json:"doc_id"`
+	Title            string `json:"title"`
+	DocType          string `json:"doc_type"`
+	FolderID         string `json:"folder_id,omitempty"`
+	Revision         string `json:"revision,omitempty"`
+	ConditionalWrite bool   `json:"conditional_write"`
+	URL              string `json:"url,omitempty"`
 }
 
 type MoveResult struct {
@@ -37,18 +38,24 @@ type MoveResult struct {
 }
 
 type PatchRequest struct {
-	DocID     string `json:"doc_id"`
-	SectionID string `json:"section_id"`
-	Mode      string `json:"mode"` // replace | append
-	Content   string `json:"content"`
+	DocID            string `json:"doc_id"`
+	SectionID        string `json:"section_id"`
+	ExpectedRevision string `json:"expected_revision,omitempty"`
+	Mode             string `json:"mode"`
+	Content          string `json:"content"`
+	OperationID      string `json:"-"`
 }
 
 type PatchResult struct {
-	DocID     string `json:"doc_id"`
-	SectionID string `json:"section_id"`
-	Revision  string `json:"revision,omitempty"`
-	Applied   bool   `json:"applied"`
-	URL       string `json:"url,omitempty"`
+	DocID       string `json:"doc_id"`
+	SectionID   string `json:"section_id"`
+	Revision    string `json:"revision,omitempty"`
+	Applied     bool   `json:"applied"`
+	URL         string `json:"url,omitempty"`
+	OperationID string `json:"operation_id,omitempty"`
+	DraftOnly   bool   `json:"draft_only,omitempty"`
+	Uncertain   bool   `json:"uncertain,omitempty"`
+	ErrorCode   string `json:"error_code,omitempty"`
 }
 
 // DocProvider is the pluggable backend for cloud/local document operations.
@@ -120,10 +127,16 @@ func (p *CommandDocProvider) call(ctx context.Context, action string, params map
 
 func (p *CommandDocProvider) Outline(ctx context.Context, docID string) ([]OutlineNode, error) {
 	var out struct {
-		Outline []OutlineNode `json:"outline"`
+		DocID     string        `json:"doc_id"`
+		Complete  bool          `json:"complete"`
+		Truncated bool          `json:"truncated"`
+		Outline   []OutlineNode `json:"outline"`
 	}
 	if err := p.call(ctx, "doc_outline", map[string]any{"doc_id": docID}, &out); err != nil {
 		return nil, err
+	}
+	if !out.Complete || out.Truncated || out.DocID != docID {
+		return nil, errIncomplete
 	}
 	return out.Outline, nil
 }
@@ -148,27 +161,79 @@ func (p *CommandDocProvider) Move(ctx context.Context, docID, targetFolder strin
 }
 
 func (p *CommandDocProvider) Patch(ctx context.Context, req PatchRequest) (PatchResult, error) {
+	if req.ExpectedRevision == "" || req.OperationID == "" {
+		return PatchResult{}, errors.New("DOC_OPERATION_REQUIRED")
+	}
 	var out PatchResult
 	if err := p.call(ctx, "doc_patch", map[string]any{
-		"doc_id":     req.DocID,
-		"section_id": req.SectionID,
-		"mode":       req.Mode,
-		"content":    req.Content,
+		"doc_id":            req.DocID,
+		"section_id":        req.SectionID,
+		"expected_revision": req.ExpectedRevision,
+		"operation_id":      req.OperationID,
+		"mode":              req.Mode,
+		"content":           req.Content,
 	}, &out); err != nil {
 		return PatchResult{}, err
+	}
+	if out.OperationID != req.OperationID {
+		return PatchResult{}, errors.New("DOC_OPERATION_MISMATCH")
 	}
 	return out, nil
 }
 
 func (p *CommandDocProvider) ReadSection(ctx context.Context, docID, sectionID string) (string, error) {
-	var out struct {
-		Content string `json:"content"`
-	}
+	snap, err := p.snapshot(ctx, docID, sectionID, "")
+	return snap.Content, err
+}
+
+var errIncomplete = errors.New("DOC_SNAPSHOT_INCOMPLETE")
+
+type sectionSnapshot struct {
+	DocID       string          `json:"doc_id"`
+	SectionID   string          `json:"section_id"`
+	Revision    string          `json:"revision"`
+	Content     string          `json:"content"`
+	Blocks      json.RawMessage `json:"blocks"`
+	Complete    bool            `json:"complete"`
+	Truncated   bool            `json:"truncated"`
+	SourceBytes *int            `json:"source_bytes"`
+}
+
+func (p *CommandDocProvider) snapshot(ctx context.Context, docID, sectionID, revision string) (sectionSnapshot, error) {
+	var out sectionSnapshot
 	if err := p.call(ctx, "doc_read_section", map[string]any{
-		"doc_id":     docID,
-		"section_id": sectionID,
+		"doc_id":            docID,
+		"section_id":        sectionID,
+		"expected_revision": revision,
 	}, &out); err != nil {
-		return "", err
+		return sectionSnapshot{}, err
 	}
-	return out.Content, nil
+	if out.DocID != docID || out.SectionID != sectionID || revision != "" && out.Revision != revision {
+		return sectionSnapshot{}, errBaseChanged
+	}
+	var blocks []struct {
+		ID string `json:"block_id"`
+	}
+	if !out.Complete || out.Truncated || out.SourceBytes == nil || *out.SourceBytes != len(out.Content) ||
+		json.Unmarshal(out.Blocks, &blocks) != nil || len(blocks) == 0 || blocks[0].ID != sectionID {
+		return sectionSnapshot{}, errIncomplete
+	}
+	seen := map[string]bool{}
+	for _, block := range blocks {
+		if block.ID == "" || seen[block.ID] {
+			return sectionSnapshot{}, errIncomplete
+		}
+		seen[block.ID] = true
+	}
+	return out, nil
+}
+
+func (k *Kernel) snapshot(ctx context.Context, docID, sectionID, revision string) (sectionSnapshot, error) {
+	if provider, ok := k.provider.(interface {
+		snapshot(context.Context, string, string, string) (sectionSnapshot, error)
+	}); ok {
+		return provider.snapshot(ctx, docID, sectionID, revision)
+	}
+	text, err := k.provider.ReadSection(ctx, docID, sectionID)
+	return sectionSnapshot{DocID: docID, SectionID: sectionID, Content: text, Revision: revision, Complete: err == nil}, err
 }

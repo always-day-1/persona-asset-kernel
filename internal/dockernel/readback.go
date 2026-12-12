@@ -26,20 +26,22 @@ var errBaseChanged = errors.New("DOC_BASE_CHANGED")
 // pinnedSection is the stable identity of an allowed section, fixed before
 // any write: id, heading, level, outline position and the full content.
 type pinnedSection struct {
-	SectionID string
-	Heading   string
-	Level     int
-	Index     int // -1 when the provider exposes no outline
-	Content   string
-	SHA256    string
+	SectionID string          `json:"section_id"`
+	Heading   string          `json:"heading"`
+	Level     int             `json:"level"`
+	Index     int             `json:"index"`
+	Content   string          `json:"content"`
+	SHA256    string          `json:"sha256"`
+	Blocks    json.RawMessage `json:"blocks,omitempty"`
 }
 
 // docBaseline is the pre-write state the read-back is judged against.
 type docBaseline struct {
-	revision  string
-	outline   []OutlineNode
-	pinned    map[string]pinnedSection
-	protected map[string]string // section_id -> content SHA-256
+	revision    string
+	conditional bool
+	outline     []OutlineNode
+	pinned      map[string]pinnedSection
+	protected   map[string]string
 }
 
 func pinSections(outline []OutlineNode, contents map[string]string) map[string]pinnedSection {
@@ -102,6 +104,7 @@ type boundaryNode struct {
 	SectionID string `json:"section_id"`
 	Level     int    `json:"level"`
 	Heading   string `json:"heading"`
+	Anchor    string `json:"anchor"`
 }
 
 // boundarySequence is every node not strictly inside an allowed subtree, in
@@ -111,7 +114,7 @@ func boundarySequence(outline []OutlineNode, allowed map[string]bool) []boundary
 	var out []boundaryNode
 	for i, n := range outline {
 		if !inside[i] {
-			out = append(out, boundaryNode{SectionID: n.SectionID, Level: n.Level, Heading: normHeading(n.Heading)})
+			out = append(out, boundaryNode{SectionID: n.SectionID, Level: n.Level, Heading: normHeading(n.Heading), Anchor: n.Anchor})
 		}
 	}
 	return out
@@ -135,7 +138,7 @@ func sameOutline(a, b []OutlineNode) bool {
 		return false
 	}
 	for i := range a {
-		if a[i].SectionID != b[i].SectionID || a[i].Level != b[i].Level || normHeading(a[i].Heading) != normHeading(b[i].Heading) {
+		if a[i] != b[i] {
 			return false
 		}
 	}
@@ -186,17 +189,8 @@ func duplicateHeadingIncreased(before, after []OutlineNode, pinned map[string]pi
 // captureBaseline re-reads the document right before the write and fails
 // with errBaseChanged when revision, outline or a pinned section moved since
 // the model was prompted. It also snapshots every protected section.
-func (k *Kernel) captureBaseline(ctx context.Context, docID, revision string, outline []OutlineNode, pinned map[string]pinnedSection, allowed map[string]bool) (docBaseline, error) {
-	base := docBaseline{revision: revision, outline: outline, pinned: pinned, protected: map[string]string{}}
-	if revision != "" {
-		meta, err := k.provider.Meta(ctx, docID)
-		if err != nil {
-			return base, err
-		}
-		if meta.Revision != "" && meta.Revision != revision {
-			return base, errBaseChanged
-		}
-	}
+func (k *Kernel) captureBaseline(ctx context.Context, docID, expected string, meta DocMeta, outline []OutlineNode, pinned map[string]pinnedSection, allowed map[string]bool) (docBaseline, error) {
+	base := docBaseline{revision: meta.Revision, outline: outline, pinned: pinned, protected: map[string]string{}}
 	if len(outline) > 0 {
 		cur, err := k.provider.Outline(ctx, docID)
 		if err != nil {
@@ -207,27 +201,44 @@ func (k *Kernel) captureBaseline(ctx context.Context, docID, revision string, ou
 		}
 	}
 	for sec, p := range pinned {
-		text, err := k.provider.ReadSection(ctx, docID, sec)
+		snap, err := k.snapshot(ctx, docID, sec, meta.Revision)
 		if err != nil {
 			return base, err
 		}
-		if llm.SHA256Hex([]byte(text)) != p.SHA256 {
+		if llm.SHA256Hex([]byte(snap.Content)) != p.SHA256 {
 			return base, errBaseChanged
 		}
+		p.Blocks = snap.Blocks
+		pinned[sec] = p
 	}
-	for _, sec := range protectedSections(outline, allowed) {
-		text, err := k.provider.ReadSection(ctx, docID, sec)
-		if err != nil {
-			return base, err
+	if meta.ConditionalWrite && expected != "" {
+		for _, sec := range protectedSections(outline, allowed) {
+			snap, err := k.snapshot(ctx, docID, sec, meta.Revision)
+			if err != nil {
+				return base, err
+			}
+			base.protected[sec] = snapshotDigest(snap)
 		}
-		base.protected[sec] = llm.SHA256Hex([]byte(text))
 	}
+	current, err := k.provider.Meta(ctx, docID)
+	if err != nil {
+		return base, err
+	}
+	if current.DocID != docID || current.Revision != meta.Revision {
+		return base, errBaseChanged
+	}
+	base.conditional = meta.ConditionalWrite && current.ConditionalWrite && strings.TrimSpace(expected) != "" && expected == meta.Revision
 	return base, nil
+}
+
+func snapshotDigest(snap sectionSnapshot) string {
+	return llm.SHA256Hex(append([]byte(snap.Content+"\x00"), snap.Blocks...))
 }
 
 // readbackResult is what the provider reports as committed after the write.
 type readbackResult struct {
 	committed map[string]string // allowed section -> committed bytes
+	observed  map[string]sectionSnapshot
 	outline   []OutlineNode
 	codes     []string
 }
@@ -236,9 +247,9 @@ type readbackResult struct {
 // that every patched section really changed, no duplicate heading was
 // introduced, boundaries outside allowed subtrees are intact, protected
 // sections are byte-identical, and the contract still holds on the
-// committed bytes. Provider failures are returned as errors.
-func (k *Kernel) readBack(ctx context.Context, docID string, base docBaseline, patched map[string]bool, units []string, contract *packet.Compiled) (readbackResult, error) {
-	res := readbackResult{committed: map[string]string{}}
+// committed bytes.
+func (k *Kernel) readBack(ctx context.Context, docID, revision string, base docBaseline, patched map[string]bool, units []string, contract *packet.Compiled) readbackResult {
+	res := readbackResult{committed: map[string]string{}, observed: map[string]sectionSnapshot{}}
 	allowed := map[string]bool{}
 	for _, u := range units {
 		allowed[u] = true
@@ -255,11 +266,14 @@ func (k *Kernel) readBack(ctx context.Context, docID string, base docBaseline, p
 	if len(base.outline) > 0 {
 		after, err := k.provider.Outline(ctx, docID)
 		if err != nil {
-			return res, err
+			add("DOC_READBACK_FAILED")
 		}
 		res.outline = after
 		present := map[string]OutlineNode{}
 		for _, n := range after {
+			if _, duplicate := present[n.SectionID]; duplicate || n.SectionID == "" {
+				add(CodeReadbackBoundaryChanged)
+			}
 			present[n.SectionID] = n
 		}
 		for _, sec := range units {
@@ -286,13 +300,19 @@ func (k *Kernel) readBack(ctx context.Context, docID string, base docBaseline, p
 	}
 
 	for _, sec := range units {
-		text, err := k.provider.ReadSection(ctx, docID, sec)
+		snap, err := k.snapshot(ctx, docID, sec, revision)
 		if err != nil {
-			return res, err
+			add("DOC_READBACK_FAILED")
+			continue
 		}
+		res.observed[sec] = snap
+		text := snap.Content
 		res.committed[sec] = text
 		if patched[sec] && llm.SHA256Hex([]byte(text)) == base.pinned[sec].SHA256 {
 			add(CodeReadbackTargetUnchanged)
+		}
+		if !patched[sec] && snapshotDigest(snap) != snapshotDigest(sectionSnapshot{Content: base.pinned[sec].Content, Blocks: base.pinned[sec].Blocks}) {
+			add(CodeReadbackProtectedChanged)
 		}
 	}
 
@@ -302,12 +322,12 @@ func (k *Kernel) readBack(ctx context.Context, docID string, base docBaseline, p
 	}
 	sort.Strings(protected)
 	for _, sec := range protected {
-		text, err := k.provider.ReadSection(ctx, docID, sec)
+		snap, err := k.snapshot(ctx, docID, sec, revision)
 		if err != nil {
 			add(CodeReadbackProtectedChanged)
 			continue
 		}
-		if llm.SHA256Hex([]byte(text)) != base.protected[sec] {
+		if snapshotDigest(snap) != base.protected[sec] {
 			add(CodeReadbackProtectedChanged)
 		}
 	}
@@ -326,7 +346,7 @@ func (k *Kernel) readBack(ctx context.Context, docID string, base docBaseline, p
 	for _, c := range violationCodes(vs) {
 		add(c)
 	}
-	return res, nil
+	return res
 }
 
 func outlineSHA256(outline []OutlineNode) string {

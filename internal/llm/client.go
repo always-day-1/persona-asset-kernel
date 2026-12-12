@@ -16,7 +16,6 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
@@ -54,11 +53,15 @@ type CompletionResponse struct {
 	// Attempts and FailedAttempts count the attempts made by this call.
 	Attempts       int `json:"-"`
 	FailedAttempts int `json:"-"`
+	proofs         []attemptProof
 }
 
 // AttemptTally accumulates the attempts (HTTP retries included) made by the
 // inner-LLM calls of one packet.
-type AttemptTally struct{ Total, Failed int }
+type AttemptTally struct {
+	Total, Failed int
+	proofs        []attemptProof
+}
 
 // Add counts the attempts of one Complete call. Clients that do not report
 // attempts are counted as exactly one attempt.
@@ -72,6 +75,7 @@ func (t *AttemptTally) Add(resp CompletionResponse, err error) {
 	}
 	t.Total += n
 	t.Failed += f
+	t.proofs = append(t.proofs, resp.proofs...)
 }
 
 // Attempt status values written to every trace line.
@@ -85,6 +89,7 @@ const (
 // SHA-256 digests of the exact request and response bytes, input slice
 // manifest binding, and final artifact digest.
 type CallAudit struct {
+	AttemptID           string
 	HTTPStatus          int
 	RequestID           string
 	UpstreamID          string
@@ -117,7 +122,7 @@ type Router struct {
 func NewRouter(cfg config.InnerLLMConfig) *Router {
 	return &Router{
 		cfg:        cfg,
-		httpClient: &http.Client{},
+		httpClient: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}
 }
 
@@ -157,6 +162,17 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 
 	resolvedAudit := ResolveTraceAudit(ctx, req)
 	witnessDir := WitnessDir()
+	if r.cfg.RequireAudit {
+		if err := CheckAudit(); err != nil {
+			return CompletionResponse{}, err
+		}
+		if !traceTagPattern.MatchString(req.TraceTag) {
+			return CompletionResponse{}, errors.New("AUDIT_TRACE_TAG_INVALID")
+		}
+		if err := checkWitnessInputs(resolvedAudit); err != nil {
+			return CompletionResponse{}, err
+		}
+	}
 	var witnessErr error
 	if witnessDir != "" {
 		witnessErr = prepareAttemptWitness(witnessDir, req, resolvedAudit)
@@ -167,12 +183,19 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 		err      error
 		attempts int
 		failed   int
+		proofs   []attemptProof
 	)
 	const maxAttempts = 3
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		attemptStart := time.Now()
+		attemptID, idErr := newAuditID()
+		if idErr != nil {
+			err = idErr
+			break
+		}
 		attempts = attempt
 		audit := &CallAudit{
+			AttemptID:                    attemptID,
 			SliceAudit:                   resolvedAudit.SliceAudit,
 			SliceManifestSHA256:          resolvedAudit.SliceManifestSHA256,
 			SliceCount:                   resolvedAudit.SliceCount,
@@ -186,31 +209,27 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 		// cannot be written the attempt fails closed and nothing is sent.
 		if witnessDir != "" && witnessErr == nil {
 			audit.WitnessSHA256, witnessErr = writeAttemptWitness(witnessDir, attemptWitnessInput{
-				tag: req.TraceTag, attempt: attempt, pool: poolName, model: pool.Model,
+				id: attemptID, tag: req.TraceTag, attempt: attempt, pool: poolName, model: pool.Model,
 				kind: pool.Kind, maxTokens: maxTokens, req: req, audit: resolvedAudit,
 			})
 		}
 		if witnessErr != nil {
 			resp = CompletionResponse{Audit: *audit}
 			err = fmt.Errorf("AUDIT_WITNESS_WRITE_FAILED: %w", witnessErr)
-			failed++
-			recordLLMTrace(traceRecord{tag: req.TraceTag, attempt: attempt, pool: poolName, model: pool.Model, kind: pool.Kind, duration: time.Since(attemptStart), resp: resp, err: err})
-			break
-		}
-		ctxA := withAudit(callCtx, audit)
-		switch pool.Kind {
-		case "openai_compatible":
-			resp, err = r.callOpenAICompatible(ctxA, poolName, pool, req, maxTokens)
-		case "anthropic_messages":
-			resp, err = r.callAnthropicMessages(ctxA, poolName, pool, req, maxTokens)
-		case "command":
-			resp, err = r.callCommand(ctxA, poolName, pool, req, maxTokens)
+		} else {
+			ctxA := withAudit(callCtx, audit)
+			switch pool.Kind {
+			case "openai_compatible":
+				resp, err = r.callOpenAICompatible(ctxA, poolName, pool, req, maxTokens)
+			case "anthropic_messages":
+				resp, err = r.callAnthropicMessages(ctxA, poolName, pool, req, maxTokens)
+			case "command":
+				resp, err = r.callCommand(ctxA, poolName, pool, req, maxTokens)
+			}
 		}
 		resp.Audit = *audit
-		if err != nil {
-			failed++
-		}
-		recordLLMTrace(traceRecord{
+		traceErr := recordLLMTrace(traceRecord{
+			required: r.cfg.RequireAudit,
 			tag:      req.TraceTag,
 			attempt:  attempt,
 			pool:     poolName,
@@ -220,20 +239,35 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 			resp:     resp,
 			err:      err,
 		})
-		if err == nil || !isTransientLLMError(err) || attempt == maxAttempts {
+		if traceErr != nil {
+			failed++
+			resp.Content = ""
+			err = errors.Join(traceErr, err)
+			break
+		}
+		if r.cfg.RequireAudit {
+			proofs = append(proofs, attemptProof{attemptID, req.TraceTag, attempt, audit.WitnessSHA256, audit.RequestSHA256, audit.ResponseSHA256, err == nil})
+		}
+		if err != nil {
+			failed++
+		}
+		if witnessErr != nil || err == nil || !isTransientLLMError(err) || attempt == maxAttempts {
 			break
 		}
 		backoff := time.Duration(attempt) * 2 * time.Second
 		select {
 		case <-callCtx.Done():
 			err = callCtx.Err()
-			break
 		case <-time.After(backoff):
+		}
+		if callCtx.Err() != nil {
+			break
 		}
 	}
 	resp.DurationMs = time.Since(start).Milliseconds()
 	resp.Attempts = attempts
 	resp.FailedAttempts = failed
+	resp.proofs = proofs
 	return resp, err
 }
 
@@ -305,6 +339,7 @@ func captureHTTP(a *CallAudit, resp *http.Response) {
 }
 
 type traceRecord struct {
+	required bool
 	tag      string
 	attempt  int
 	pool     string
@@ -316,16 +351,20 @@ type traceRecord struct {
 }
 
 var upstreamIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+var traceTagPattern = regexp.MustCompile(`^[A-Za-z0-9._:/-]{1,128}$`)
 
 // recordLLMTrace appends one audit line per attempt to
 // $ASSET_KERNEL_LLM_TRACE_FILE. Every line carries an RFC3339 timestamp, the
 // gateway request id (x-request-id), the upstream response id, and SHA-256
 // digests of the request and response bytes. Prompts and completions are
 // never written.
-func recordLLMTrace(t traceRecord) {
-	tracePath := strings.TrimSpace(os.Getenv("ASSET_KERNEL_LLM_TRACE_FILE"))
+func recordLLMTrace(t traceRecord) error {
+	tracePath := strings.TrimSpace(os.Getenv(TraceFileEnv))
 	if tracePath == "" {
-		return
+		if t.required {
+			return ErrTraceRequired
+		}
+		return nil
 	}
 	a := t.resp.Audit
 	reqID := a.RequestID
@@ -350,9 +389,17 @@ func recordLLMTrace(t traceRecord) {
 	if t.err != nil {
 		attemptStatus = AttemptStatusError
 	}
+	if !traceTagPattern.MatchString(t.tag) {
+		t.tag = ""
+	}
+	if !upstreamIDPattern.MatchString(t.resp.FinishReason) {
+		t.resp.FinishReason = ""
+	}
 	rec := map[string]any{
 		"ts":                    time.Now().UTC().Format(time.RFC3339Nano),
 		"trace_tag":             t.tag,
+		"attempt_id":            a.AttemptID,
+		"audit_required":        t.required,
 		"attempt":               t.attempt,
 		"pool":                  t.pool,
 		"model":                 t.model,
@@ -383,23 +430,17 @@ func recordLLMTrace(t traceRecord) {
 		"attempt_status":                  attemptStatus,
 	}
 	if t.err != nil {
-		rec["error"] = t.err.Error()
+		rec["error"] = "INNER_LLM_CALL_FAILED"
+		if strings.HasPrefix(t.err.Error(), "AUDIT_WITNESS_WRITE_FAILED") {
+			rec["error"] = "AUDIT_WITNESS_WRITE_FAILED"
+		}
 	}
 	line, err := json.Marshal(rec)
 	if err != nil {
-		return
+		return fmt.Errorf("AUDIT_TRACE_ENCODE_FAILED: %w", err)
 	}
-	traceMu.Lock()
-	defer traceMu.Unlock()
-	f, err := os.OpenFile(tracePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	_, _ = f.Write(append(line, '\n'))
+	return appendTrace(tracePath, append(line, '\n'))
 }
-
-var traceMu sync.Mutex
 
 func (r *Router) callOpenAICompatible(ctx context.Context, poolName string, pool config.LLMPoolConfig, req CompletionRequest, maxTokens int) (CompletionResponse, error) {
 	if strings.TrimSpace(pool.Endpoint) == "" {

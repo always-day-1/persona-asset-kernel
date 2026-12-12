@@ -2,11 +2,10 @@ package repokernel
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -104,7 +103,7 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 		r.Audit = packetAudit(attempts, binding)
 		clean, _ := receipt.RedactWithPolicy(r, k.receiptPolicy())
 		if bundleID != "" && root != "" {
-			k.recordBundlePacket(bundleID, root, taskID, clean.Status, clean.Audit.ArtifactBinding)
+			k.recordBundlePacket(bundleID, root, taskID, clean)
 		}
 		return clean
 	}
@@ -143,6 +142,12 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 			NextActionType: receipt.NextActionConfirmPolicy,
 		})
 	}
+	if len(gates) > packet.MaxContractItems || k.validateRecipes(gates) != nil {
+		return finalize(receipt.ControlPlaneReceipt{
+			Status: receipt.StatusPolicyDenied, GateSummary: "GATE_POLICY_DENIED",
+			ErrorCodes: []string{"GATE_COMMAND_DENIED"}, NextActionType: receipt.NextActionConfirmPolicy,
+		})
+	}
 	if bundleID != "" && !bundleIDPattern.MatchString(bundleID) {
 		bundleID = ""
 		return finalize(receipt.ControlPlaneReceipt{
@@ -161,33 +166,31 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 		})
 	}
 
-	worktreeAbs, err := filepath.Abs(req.Worktree)
-	if err == nil {
-		root = gitTopLevel(ctx, worktreeAbs)
-	}
-	if root == "" {
+	var err error
+	root, err = k.authorizedRepo(ctx, req.Worktree)
+	if err != nil {
 		return finalize(receipt.ControlPlaneReceipt{
-			Status:         receipt.StatusError,
-			GateSummary:    "NOT_A_GIT_WORKTREE",
-			ErrorCodes:     []string{"INVALID_GIT_WORKTREE"},
+			Status:         receipt.StatusPolicyDenied,
+			GateSummary:    "WORKTREE_DENIED",
+			ErrorCodes:     []string{"WORKTREE_DENIED"},
 			NextActionType: receipt.NextActionConfirmPolicy,
 		})
 	}
-	if resolved, rErr := filepath.EvalSymlinks(root); rErr == nil {
-		root = resolved
-	}
 	unlock := k.lockWorktree(root)
 	defer unlock()
+	if k.uncertain(root) {
+		return finalize(repoFailure(errUncertain.Error()))
+	}
 
-	if bundleID != "" {
-		if bErr := k.openBundle(ctx, bundleID, root); bErr != nil {
+	allowedNorm := make([]string, 0, len(req.AllowedPaths))
+	for _, path := range req.AllowedPaths {
+		if _, err := safeJoin(root, path); err != nil || path != strings.TrimSpace(path) || normalizeRelPath(path) == "" {
 			return finalize(receipt.ControlPlaneReceipt{
-				Status:         receipt.StatusPolicyDenied,
-				GateSummary:    "BUNDLE_WORKTREE_MISMATCH",
-				ErrorCodes:     []string{"BUNDLE_WORKTREE_MISMATCH"},
-				NextActionType: receipt.NextActionConfirmPolicy,
+				Status: receipt.StatusPolicyDenied, GateSummary: "PATH_TRAVERSAL_BLOCKED",
+				ErrorCodes: []string{"PATH_TRAVERSAL_DENIED"}, NextActionType: receipt.NextActionConfirmPolicy,
 			})
 		}
+		allowedNorm = append(allowedNorm, normalizeRelPath(path))
 	}
 
 	snap, err := takeSnapshot(ctx, root)
@@ -199,6 +202,17 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 			NextActionType: receipt.NextActionEscalateInnerBrain,
 		})
 	}
+	if bundleID != "" {
+		if bErr := k.openBundle(bundleID, snap); bErr != nil {
+			return finalize(receipt.ControlPlaneReceipt{
+				Status:         receipt.StatusPolicyDenied,
+				GateSummary:    "BUNDLE_WORKTREE_MISMATCH",
+				ErrorCodes:     []string{"BUNDLE_WORKTREE_MISMATCH"},
+				NextActionType: receipt.NextActionConfirmPolicy,
+			})
+		}
+	}
+	view := repoSnapshotView{before: snap, after: snap.edit()}
 
 	maxTurns := req.MaxTurns
 	if maxTurns <= 0 {
@@ -211,14 +225,6 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 	maxDiffLines := req.MaxDiffLines
 	if maxDiffLines <= 0 {
 		maxDiffLines = k.cfg.MaxDiffLines
-	}
-
-	allowedNorm := make([]string, 0, len(req.AllowedPaths))
-	for _, p := range req.AllowedPaths {
-		np := normalizeRelPath(p)
-		if np != "" {
-			allowedNorm = append(allowedNorm, np)
-		}
 	}
 
 	var forbiddenRegexes []*regexp.Regexp
@@ -259,7 +265,7 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 
 	for turn := 1; turn <= maxTurns; turn++ {
 		turnsUsed = turn
-		fileContext, sliceAudit := loadAllowedFileContextWithAudit(root, allowedNorm, req.Intent+" "+req.SpecRef, 24576, 114688)
+		fileContext, sliceAudit := view.after.fileContext(allowedNorm, req.Intent+" "+req.SpecRef, 24576, 114688)
 		if baseCtxAudit.ArtifactSHA256 != "" {
 			sliceAudit.ArtifactSHA256 = baseCtxAudit.ArtifactSHA256
 		}
@@ -307,13 +313,11 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 			continue
 		}
 
-		// Apply proposed edits inside worktree (preventing path traversal).
+		next := view.after.edit()
 		replacementFailed := false
 		for _, ed := range plan.Edits {
-			fullPath, jErr := safeJoin(root, ed.Path)
-			if jErr != nil {
-				delta, _ := deltaSince(ctx, snap)
-				restorePaths(ctx, snap, delta)
+			rel := normalizeRelPath(ed.Path)
+			if _, err := safeJoin(root, ed.Path); err != nil || ed.Path != strings.TrimSpace(ed.Path) || !pathAllowed(rel, allowedNorm) {
 				return finalize(receipt.ControlPlaneReceipt{
 					Status:         receipt.StatusOutOfBoundsReverted,
 					GateSummary:    "PATH_TRAVERSAL_BLOCKED",
@@ -322,26 +326,17 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 					NextActionType: receipt.NextActionEscalateInnerBrain,
 				})
 			}
-			if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
-				return finalize(receipt.ControlPlaneReceipt{
-					Status:         receipt.StatusError,
-					GateSummary:    "WRITE_EDIT_FAILED",
-					ErrorCodes:     []string{"EDIT_WRITE_FAILED"},
-					Metrics:        receipt.Metrics{Turns: turnsUsed},
-					NextActionType: receipt.NextActionEscalateInnerBrain,
-				})
-			}
+			state := next.files[rel]
 			finalContent := ed.Content
 			if len(ed.Replacements) > 0 {
-				origBytes, rErr := os.ReadFile(fullPath)
-				if rErr != nil {
+				if !state.exists {
 					prevErrorCodes = []string{"REPLACEMENT_TARGET_MISSING"}
 					lastGateSummary = "REPLACEMENT_APPLY_FAIL"
 					lastGateExcerpt = fmt.Sprintf("file not found for replacement: %s", ed.Path)
 					replacementFailed = true
 					break
 				}
-				updated := string(origBytes)
+				updated := string(state.data)
 				for _, rep := range ed.Replacements {
 					if rep.Old == "" || !strings.Contains(updated, rep.Old) {
 						prevErrorCodes = []string{"REPLACEMENT_TEXT_NOT_FOUND"}
@@ -357,57 +352,24 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 				}
 				finalContent = updated
 			}
-			if err := os.WriteFile(fullPath, []byte(finalContent), 0o644); err != nil {
-				return finalize(receipt.ControlPlaneReceipt{
-					Status:         receipt.StatusError,
-					GateSummary:    "WRITE_EDIT_FAILED",
-					ErrorCodes:     []string{"EDIT_WRITE_FAILED"},
-					Metrics:        receipt.Metrics{Turns: turnsUsed},
-					NextActionType: receipt.NextActionEscalateInnerBrain,
-				})
+			if !state.exists {
+				state.mode = 0o644
 			}
+			state.exists, state.data = true, []byte(finalContent)
+			next.files[rel] = state
 		}
 		if replacementFailed {
 			continue
 		}
 
-		// Deterministic post-edit check on the packet delta.
-		delta, diffErr := deltaSince(ctx, snap)
-		if diffErr != nil {
-			return finalize(receipt.ControlPlaneReceipt{
-				Status:         receipt.StatusError,
-				GateSummary:    "GIT_DIFF_CHECK_FAILED",
-				ErrorCodes:     []string{"GIT_DIFF_FAILED"},
-				Metrics:        receipt.Metrics{Turns: turnsUsed},
-				NextActionType: receipt.NextActionEscalateInnerBrain,
-			})
-		}
-
-		var outOfBounds []string
-		for _, f := range delta {
-			if !pathAllowed(f, allowedNorm) {
-				outOfBounds = append(outOfBounds, f)
-			}
-		}
-		if len(outOfBounds) > 0 {
-			restorePaths(ctx, snap, outOfBounds)
-			remaining, _ := deltaSince(ctx, snap)
-			return finalize(receipt.ControlPlaneReceipt{
-				Status:         receipt.StatusOutOfBoundsReverted,
-				GateSummary:    fmt.Sprintf("REVERTED(oob=%d)", len(outOfBounds)),
-				ErrorCodes:     []string{receipt.CodeOutOfBoundsReverted},
-				Metrics:        receipt.Metrics{Turns: turnsUsed, DiffFilesCount: len(remaining)},
-				NextActionType: receipt.NextActionEscalateInnerBrain,
-			})
-		}
-		diffFilesCount = len(delta)
-		changes := changesSince(ctx, snap, delta)
+		view.after = next
+		changes := view.changes()
+		diffFilesCount = len(changes)
 
 		// Legacy forbidden_patterns: whole-content deny on changed files.
 		for _, ch := range changes {
 			for _, re := range forbiddenRegexes {
 				if ch.AfterExists && re.MatchString(ch.After) {
-					restorePaths(ctx, snap, delta)
 					return finalize(receipt.ControlPlaneReceipt{
 						Status:         receipt.StatusPolicyDenied,
 						GateSummary:    "FORBIDDEN_PATTERN_REVERTED",
@@ -421,7 +383,6 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 
 		// must_not: hard deny over added lines, full revert.
 		if vs := contract.CheckMustNot(changes); len(vs) > 0 {
-			restorePaths(ctx, snap, delta)
 			return finalize(receipt.ControlPlaneReceipt{
 				Status:         receipt.StatusPolicyDenied,
 				GateSummary:    fmt.Sprintf("MUST_NOT_REVERTED(hits=%d)", len(vs)),
@@ -453,17 +414,20 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 		var failedCodes []string
 		var gateNotes []string
 		for _, gate := range gates {
-			gRes, rawOut, _ := k.runGate(ctx, gateRun{
+			gRes, rawOut, runErr := k.runGate(ctx, gateRun{
 				worktree:       root,
 				gate:           gate.Command,
 				timeoutSeconds: gate.TimeoutSeconds,
 				byproducts:     gate.ByproductGlobs,
-				enforceScope:   true,
-				allowed:        allowedNorm,
+				snapshot:       view.after,
 			})
+			if runErr != nil {
+				return finalize(repoFailure(gRes.RuleCodes[0]))
+			}
 			if gRes.Passed && gRes.ExitCode == 0 {
 				passedGates++
 			} else {
+				failedCodes = append(failedCodes, "GATE_FAILED:"+packet.CodeID(gate.ID))
 				failedCodes = append(failedCodes, gRes.RuleCodes...)
 				excerpt := strings.TrimSpace(rawOut)
 				if len(excerpt) > 1500 {
@@ -475,43 +439,42 @@ func (k *Kernel) ExecPacket(ctx context.Context, req RepoExecPacketRequest) rece
 			}
 		}
 
-		// Contract checks on the final state (gates may legitimately format).
-		delta, _ = deltaSince(ctx, snap)
-		diffFilesCount = len(delta)
-		changes = changesSince(ctx, snap, delta)
 		contractViolations := contract.CheckMustChange(changes)
-		contractViolations = append(contractViolations, contract.CheckInvariants(newRepoSnapshotView(ctx, snap, delta))...)
-		if vs := contract.CheckMustNot(changes); len(vs) > 0 {
-			restorePaths(ctx, snap, delta)
-			return finalize(receipt.ControlPlaneReceipt{
-				Status:         receipt.StatusPolicyDenied,
-				GateSummary:    fmt.Sprintf("MUST_NOT_REVERTED(hits=%d)", len(vs)),
-				ErrorCodes:     violationCodes(vs),
-				Metrics:        receipt.Metrics{Turns: turnsUsed, DiffFilesCount: 0},
-				NextActionType: receipt.NextActionEscalateInnerBrain,
-			})
-		}
+		contractViolations = append(contractViolations, contract.CheckInvariants(view)...)
 
 		if passedGates == len(gates) && len(contractViolations) == 0 {
 			// The artifact digest covers the bytes on disk after gates; it is
 			// witnessed and bound before OK, and any failure blocks OK.
 			var bindErr error
-			binding, bindErr = sealRepoArtifact(taskID, executedTraceTags, changes)
-			if bindErr != nil {
+			publishErr := view.publish(ctx, changes, func() error {
+				binding, bindErr = sealRepoArtifact(taskID, executedTraceTags, changes, attempts, k.cfg.InnerLLM.RequireAudit)
+				return bindErr
+			})
+			if publishErr != nil {
+				switch {
+				case errors.Is(publishErr, errUncertain):
+					k.quarantine(root)
+					return finalize(repoFailure(errUncertain.Error()))
+				case errors.Is(publishErr, errBaseChanged):
+					return finalize(repoFailure(errBaseChanged.Error()))
+				case bindErr == nil:
+					return finalize(repoFailure("EDIT_WRITE_FAILED"))
+				}
 				return finalize(receipt.ControlPlaneReceipt{
 					Status:         receipt.StatusError,
 					GateSummary:    "ARTIFACT_AUDIT_FAILED",
 					ErrorCodes:     []string{auditFailureCode(bindErr)},
-					Metrics:        receipt.Metrics{Turns: turnsUsed, DiffFilesCount: diffFilesCount},
+					Metrics:        receipt.Metrics{Turns: turnsUsed},
 					NextActionType: receipt.NextActionEscalateInnerBrain,
 				})
 			}
 			return finalize(receipt.ControlPlaneReceipt{
-				Status:         receipt.StatusOK,
-				GateSummary:    fmt.Sprintf("PASS(gates=%d/%d,contract=%d)", passedGates, len(gates), contractItemCount(req.Contract)),
-				ErrorCodes:     []string{},
-				Metrics:        receipt.Metrics{Turns: turnsUsed, DiffFilesCount: diffFilesCount},
-				NextActionType: receipt.NextActionReviewDraftPR,
+				Status:           receipt.StatusOK,
+				CheckpointSHA256: receipt.Checkpoint("repo", []any{req, k.cfg.Gates, k.cfg.InnerLLM}, snap.fingerprint(), computeRepoArtifactSHA256(changes)),
+				GateSummary:      fmt.Sprintf("PASS(gates=%d/%d,contract=%d)", passedGates, len(gates), contractItemCount(req.Contract)),
+				ErrorCodes:       []string{},
+				Metrics:          receipt.Metrics{Turns: turnsUsed, DiffFilesCount: diffFilesCount},
+				NextActionType:   receipt.NextActionReviewDraftPR,
 			})
 		}
 
@@ -550,7 +513,15 @@ func countTextLines(s string) int {
 // sealRepoArtifact digests the accepted worktree changes, persists an
 // in-domain read-back record when the witness directory is set, and strictly
 // binds the digest to the packet's successful trace lines.
-func sealRepoArtifact(taskID string, traceTags []string, changes []packet.Change) (string, error) {
+func (snap *wtSnapshot) fingerprint() string {
+	digests := make(map[string]string, len(snap.files))
+	for path, state := range snap.files {
+		digests[path] = fmt.Sprintf("%o:%x", state.mode, sha256.Sum256(state.data))
+	}
+	return receipt.Checkpoint("tree", snap.root, digests, "")
+}
+
+func sealRepoArtifact(taskID string, traceTags []string, changes []packet.Change, attempts llm.AttemptTally, required bool) (string, error) {
 	artSHA := computeRepoArtifactSHA256(changes)
 	if artSHA == "" {
 		return receipt.BindingFailed, errors.New("TRACE_ARTIFACT_BIND_FAILED: empty artifact digest")
@@ -581,14 +552,14 @@ func sealRepoArtifact(taskID string, traceTags []string, changes []packet.Change
 			return receipt.BindingFailed, err
 		}
 	}
-	return bindArtifact(traceTags, artSHA)
+	return bindArtifact(traceTags, artSHA, attempts, required)
 }
 
 // bindArtifact strictly binds artSHA to traceTags and reports the binding
 // state; a disabled trace is not an error.
-func bindArtifact(traceTags []string, artSHA string) (string, error) {
-	if _, err := llm.BindTraceArtifactsCount(traceTags, artSHA); err != nil {
-		if errors.Is(err, llm.ErrTraceDisabled) {
+func bindArtifact(traceTags []string, artSHA string, attempts llm.AttemptTally, required bool) (string, error) {
+	if err := attempts.BindTraceArtifacts(traceTags, artSHA, required); err != nil {
+		if !required && errors.Is(err, llm.ErrTraceDisabled) {
 			return receipt.BindingDisabled, nil
 		}
 		return receipt.BindingFailed, fmt.Errorf("TRACE_ARTIFACT_BIND_FAILED: %w", err)
@@ -605,6 +576,9 @@ func auditFailureCode(err error) string {
 
 // classifyLLMError maps an inner-LLM call error to a receipt status and code.
 func classifyLLMError(err error) (string, string) {
+	if code := llm.AuditFailureCode(err); code != "" {
+		return receipt.StatusError, code
+	}
 	msg := err.Error()
 	switch {
 	case strings.Contains(msg, "POLICY_DENIED"):
@@ -727,34 +701,9 @@ func pathAllowed(rel string, allowed []string) bool {
 	return false
 }
 
-func gitChangedFiles(ctx context.Context, worktree string) (tracked []string, untracked []string, err error) {
-	// git diff --name-only covers unstaged tracked changes; --cached covers staged tracked changes.
-	seenTracked := map[string]bool{}
-	for _, args := range [][]string{
-		{"-C", worktree, "-c", "core.quotePath=false", "diff", "--name-only"},
-		{"-C", worktree, "-c", "core.quotePath=false", "diff", "--cached", "--name-only"},
-	} {
-		out, cmdErr := exec.CommandContext(ctx, "git", args...).Output()
-		if cmdErr != nil {
-			return nil, nil, cmdErr
-		}
-		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-			f := normalizeRelPath(line)
-			if f != "" && !seenTracked[f] {
-				seenTracked[f] = true
-				tracked = append(tracked, f)
-			}
-		}
+func repoFailure(code string) receipt.ControlPlaneReceipt {
+	return receipt.ControlPlaneReceipt{
+		Status: receipt.StatusError, GateSummary: code,
+		ErrorCodes: []string{code}, NextActionType: receipt.NextActionEscalateInnerBrain,
 	}
-	out, cmdErr := exec.CommandContext(ctx, "git", "-C", worktree, "-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard").Output()
-	if cmdErr != nil {
-		return nil, nil, cmdErr
-	}
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		f := normalizeRelPath(line)
-		if f != "" {
-			untracked = append(untracked, f)
-		}
-	}
-	return tracked, untracked, nil
 }

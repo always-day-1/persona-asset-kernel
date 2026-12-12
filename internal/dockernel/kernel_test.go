@@ -37,8 +37,12 @@ func (m *mockDocProvider) Move(ctx context.Context, docID, targetFolder string) 
 	return MoveResult{DocID: docID, TargetFolder: targetFolder, Moved: true, URL: m.meta.URL}, nil
 }
 func (m *mockDocProvider) Patch(ctx context.Context, req PatchRequest) (PatchResult, error) {
+	if req.ExpectedRevision != m.meta.Revision || req.OperationID == "" {
+		return PatchResult{}, errBaseChanged
+	}
 	m.patched = append(m.patched, req)
 	m.sections[req.SectionID] = req.Content
+	m.meta.Revision = "rev-2"
 	return PatchResult{DocID: req.DocID, SectionID: req.SectionID, Revision: "rev-2", Applied: true, URL: m.meta.URL}, nil
 }
 func (m *mockDocProvider) ReadSection(ctx context.Context, docID, sectionID string) (string, error) {
@@ -60,12 +64,13 @@ func (m *mockLLM) Complete(ctx context.Context, req llm.CompletionRequest) (llm.
 func newTestDocProvider() *mockDocProvider {
 	return &mockDocProvider{
 		meta: DocMeta{
-			DocID:    "doc_100",
-			Title:    "Architecture Notes",
-			DocType:  "docx",
-			FolderID: "fld_root",
-			Revision: "rev-1",
-			URL:      "https://docs.internal.example.com/doc_100",
+			DocID:            "doc_100",
+			Title:            "Architecture Notes",
+			DocType:          "docx",
+			FolderID:         "fld_root",
+			Revision:         "rev-1",
+			ConditionalWrite: true,
+			URL:              "https://docs.internal.example.com/doc_100",
 		},
 		outline: []OutlineNode{
 			{SectionID: "sec_summary", Level: 1, Heading: "Summary"},
@@ -78,7 +83,15 @@ func newTestDocProvider() *mockDocProvider {
 	}
 }
 
+func testJournal(t *testing.T) string {
+	t.Helper()
+	root := filepath.Join(t.TempDir(), "operations")
+	t.Setenv(DocJournalDirEnv, root)
+	return root
+}
+
 func TestDocPrimitivesZeroLLM(t *testing.T) {
+	testJournal(t)
 	prov := newTestDocProvider()
 	k := New(config.Default(), prov, nil) // nil LLM proves 0-LLM execution
 
@@ -95,10 +108,11 @@ func TestDocPrimitivesZeroLLM(t *testing.T) {
 		t.Fatalf("Move failed: %+v, err=%v", mv, err)
 	}
 	patchRes, err := k.Patch(context.Background(), PatchRequest{
-		DocID:     "doc_100",
-		SectionID: "sec_summary",
-		Mode:      "replace",
-		Content:   "Updated summary.",
+		DocID:            "doc_100",
+		ExpectedRevision: "rev-1",
+		SectionID:        "sec_summary",
+		Mode:             "replace",
+		Content:          "Updated summary.",
 	})
 	if err != nil || !patchRes.Applied || prov.sections["sec_summary"] != "Updated summary." {
 		t.Fatalf("Patch failed: %+v, err=%v", patchRes, err)
@@ -106,6 +120,7 @@ func TestDocPrimitivesZeroLLM(t *testing.T) {
 }
 
 func TestDocExecPacketBoundedAndOOBBlocked(t *testing.T) {
+	testJournal(t)
 	prov := newTestDocProvider()
 	goodLLM := &mockLLM{
 		fn: func(req llm.CompletionRequest) (llm.CompletionResponse, error) {
@@ -116,12 +131,13 @@ func TestDocExecPacketBoundedAndOOBBlocked(t *testing.T) {
 	}
 	k := New(config.Default(), prov, goodLLM)
 	r := k.ExecPacket(context.Background(), DocExecPacketRequest{
-		TaskID:          "doc-task-1",
-		DocID:           "doc_100",
-		Intent:          "Rewrite summary concisely",
-		AllowedSections: []string{"sec_summary"},
-		MaxOutputChars:  200,
-		MaxTurns:        2,
+		ExpectedRevision: "rev-1",
+		TaskID:           "doc-task-1",
+		DocID:            "doc_100",
+		Intent:           "Rewrite summary concisely",
+		AllowedSections:  []string{"sec_summary"},
+		MaxOutputChars:   200,
+		MaxTurns:         2,
 	})
 	if r.Status != receipt.StatusOK {
 		t.Fatalf("expected OK receipt, got %+v", r)
@@ -160,6 +176,7 @@ func TestDocExecPacketBoundedAndOOBBlocked(t *testing.T) {
 }
 
 func TestDocExecPacketAcceptanceContract(t *testing.T) {
+	testJournal(t)
 	ctx := context.Background()
 	newProv := func() *mockDocProvider {
 		p := newTestDocProvider()
@@ -183,7 +200,7 @@ func TestDocExecPacketAcceptanceContract(t *testing.T) {
 
 	// Happy path keeps numbers and links.
 	prov := newProv()
-	req := DocExecPacketRequest{TaskID: "d2", DocID: "doc_100", Intent: "refresh", AllowedSections: []string{"sec_summary"}, MaxOutputChars: 400}
+	req := DocExecPacketRequest{TaskID: "d2", DocID: "doc_100", ExpectedRevision: "rev-1", Intent: "refresh", AllowedSections: []string{"sec_summary"}, MaxOutputChars: 400}
 	contract(&req)
 	r := New(config.Default(), prov, plan("Totals: 72=35/32/5. Source: https://example.com/a.\nIncremental snapshot with checksum.")).ExecPacket(ctx, req)
 	if r.Status != receipt.StatusOK || len(prov.patched) != 1 {
@@ -215,6 +232,7 @@ func TestDocExecPacketAcceptanceContract(t *testing.T) {
 }
 
 func TestDocExecPacketTraceAuditNotApplicableAndArtifactBinding(t *testing.T) {
+	testJournal(t)
 	reply := `{"patches":[{"section_id":"sec_summary","mode":"replace","content":"Audited doc summary."}]}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("x-request-id", "gw-doc-audit")
@@ -242,11 +260,12 @@ func TestDocExecPacketTraceAuditNotApplicableAndArtifactBinding(t *testing.T) {
 	k := New(cfg, prov, llm.NewRouter(cfg.InnerLLM))
 
 	r1 := k.ExecPacket(context.Background(), DocExecPacketRequest{
-		TaskID:          "doc-audit-ok",
-		DocID:           "doc_100",
-		Intent:          "Update summary",
-		AllowedSections: []string{"sec_summary"},
-		MaxOutputChars:  300,
+		ExpectedRevision: "rev-1",
+		TaskID:           "doc-audit-ok",
+		DocID:            "doc_100",
+		Intent:           "Update summary",
+		AllowedSections:  []string{"sec_summary"},
+		MaxOutputChars:   300,
 	})
 	if r1.Status != receipt.StatusOK {
 		t.Fatalf("expected OK, got %+v", r1)

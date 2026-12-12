@@ -83,8 +83,7 @@ func TestRepoMultiTurnWitnessReplaysIntermediateInputs(t *testing.T) {
 	t.Setenv("ASSET_KERNEL_LLM_TRACE_FILE", tracePath)
 	t.Setenv(llm.WitnessDirEnv, witnessDir)
 
-	cfg := config.Default()
-	cfg.Gates.Presets["go_test"] = "go test ./..."
+	cfg := repoTestConfig(dir)
 	cfg.InnerLLM = config.InnerLLMConfig{DefaultPool: "w", Pools: map[string]config.LLMPoolConfig{
 		"w": {Kind: "openai_compatible", Endpoint: srv.URL, Model: "m", MaxTokens: 512, TimeoutSeconds: 10},
 	}}
@@ -260,8 +259,7 @@ func TestLoadContextWindowThenBudgetRanges(t *testing.T) {
 // A packet that passes its gates but cannot bind its artifact is not OK.
 func TestRepoArtifactBindFailureBlocksOK(t *testing.T) {
 	dir := initTempGitGoRepo(t, "")
-	cfg := config.Default()
-	cfg.Gates.Presets["go_test"] = "go test ./..."
+	cfg := repoTestConfig(dir)
 	fix := &mockRepoLLM{fn: func(int, llm.CompletionRequest) (llm.CompletionResponse, error) {
 		return llm.CompletionResponse{Content: `{"edits":[{"path":"calc/calc.go","replacements":[{"old":"return a - b","new":"return a + b"}]}]}`}, nil
 	}}
@@ -276,6 +274,9 @@ func TestRepoArtifactBindFailureBlocksOK(t *testing.T) {
 	})
 	if r.Status != receipt.StatusError || r.ErrorCodes[0] != "TRACE_ARTIFACT_BIND_FAILED" {
 		t.Fatalf("bind failure must block OK, got %+v", r)
+	}
+	if !strings.Contains(readFile(t, dir, "calc/calc.go"), "return a - b") {
+		t.Fatal("audit failure must restore the original file")
 	}
 	if r.Audit.ArtifactBinding != receipt.BindingFailed || r.Audit.PacketStatus != receipt.StatusError {
 		t.Fatalf("audit must report the failed binding: %+v", r.Audit)
@@ -303,8 +304,7 @@ func TestBundleCloseReportsLayeredAuditStatus(t *testing.T) {
 	}))
 	defer srv.Close()
 	t.Setenv("ASSET_KERNEL_LLM_TRACE_FILE", filepath.Join(t.TempDir(), "trace.jsonl"))
-	cfg := config.Default()
-	cfg.Gates.Presets["go_test"] = "go test ./..."
+	cfg := repoTestConfig(dir)
 	cfg.InnerLLM = config.InnerLLMConfig{DefaultPool: "w", Pools: map[string]config.LLMPoolConfig{
 		"w": {Kind: "openai_compatible", Endpoint: srv.URL, Model: "m", MaxTokens: 512, TimeoutSeconds: 10},
 	}}

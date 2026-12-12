@@ -16,6 +16,8 @@ max_diff_lines: 300
 #     -> $RUNTIME_DIR/l1.sock (L1, no repo_slice) and $RUNTIME_DIR/l2.sock (L2)
 
 domains:
+  controlled_docs: ["example-doc"]
+  allowed_folders: ["example-folder"]
   controlled_hosts:
     - "git.internal.example.com"
   controlled_paths:
@@ -37,6 +39,7 @@ providers:
     timeout_seconds: 60
 
 inner_llm:
+  require_audit: true
   # Routine bounded packets run directly L1 -> L3 using default_pool (l3_kernel_worker).
   # Complex/exploratory tasks may optionally invoke reasoning_pool (l2_domain_reasoner).
   default_pool: "l3_kernel_worker"
@@ -60,11 +63,6 @@ inner_llm:
 gates:
   allowed_commands:
     - "go"
-    - "pytest"
-    - "python3"
-    - "npm"
-    - "make"
-    - "sh"
   presets:
     go_test: "go test ./..."
     go_vet: "go vet ./..."

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -85,17 +86,62 @@ func (k *Kernel) Patch(ctx context.Context, req PatchRequest) (PatchResult, erro
 	if k.provider == nil {
 		return PatchResult{}, errors.New("DOC_PROVIDER_UNCONFIGURED")
 	}
-	return k.provider.Patch(ctx, req)
+	meta, err := k.provider.Meta(ctx, req.DocID)
+	if err != nil {
+		return PatchResult{}, errors.New("DOC_META_FAILED")
+	}
+	if err := checkRevision(meta, req.DocID, req.ExpectedRevision); err != nil {
+		return PatchResult{}, err
+	}
+	outline, err := k.provider.Outline(ctx, req.DocID)
+	if err != nil {
+		return PatchResult{}, errors.New("DOC_OUTLINE_FAILED")
+	}
+	allowed := map[string]bool{req.SectionID: true}
+	if err := validateTargets(outline, allowed); err != nil {
+		return PatchResult{}, err
+	}
+	snap, err := k.snapshot(ctx, req.DocID, req.SectionID, meta.Revision)
+	if err != nil {
+		return PatchResult{}, errors.New(snapshotError(err))
+	}
+	pinned := pinSections(outline, map[string]string{req.SectionID: snap.Content})
+	base, err := k.captureBaseline(ctx, req.DocID, req.ExpectedRevision, meta, outline, pinned, allowed)
+	if err != nil {
+		return PatchResult{}, errors.New(snapshotError(err))
+	}
+	expected := req.Content
+	if req.Mode == "append" {
+		expected = snap.Content + "\n" + req.Content
+	}
+	out := k.executeWrites(ctx, "", req.DocID, base,
+		[]writeStep{{PatchRequest: req, ExpectedContent: expected}}, []string{req.SectionID}, &packet.Compiled{})
+	result := PatchResult{
+		DocID: req.DocID, SectionID: req.SectionID, OperationID: out.id,
+		Applied: len(out.codes) == 0, DraftOnly: slices.Contains(out.codes, CodeDraftOnly),
+		Uncertain: slices.Contains(out.codes, CodeWriteUncertain),
+	}
+	if len(out.codes) > 0 {
+		result.ErrorCode = out.codes[0]
+		if !result.DraftOnly {
+			return result, fmt.Errorf("%s(operation_id=%s)", strings.Join(out.codes, ","), out.id)
+		}
+	} else {
+		result.Revision = out.revision
+		result.URL = meta.URL
+	}
+	return result, nil
 }
 
 type DocExecPacketRequest struct {
-	TaskID          string   `json:"task_id"`
-	DocID           string   `json:"doc_id"`
-	Intent          string   `json:"intent"`
-	AllowedSections []string `json:"allowed_sections"`
-	MaxOutputChars  int      `json:"max_output_chars,omitempty"`
-	MaxTurns        int      `json:"max_turns,omitempty"`
-	Pool            string   `json:"pool,omitempty"`
+	TaskID           string   `json:"task_id"`
+	DocID            string   `json:"doc_id"`
+	ExpectedRevision string   `json:"expected_revision,omitempty"`
+	Intent           string   `json:"intent"`
+	AllowedSections  []string `json:"allowed_sections"`
+	MaxOutputChars   int      `json:"max_output_chars,omitempty"`
+	MaxTurns         int      `json:"max_turns,omitempty"`
+	Pool             string   `json:"pool,omitempty"`
 
 	// Acceptance contract over section ids (units are allowed_sections).
 	MustChange []packet.MustChange `json:"must_change,omitempty"`
@@ -247,6 +293,12 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 		})
 	}
 
+	if err := checkRevision(meta, req.DocID, req.ExpectedRevision); err != nil {
+		return finalize(receipt.ControlPlaneReceipt{
+			Status: receipt.StatusPolicyDenied, GateSummary: "DOC_BASE_CHANGED",
+			ErrorCodes: []string{errBaseChanged.Error()}, NextActionType: receipt.NextActionConfirmPolicy,
+		})
+	}
 	outline, err := k.provider.Outline(ctx, req.DocID)
 	if err != nil {
 		return finalize(receipt.ControlPlaneReceipt{
@@ -257,31 +309,25 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 		})
 	}
 
-	existingSections := map[string]bool{}
-	for _, node := range outline {
-		existingSections[node.SectionID] = true
+	if err := validateTargets(outline, allowedSet); err != nil {
+		return finalize(receipt.ControlPlaneReceipt{
+			Status: receipt.StatusPolicyDenied, GateSummary: "DOC_SCOPE_INVALID",
+			ErrorCodes: []string{err.Error()}, NextActionType: receipt.NextActionConfirmPolicy,
+		})
 	}
 
 	sectionContext := map[string]string{}
 	for secID := range allowedSet {
-		if len(existingSections) > 0 && !existingSections[secID] {
-			return finalize(receipt.ControlPlaneReceipt{
-				Status:         receipt.StatusPolicyDenied,
-				GateSummary:    "SECTION_NOT_FOUND",
-				ErrorCodes:     []string{"DOC_SECTION_NOT_FOUND"},
-				NextActionType: receipt.NextActionConfirmPolicy,
-			})
-		}
-		text, readErr := k.provider.ReadSection(ctx, req.DocID, secID)
+		snap, readErr := k.snapshot(ctx, req.DocID, secID, meta.Revision)
 		if readErr != nil {
 			return finalize(receipt.ControlPlaneReceipt{
 				Status:         receipt.StatusError,
 				GateSummary:    "DOC_READ_FAIL",
-				ErrorCodes:     []string{"DOC_READ_SECTION_FAILED"},
+				ErrorCodes:     []string{snapshotError(readErr)},
 				NextActionType: receipt.NextActionEscalateInnerBrain,
 			})
 		}
-		sectionContext[secID] = text
+		sectionContext[secID] = snap.Content
 	}
 
 	var sectionUnits []string
@@ -353,7 +399,10 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 		if callErr != nil {
 			errCode := "INNER_LLM_CALL_FAILED"
 			status := receipt.StatusError
+			auditCode := llm.AuditFailureCode(callErr)
 			switch {
+			case auditCode != "":
+				errCode = auditCode
 			case strings.Contains(callErr.Error(), "POLICY_DENIED"):
 				errCode = "INNER_LLM_POOL_DENIED"
 				status = receipt.StatusPolicyDenied
@@ -380,11 +429,14 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 		scopeViolation := false
 		budgetViolation := false
 		totalChars := 0
+		seen := map[string]bool{}
 		for _, p := range plan.Patches {
-			if !allowedSet[strings.TrimSpace(p.SectionID)] {
+			if !allowedSet[p.SectionID] || seen[p.SectionID] ||
+				(p.Mode != "" && p.Mode != "replace" && p.Mode != "append") || len(p.Content) > HardMaxDocPatchBytes {
 				scopeViolation = true
 				break
 			}
+			seen[p.SectionID] = true
 			totalChars += len([]rune(p.Content))
 			if totalChars > maxOutput {
 				budgetViolation = true
@@ -408,17 +460,19 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 		// Acceptance contract is checked on the proposed content before any
 		// write reaches the provider.
 		proposed := map[string]string{}
+		var steps []writeStep
 		for _, p := range plan.Patches {
-			sec := strings.TrimSpace(p.SectionID)
-			prev, ok := proposed[sec]
-			if !ok {
-				prev = sectionContext[sec]
-			}
+			sec := p.SectionID
 			if p.Mode == "append" {
-				proposed[sec] = prev + "\n" + p.Content
+				proposed[sec] = sectionContext[sec] + "\n" + p.Content
 			} else {
+				p.Mode = "replace"
 				proposed[sec] = p.Content
 			}
+			steps = append(steps, writeStep{
+				PatchRequest:    PatchRequest{DocID: req.DocID, SectionID: sec, Mode: p.Mode, Content: p.Content},
+				ExpectedContent: proposed[sec],
+			})
 		}
 		var changes []packet.Change
 		for _, sec := range sectionUnits {
@@ -444,93 +498,53 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 
 		// Re-read right before writing: the base must be exactly what the
 		// model saw, and protected sections are snapshotted for read-back.
-		base, baseErr := k.captureBaseline(ctx, req.DocID, meta.Revision, outline, pinned, allowedSet)
+		base, baseErr := k.captureBaseline(ctx, req.DocID, req.ExpectedRevision, meta, outline, pinned, allowedSet)
 		if baseErr != nil {
-			code := "DOC_READ_SECTION_FAILED"
-			if errors.Is(baseErr, errBaseChanged) {
-				code = errBaseChanged.Error()
-			}
 			return finalize(receipt.ControlPlaneReceipt{
 				Status:         receipt.StatusError,
 				GateSummary:    "DOC_BASE_CHECK_FAIL",
-				ErrorCodes:     []string{code},
+				ErrorCodes:     []string{snapshotError(baseErr)},
 				Metrics:        receipt.Metrics{Turns: turnsUsed},
 				NextActionType: receipt.NextActionEscalateInnerBrain,
 			})
 		}
 
-		appliedCount := 0
-		patched := map[string]bool{}
+		out := k.executeWrites(ctx, taskID, req.DocID, base, steps, sectionUnits, contract)
+		patched, rb := out.patched, out.readback
+		appliedCount := len(patched)
+		if len(out.codes) > 0 {
+			status := receipt.StatusGateFailed
+			if slices.Contains(out.codes, CodeDraftOnly) {
+				status = receipt.StatusPolicyDenied
+			} else if slices.Contains(out.codes, CodeJournalFailed) {
+				status = receipt.StatusError
+			}
+			if rb.observed != nil {
+				rb.codes = out.codes
+				if err := writeDocReadbackWitness(taskID, req.DocID, executedTraceTags, base, rb, patched, sectionUnits, ""); err != nil {
+					out.codes = append(out.codes, "AUDIT_WITNESS_FAILED")
+				}
+			}
+			return finalize(receipt.ControlPlaneReceipt{
+				Status:         status,
+				GateSummary:    fmt.Sprintf("%s(op=%s)", out.codes[0], out.id),
+				ErrorCodes:     out.codes,
+				Metrics:        receipt.Metrics{Turns: turnsUsed, DiffFilesCount: appliedCount},
+				NextActionType: receipt.NextActionEscalateInnerBrain,
+			})
+		}
 		var urls []string
 		if meta.URL != "" {
 			urls = append(urls, meta.URL)
 		}
-		for _, p := range plan.Patches {
-			mode := p.Mode
-			if mode == "" {
-				mode = "replace"
-			}
-			res, patchErr := k.Patch(ctx, PatchRequest{
-				DocID:     req.DocID,
-				SectionID: p.SectionID,
-				Mode:      mode,
-				Content:   p.Content,
-			})
-			if patchErr != nil || !res.Applied {
-				return finalize(receipt.ControlPlaneReceipt{
-					Status:         receipt.StatusGateFailed,
-					GateSummary:    "DOC_PATCH_APPLY_FAIL",
-					ErrorCodes:     []string{"DOC_PATCH_FAILED"},
-					Metrics:        receipt.Metrics{Turns: turnsUsed, DiffFilesCount: appliedCount},
-					ArtifactURLs:   urls,
-					NextActionType: receipt.NextActionFixGate,
-				})
-			}
-			appliedCount++
-			patched[strings.TrimSpace(p.SectionID)] = true
-			if res.URL != "" && (len(urls) == 0 || urls[0] != res.URL) {
-				urls = append(urls, res.URL)
-			}
-		}
-
-		// Read back by the pinned section ids; the artifact digest covers the
-		// committed bytes only, never the proposed text.
-		rb, rbErr := k.readBack(ctx, req.DocID, base, patched, sectionUnits, contract)
-		if rbErr != nil {
-			return finalize(receipt.ControlPlaneReceipt{
-				Status:         receipt.StatusError,
-				GateSummary:    "DOC_READBACK_FAIL",
-				ErrorCodes:     []string{"DOC_READBACK_FAILED"},
-				Metrics:        receipt.Metrics{Turns: turnsUsed, DiffFilesCount: appliedCount},
-				ArtifactURLs:   urls,
-				NextActionType: receipt.NextActionEscalateInnerBrain,
-			})
-		}
-		artSHA := ""
-		if len(rb.codes) == 0 {
-			artSHA = computeDocArtifactSHA256(req.DocID, sectionUnits, committedPatched(rb.committed, patched))
-		}
+		artSHA := computeDocArtifactSHA256(req.DocID, sectionUnits, committedPatched(rb.committed, patched))
 		witnessErr := writeDocReadbackWitness(taskID, req.DocID, executedTraceTags, base, rb, patched, sectionUnits, artSHA)
-		if len(rb.codes) > 0 {
-			codes := append([]string{}, rb.codes...)
-			if witnessErr != nil {
-				codes = append(codes, "AUDIT_WITNESS_FAILED")
-			}
-			return finalize(receipt.ControlPlaneReceipt{
-				Status:         receipt.StatusGateFailed,
-				GateSummary:    fmt.Sprintf("READBACK_REJECTED(violations=%d)", len(rb.codes)),
-				ErrorCodes:     codes,
-				Metrics:        receipt.Metrics{Turns: turnsUsed, DiffFilesCount: appliedCount},
-				ArtifactURLs:   urls,
-				NextActionType: receipt.NextActionEscalateInnerBrain,
-			})
-		}
 		auditErr := witnessErr
 		if auditErr == nil {
 			if artSHA == "" {
 				auditErr = errors.New("TRACE_ARTIFACT_BIND_FAILED: empty artifact digest")
 			} else {
-				binding, auditErr = bindDocArtifact(executedTraceTags, artSHA)
+				binding, auditErr = bindDocArtifact(executedTraceTags, artSHA, attempts, k.cfg.InnerLLM.RequireAudit)
 			}
 		}
 		if auditErr != nil {
@@ -550,12 +564,13 @@ func (k *Kernel) ExecPacket(ctx context.Context, req DocExecPacketRequest) recei
 		}
 
 		return finalize(receipt.ControlPlaneReceipt{
-			Status:         receipt.StatusOK,
-			GateSummary:    fmt.Sprintf("PASS(sections=%d,chars=%d/%d)", appliedCount, totalChars, maxOutput),
-			ErrorCodes:     []string{},
-			Metrics:        receipt.Metrics{Turns: turnsUsed, DiffFilesCount: appliedCount},
-			ArtifactURLs:   urls,
-			NextActionType: receipt.NextActionNone,
+			Status:           receipt.StatusOK,
+			CheckpointSHA256: receipt.Checkpoint("doc", []any{req, k.cfg.InnerLLM}, []any{base.revision, base.outline, base.pinned, base.protected}, artSHA),
+			GateSummary:      fmt.Sprintf("PASS(sections=%d,chars=%d/%d)", appliedCount, totalChars, maxOutput),
+			ErrorCodes:       []string{},
+			Metrics:          receipt.Metrics{Turns: turnsUsed, DiffFilesCount: appliedCount},
+			ArtifactURLs:     urls,
+			NextActionType:   receipt.NextActionNone,
 		})
 	}
 
@@ -581,9 +596,9 @@ func committedPatched(committed map[string]string, patched map[string]bool) map[
 
 // bindDocArtifact strictly binds artSHA to the packet's successful trace
 // lines; a disabled trace is reported as such and is not an error.
-func bindDocArtifact(traceTags []string, artSHA string) (string, error) {
-	if _, err := llm.BindTraceArtifactsCount(traceTags, artSHA); err != nil {
-		if errors.Is(err, llm.ErrTraceDisabled) {
+func bindDocArtifact(traceTags []string, artSHA string, attempts llm.AttemptTally, required bool) (string, error) {
+	if err := attempts.BindTraceArtifacts(traceTags, artSHA, required); err != nil {
+		if !required && errors.Is(err, llm.ErrTraceDisabled) {
 			return receipt.BindingDisabled, nil
 		}
 		return receipt.BindingFailed, err

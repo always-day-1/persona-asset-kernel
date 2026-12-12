@@ -31,17 +31,20 @@ import (
 type stubDoc struct {
 	mu       sync.Mutex
 	sections map[string]string
+	revision string
 }
 
 func newStubDoc() *stubDoc {
-	return &stubDoc{sections: map[string]string{"s1": "Original section text."}}
+	return &stubDoc{sections: map[string]string{"s1": "Original section text."}, revision: "v1"}
 }
 
 func (*stubDoc) Outline(ctx context.Context, docID string) ([]dockernel.OutlineNode, error) {
 	return []dockernel.OutlineNode{{SectionID: "s1", Level: 1, Heading: "Intro"}}, nil
 }
-func (*stubDoc) Meta(ctx context.Context, docID string) (dockernel.DocMeta, error) {
-	return dockernel.DocMeta{DocID: docID, Title: "Spec", DocType: "docx", URL: "https://docs.internal.example.com/" + docID}, nil
+func (d *stubDoc) Meta(ctx context.Context, docID string) (dockernel.DocMeta, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return dockernel.DocMeta{DocID: docID, Title: "Spec", DocType: "docx", Revision: d.revision, ConditionalWrite: true, URL: "https://docs.internal.example.com/" + docID}, nil
 }
 func (*stubDoc) Move(ctx context.Context, docID, targetFolder string) (dockernel.MoveResult, error) {
 	return dockernel.MoveResult{DocID: docID, TargetFolder: targetFolder, Moved: true}, nil
@@ -49,12 +52,16 @@ func (*stubDoc) Move(ctx context.Context, docID, targetFolder string) (dockernel
 func (d *stubDoc) Patch(ctx context.Context, req dockernel.PatchRequest) (dockernel.PatchResult, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if req.ExpectedRevision != d.revision || req.OperationID == "" {
+		return dockernel.PatchResult{}, fmt.Errorf("missing write precondition")
+	}
+	d.revision = "v2"
 	if req.Mode == "append" {
 		d.sections[req.SectionID] += "\n" + req.Content
 	} else {
 		d.sections[req.SectionID] = req.Content
 	}
-	return dockernel.PatchResult{DocID: req.DocID, SectionID: req.SectionID, Applied: true}, nil
+	return dockernel.PatchResult{DocID: req.DocID, SectionID: req.SectionID, Applied: true, Revision: d.revision}, nil
 }
 func (d *stubDoc) ReadSection(ctx context.Context, docID, sectionID string) (string, error) {
 	d.mu.Lock()
@@ -72,8 +79,10 @@ func (stubLLM) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Com
 	}, nil
 }
 
-func newTestServer() *Server {
+func newTestServer(roots ...string) *Server {
 	cfg := config.Default()
+	cfg.Domains.ControlledPaths = roots
+	cfg.Domains.ControlledDocs = []string{"d-1"}
 	cfg.Domains.ControlledHosts = []string{"git.internal.example.com"}
 	docK := dockernel.New(cfg, newStubDoc(), stubLLM{})
 	repoK := repokernel.New(cfg, nil, stubLLM{})
@@ -115,6 +124,7 @@ func toolNames(t *testing.T, result json.RawMessage) map[string]bool {
 }
 
 func TestMCPStdioLifecycleAndTools(t *testing.T) {
+	t.Setenv(dockernel.DocJournalDirEnv, filepath.Join(t.TempDir(), "operations"))
 	srv := newTestServer()
 	requests := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
@@ -138,8 +148,8 @@ func TestMCPStdioLifecycleAndTools(t *testing.T) {
 		t.Fatalf("decode tools/list: %v", err)
 	}
 	names := toolNames(t, listResp.Result)
-	if len(names) != 11 || names["repo_slice"] || names["review_receipt"] {
-		t.Fatalf("L1 stdio must list 11 tools without repo_slice/review_receipt, got %v", names)
+	if len(names) != 8 || names["repo_slice"] || names["review_receipt"] || names["doc_move"] || names["doc_patch"] || names["repo_draft_pr"] {
+		t.Fatalf("unexpected L1 tools: %v", names)
 	}
 
 	var execResp struct {
@@ -243,8 +253,8 @@ func startDualSockets(t *testing.T, srv *Server) (l1, l2 string, stop func()) {
 }
 
 func TestDualUnixSocketTierBinding(t *testing.T) {
-	srv := newTestServer()
 	wt := sourceWorktree(t)
+	srv := newTestServer(wt)
 	l1Path, l2Path, stop := startDualSockets(t, srv)
 
 	for _, p := range []string{l1Path, l2Path} {
@@ -337,8 +347,8 @@ func TestDualUnixSocketTierBinding(t *testing.T) {
 // (run with -race): every L1 slice attempt must be denied and every L2 slice
 // must succeed, proving the tier is bound per connection, not per request.
 func TestDualSocketConcurrentCrossTierAttack(t *testing.T) {
-	srv := newTestServer()
 	wt := sourceWorktree(t)
+	srv := newTestServer(wt)
 	l1Path, l2Path, stop := startDualSockets(t, srv)
 	defer stop()
 
@@ -438,7 +448,7 @@ func TestReviewReceiptDerivesSeverityFromIssues(t *testing.T) {
 	}
 	var r receipt.ControlPlaneReceipt
 	_ = json.Unmarshal(rep.Result.StructuredContent, &r)
-	if r.SeverityCounts != (receipt.SeverityCounts{P0: 1, P1: 1}) || len(r.Issues) != 2 || r.Domain != "review" {
+	if r.Status != receipt.StatusGateFailed || r.GateSummary != receipt.CodeIssueConflict || r.SeverityCounts != (receipt.SeverityCounts{P1: 1}) || len(r.Issues) != 1 || r.Domain != "review" {
 		t.Fatalf("unexpected review receipt: %+v", r)
 	}
 	// Free-text fields are rejected by strict argument decoding.
@@ -517,6 +527,15 @@ func initGitWorktreeForMCP(t *testing.T) string {
 }
 
 func TestMCPTraceAuditEndToEndAcrossDualSockets(t *testing.T) {
+	for _, required := range []bool{false, true} {
+		t.Run(fmt.Sprintf("required=%t", required), func(t *testing.T) { testSocketAudit(t, required) })
+	}
+}
+
+func testSocketAudit(t *testing.T, required bool) {
+	if required {
+		t.Setenv(llm.WitnessDirEnv, filepath.Join(t.TempDir(), "witness"))
+	}
 	wt := initGitWorktreeForMCP(t)
 	var mu sync.Mutex
 	reply := ""
@@ -539,9 +558,13 @@ func TestMCPTraceAuditEndToEndAcrossDualSockets(t *testing.T) {
 	t.Setenv("ASSET_KERNEL_LLM_TRACE_FILE", tracePath)
 
 	cfg := config.Default()
+	cfg.Domains.ControlledPaths = []string{wt}
+	cfg.Domains.ControlledDocs = []string{"d-1"}
+	t.Setenv(dockernel.DocJournalDirEnv, filepath.Join(t.TempDir(), "operations"))
 	cfg.Gates.Presets["go_test"] = "go test ./..."
 	cfg.InnerLLM = config.InnerLLMConfig{
-		DefaultPool: "worker",
+		RequireAudit: required,
+		DefaultPool:  "worker",
 		Pools: map[string]config.LLMPoolConfig{
 			"worker": {Kind: "openai_compatible", Endpoint: llmSrv.URL, Model: "m-mcp", MaxTokens: 256, TimeoutSeconds: 10},
 		},
@@ -561,15 +584,17 @@ func TestMCPTraceAuditEndToEndAcrossDualSockets(t *testing.T) {
 	reply = `{"patches":[{"section_id":"s1","mode":"replace","content":"Refined via MCP."}]}`
 	mu.Unlock()
 	rep, err := l1.tool("doc_exec_packet", map[string]any{
-		"task_id":          "mcp-doc-1",
-		"doc_id":           "d-1",
-		"intent":           "refine",
-		"allowed_sections": []string{"s1"},
-		"max_output_chars": 200,
+		"task_id":           "mcp-doc-1",
+		"expected_revision": "v1",
+		"doc_id":            "d-1",
+		"intent":            "refine",
+		"allowed_sections":  []string{"s1"},
+		"max_output_chars":  200,
 	})
 	if err != nil || rep.Error != nil {
 		t.Fatalf("doc_exec_packet failed: %+v err=%v", rep.Error, err)
 	}
+	checkCommittedPacket(t, rep.Result)
 
 	// 2. L1 repo_exec_packet -> slice_audit="attached" + slice_manifest_sha256 + artifact_sha256 bound.
 	mu.Lock()
@@ -585,6 +610,7 @@ func TestMCPTraceAuditEndToEndAcrossDualSockets(t *testing.T) {
 	if err != nil || rep.Error != nil {
 		t.Fatalf("repo_exec_packet failed: %+v err=%v", rep.Error, err)
 	}
+	checkCommittedPacket(t, rep.Result)
 
 	// 3. L2 session: repo_slice populates SessionSliceAudit; review call uses it; review_receipt binds artifact_sha256.
 	sessCtx := WithSessionSliceAudit(context.Background())
