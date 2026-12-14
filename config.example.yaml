@@ -160,3 +160,17 @@ receipt:
   allowed_artifact_hosts:
     - "git.internal.example.com"
     - "docs.internal.example.com"
+
+# Optional 2-tool lightweight Sidecar mode (`mcp-serve --sidecar` or sidecar.enabled: true).
+# Exposes only `list_assets` and `l2_worker_run` while keeping legacy 10-tool mode compatible.
+# sidecar:
+#   enabled: false
+#   max_worker_calls: 5
+#   max_redaction_retries: 2
+#   rewrite_max_tokens: 8192
+#   default_pool: "kernel_agent"
+#   doc_pool: "kernel_worker"
+#   allowed_pools: ["kernel_agent", "kernel_worker"]
+#   repo_allowed_paths:
+#     managed: ["scripts/", "package.json"]
+#   dependency_byproduct_dirs: ["node_modules", ".pnpm-store", ".npm", "__pycache__"]

@@ -100,3 +100,13 @@ func TestResolveBridgeSocketAndFailClosed(t *testing.T) {
 		t.Fatalf("invalid policy must return exit 69, got %v", err)
 	}
 }
+
+func TestHelpMentionsSidecarAndHarvestScope(t *testing.T) {
+	var buf bytes.Buffer
+	printHelpTo(&buf)
+	for _, kw := range []string{"--sidecar", "harvest-scope"} {
+		if !strings.Contains(buf.String(), kw) {
+			t.Fatalf("help missing %q:\n%s", kw, buf.String())
+		}
+	}
+}

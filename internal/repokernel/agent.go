@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/always-day-1/persona-asset-kernel/internal/config"
 	"github.com/always-day-1/persona-asset-kernel/internal/llm"
 	"github.com/always-day-1/persona-asset-kernel/internal/packet"
 )
@@ -85,17 +86,65 @@ func (k *Kernel) agentLauncher(work, workdir string) func(context.Context, []llm
 
 // agentTurn is the harvested result of one session.
 type agentTurn struct {
-	next     *wtSnapshot
-	reverted int
+	next               *wtSnapshot
+	reverted           int
+	strippedByproducts int
+}
+
+// isDependencyDir reports whether dirName is a configured dependency/cache
+// byproduct directory that is not explicitly permitted by allowed.
+func isDependencyDir(relDir, dirName string, depDirs, allowed []string) bool {
+	matched := false
+	for _, d := range depDirs {
+		if dirName == d {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		return false
+	}
+	normDir := normalizeRelPath(relDir)
+	for _, a := range allowed {
+		cleanA := strings.TrimSuffix(normalizeRelPath(a), "/")
+		if cleanA == "" {
+			continue
+		}
+		if normDir == cleanA || strings.HasPrefix(normDir, cleanA+"/") || strings.HasPrefix(cleanA, normDir+"/") {
+			return false
+		}
+	}
+	return true
+}
+
+func (k *Kernel) effectiveDepDirs(override []string) []string {
+	if len(override) > 0 {
+		return override
+	}
+	if k != nil && k.cfg != nil && len(k.cfg.Sidecar.DependencyByproductDirs) > 0 {
+		return k.cfg.Sidecar.DependencyByproductDirs
+	}
+	return config.DefaultDependencyByproductDirs
 }
 
 // harvestAgent reads the session copy back. Changes inside allowed paths
-// become the packet delta; anything else, links and non-regular files are
-// dropped and counted.
+// become the packet delta; anything else, links, dependency byproducts and
+// non-regular files are dropped and counted.
 func (k *Kernel) harvestAgent(work string, base *wtSnapshot, allowed []string) (agentTurn, error) {
+	return k.harvestAgentWithDeps(work, base, allowed, nil)
+}
+
+func (k *Kernel) harvestAgentWithDeps(work string, base *wtSnapshot, allowed, depDirsOverride []string) (agentTurn, error) {
 	next := base.edit()
 	turn := agentTurn{next: next}
 	globs := k.cfg.Gates.ByproductGlobs
+	depDirs := k.effectiveDepDirs(depDirsOverride)
+	baseTrackedDirs := map[string]bool{}
+	for rel := range base.files {
+		for dir := filepath.Dir(rel); dir != "." && dir != "/"; dir = filepath.Dir(dir) {
+			baseTrackedDirs[filepath.ToSlash(dir)] = true
+		}
+	}
 	seen := map[string]bool{}
 	remaining := int64(maxTreeBytes)
 	err := filepath.WalkDir(work, func(full string, entry fs.DirEntry, err error) error {
@@ -106,8 +155,13 @@ func (k *Kernel) harvestAgent(work string, base *wtSnapshot, allowed []string) (
 		if err != nil || rel == "." {
 			return err
 		}
+		rel = filepath.ToSlash(rel)
 		if entry.IsDir() {
 			if entry.Name() == ".git" {
+				return fs.SkipDir
+			}
+			if isDependencyDir(rel, entry.Name(), depDirs, allowed) && !baseTrackedDirs[rel] {
+				turn.strippedByproducts++
 				return fs.SkipDir
 			}
 			return nil
@@ -117,12 +171,25 @@ func (k *Kernel) harvestAgent(work string, base *wtSnapshot, allowed []string) (
 		}
 		if entry.Type()&fs.ModeSymlink != 0 {
 			if target, err := os.Readlink(full); err != nil || target != base.links[rel] {
-				turn.reverted++
+				if isDependencyPath(rel, depDirs, allowed) {
+					turn.strippedByproducts++
+				} else {
+					turn.reverted++
+				}
 			}
 			return nil
 		}
 		if !entry.Type().IsRegular() {
 			turn.reverted++
+			return nil
+		}
+		before := base.files[rel]
+		if !before.exists && isDependencyPath(rel, depDirs, allowed) {
+			turn.strippedByproducts++
+			return nil
+		}
+		if !before.exists && matchesAnyGlob(globs, rel) {
+			turn.strippedByproducts++
 			return nil
 		}
 		state, err := readObject(work, rel, remaining)
@@ -132,14 +199,12 @@ func (k *Kernel) harvestAgent(work string, base *wtSnapshot, allowed []string) (
 		remaining -= int64(len(state.data))
 		seen[rel] = true
 		state.mode = 0o644
-		if before := base.files[rel]; before.exists && before.mode&0o111 != 0 {
+		if before.exists && before.mode&0o111 != 0 {
 			state.mode = before.mode
 		}
-		before := base.files[rel]
 		switch {
 		case before.exists && string(before.data) == string(state.data):
-		case !before.exists && matchesAnyGlob(globs, rel):
-		case pathAllowed(rel, allowed):
+		case len(allowed) == 0 || pathAllowed(rel, allowed):
 			next.files[rel] = state
 		default:
 			turn.reverted++
@@ -153,13 +218,31 @@ func (k *Kernel) harvestAgent(work string, base *wtSnapshot, allowed []string) (
 		if seen[rel] {
 			continue
 		}
-		if pathAllowed(rel, allowed) {
+		if len(allowed) == 0 || pathAllowed(rel, allowed) {
 			delete(next.files, rel)
 		} else {
 			turn.reverted++
 		}
 	}
 	return turn, nil
+}
+
+// isDependencyPath reports whether any directory segment of rel belongs to
+// depDirs without being explicitly covered by allowed.
+func isDependencyPath(rel string, depDirs, allowed []string) bool {
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	prefix := ""
+	for i := 0; i < len(parts); i++ {
+		if prefix == "" {
+			prefix = parts[i]
+		} else {
+			prefix = prefix + "/" + parts[i]
+		}
+		if isDependencyDir(prefix, parts[i], depDirs, allowed) {
+			return true
+		}
+	}
+	return false
 }
 
 // agentGates describes the presets the session may reproduce locally.

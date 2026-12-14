@@ -19,7 +19,20 @@ const (
 	// caller is entitled to stop reading. Session counts are derived from it,
 	// so a longer session timeout costs sessions rather than the receipt.
 	TransportBudgetSeconds = 2400
+
+	DefaultSidecarMaxWorkerCalls      = 5
+	HardSidecarMaxWorkerCalls         = 20
+	DefaultSidecarMaxRedactionRetries = 2
+	HardSidecarMaxRedactionRetries    = 3
+	DefaultSidecarRewriteMaxTokens    = 8192
 )
+
+// DefaultDependencyByproductDirs lists dependency and build-cache directories
+// stripped during worktree agent harvesting unless explicitly allowed.
+var DefaultDependencyByproductDirs = []string{
+	"node_modules", ".pnpm-store", ".npm", ".yarn", ".vite", ".next", ".cache",
+	"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+}
 
 type Config struct {
 	Version         int `json:"version"`
@@ -34,6 +47,22 @@ type Config struct {
 	InnerLLM            InnerLLMConfig  `json:"inner_llm"`
 	Gates               GatesConfig     `json:"gates"`
 	Receipt             ReceiptConfig   `json:"receipt"`
+	Sidecar             SidecarConfig   `json:"sidecar,omitempty"`
+}
+
+// SidecarConfig configures the optional 2-tool lightweight Sidecar L1 mode
+// (`list_assets` + `l2_worker_run`) and its L2 worker guardrails.
+type SidecarConfig struct {
+	Enabled                 bool                `json:"enabled,omitempty"`
+	MaxWorkerCalls          int                 `json:"max_worker_calls,omitempty"`
+	MaxRedactionRetries     int                 `json:"max_redaction_retries,omitempty"`
+	RewriteMaxTokens        int                 `json:"rewrite_max_tokens,omitempty"`
+	DefaultPool             string              `json:"default_pool,omitempty"`
+	DocPool                 string              `json:"doc_pool,omitempty"`
+	ModePools               map[string]string   `json:"mode_pools,omitempty"`
+	AllowedPools            []string            `json:"allowed_pools,omitempty"`
+	RepoAllowedPaths        map[string][]string `json:"repo_allowed_paths,omitempty"`
+	DependencyByproductDirs []string            `json:"dependency_byproduct_dirs,omitempty"`
 }
 
 type ReceiptConfig struct {
@@ -398,7 +427,110 @@ func (c *Config) NormalizeAndValidate() error {
 	if c.Gates.Presets == nil {
 		c.Gates.Presets = map[string]string{}
 	}
+	if err := c.normalizeAndValidateSidecar(); err != nil {
+		return err
+	}
 	return nil
+}
+
+func (c *Config) normalizeAndValidateSidecar() error {
+	sc := &c.Sidecar
+	if sc.MaxWorkerCalls < 0 || sc.MaxWorkerCalls > HardSidecarMaxWorkerCalls {
+		return fmt.Errorf("sidecar.max_worker_calls must be between 1 and %d", HardSidecarMaxWorkerCalls)
+	}
+	if sc.MaxWorkerCalls == 0 {
+		sc.MaxWorkerCalls = DefaultSidecarMaxWorkerCalls
+	}
+	if sc.MaxRedactionRetries < 0 || sc.MaxRedactionRetries > HardSidecarMaxRedactionRetries {
+		return fmt.Errorf("sidecar.max_redaction_retries must be between 0 and %d", HardSidecarMaxRedactionRetries)
+	}
+	if sc.MaxRedactionRetries == 0 {
+		sc.MaxRedactionRetries = DefaultSidecarMaxRedactionRetries
+	}
+	if sc.RewriteMaxTokens < 0 {
+		return fmt.Errorf("sidecar.rewrite_max_tokens must be positive")
+	}
+	if sc.RewriteMaxTokens == 0 {
+		sc.RewriteMaxTokens = DefaultSidecarRewriteMaxTokens
+	}
+	if len(sc.DependencyByproductDirs) == 0 {
+		sc.DependencyByproductDirs = append([]string(nil), DefaultDependencyByproductDirs...)
+	} else {
+		cleaned := make([]string, 0, len(sc.DependencyByproductDirs))
+		for _, d := range sc.DependencyByproductDirs {
+			d = strings.TrimSpace(d)
+			if d == "" || strings.ContainsAny(d, "/\\\x00\r\n") || d == "." || d == ".." {
+				return fmt.Errorf("sidecar.dependency_byproduct_dirs contains invalid dir name %q", d)
+			}
+			cleaned = append(cleaned, d)
+		}
+		sc.DependencyByproductDirs = cleaned
+	}
+	if sc.DefaultPool != "" {
+		if _, ok := c.InnerLLM.Pools[sc.DefaultPool]; !ok {
+			return fmt.Errorf("sidecar.default_pool %q not found in inner_llm.pools", sc.DefaultPool)
+		}
+	}
+	if sc.DocPool != "" {
+		if _, ok := c.InnerLLM.Pools[sc.DocPool]; !ok {
+			return fmt.Errorf("sidecar.doc_pool %q not found in inner_llm.pools", sc.DocPool)
+		}
+	}
+	validModes := map[string]bool{"research": true, "doc": true, "code": true}
+	for mode, pool := range sc.ModePools {
+		if !validModes[mode] {
+			return fmt.Errorf("sidecar.mode_pools has unsupported mode %q", mode)
+		}
+		if _, ok := c.InnerLLM.Pools[pool]; !ok {
+			return fmt.Errorf("sidecar.mode_pools[%q] %q not found in inner_llm.pools", mode, pool)
+		}
+	}
+	for _, pool := range sc.AllowedPools {
+		if _, ok := c.InnerLLM.Pools[pool]; !ok {
+			return fmt.Errorf("sidecar.allowed_pools entry %q not found in inner_llm.pools", pool)
+		}
+	}
+	for ref, paths := range sc.RepoAllowedPaths {
+		if strings.TrimSpace(ref) == "" {
+			return fmt.Errorf("sidecar.repo_allowed_paths contains empty repo_ref")
+		}
+		for _, p := range paths {
+			trimmed := strings.TrimSpace(p)
+			if trimmed == "" || strings.HasPrefix(trimmed, "/") || strings.Contains(trimmed, "..") || strings.ContainsAny(trimmed, "\\\x00\r\n") {
+				return fmt.Errorf("sidecar.repo_allowed_paths[%q] contains invalid path %q", ref, p)
+			}
+		}
+	}
+	return nil
+}
+
+// ResolveSidecarPool selects the authorized inner LLM pool for a Sidecar L2 worker call.
+// Explicit pool overrides are accepted only when listed in AllowedPools or matching a
+// configured default/mode pool; otherwise INNER_LLM_POOL_DENIED is returned.
+func (c *Config) ResolveSidecarPool(mode, requested string) (string, error) {
+	sc := c.Sidecar
+	defaultPool := sc.DefaultPool
+	if defaultPool == "" {
+		defaultPool = c.InnerLLM.DefaultPool
+	}
+	modePool := sc.ModePools[mode]
+	if modePool == "" && mode == "doc" && sc.DocPool != "" {
+		modePool = sc.DocPool
+	}
+	if modePool == "" {
+		modePool = defaultPool
+	}
+	req := strings.TrimSpace(requested)
+	if req == "" {
+		return modePool, nil
+	}
+	if req == defaultPool || req == modePool || (sc.DocPool != "" && req == sc.DocPool) || slices.Contains(sc.AllowedPools, req) {
+		if _, ok := c.InnerLLM.Pools[req]; !ok && len(c.InnerLLM.Pools) > 0 {
+			return "", fmt.Errorf("INNER_LLM_POOL_DENIED: pool %q not configured", req)
+		}
+		return req, nil
+	}
+	return "", fmt.Errorf("INNER_LLM_POOL_DENIED: pool %q is not authorized for sidecar mode %q", req, mode)
 }
 
 func expandHome(p string) string {

@@ -24,6 +24,7 @@ import (
 	"github.com/always-day-1/persona-asset-kernel/internal/llm"
 	"github.com/always-day-1/persona-asset-kernel/internal/packet"
 	"github.com/always-day-1/persona-asset-kernel/internal/receipt"
+	"github.com/always-day-1/persona-asset-kernel/internal/redaction"
 	"github.com/always-day-1/persona-asset-kernel/internal/repokernel"
 	"github.com/always-day-1/persona-asset-kernel/internal/tier"
 )
@@ -46,10 +47,13 @@ const (
 )
 
 type Server struct {
-	cfg   *config.Config
-	docs  *dockernel.Kernel
-	repo  *repokernel.Kernel
-	tools []toolDef
+	cfg           *config.Config
+	docs          *dockernel.Kernel
+	repo          *repokernel.Kernel
+	tools         []toolDef
+	sidecarMode   bool
+	sidecarWorker SidecarWorker
+	sidecarGate   *redaction.Gate
 	// idleTimeout overrides DefaultIdleTimeout when positive (tests).
 	idleTimeout time.Duration
 }
@@ -316,7 +320,11 @@ func (s *Server) HandleMessage(ctx context.Context, caller tier.Tier, raw []byte
 			},
 		}
 		if caller == tier.L1 {
-			result["instructions"] = l1InitializeInstructions
+			if s.sidecarMode {
+				result["instructions"] = sidecarInitializeInstructions
+			} else {
+				result["instructions"] = l1InitializeInstructions
+			}
 		}
 		return &rpcResponse{
 			JSONRPC: "2.0",
@@ -475,6 +483,15 @@ var unsafeMetadata = regexp.MustCompile("```" + `|(?im)^(?:diff --git |@@ -|--- 
 // absolute local paths, URLs of any scheme and SCP-style Git remotes.
 var l1Denied = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_.~-])(?:~?/|[a-z]:\\)[A-Za-z0-9_.@+-]+[/\\]|[a-z][a-z0-9+.-]*://|\b[a-z0-9._-]+@[a-z0-9.-]+:[a-z0-9_.~/-]`)
 
+// l1DeniedSidecar matches URLs and SCP-style Git remotes while delegating
+// absolute-path detection to redaction.HasHostAbsolutePath (CJK slash-safe).
+var l1DeniedSidecar = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://|\b[a-z0-9._-]+@[a-z0-9.-]+:[a-z0-9_.~/-]`)
+
+// SetSidecarGate attaches an OutboundRedactionGate backstop for Sidecar mode.
+func (s *Server) SetSidecarGate(g *redaction.Gate) {
+	s.sidecarGate = g
+}
+
 // leaksToL1 is the outbound backstop for every L1 response: it rejects
 // source and credential markers, absolute paths, URLs, Git remotes and any
 // configured raw identifier (controlled roots, document and folder IDs,
@@ -492,7 +509,13 @@ func (s *Server) leaksToL1(payload []byte) bool {
 			continue
 		}
 		lower := strings.ToLower(value)
-		if unsafeMetadata.MatchString(value) || l1Denied.MatchString(value) ||
+		pathOrURLDenied := false
+		if s.sidecarMode {
+			pathOrURLDenied = redaction.HasHostAbsolutePath(value) || l1DeniedSidecar.MatchString(value)
+		} else {
+			pathOrURLDenied = l1Denied.MatchString(value)
+		}
+		if unsafeMetadata.MatchString(value) || pathOrURLDenied ||
 			slices.ContainsFunc(secrets, func(secret string) bool { return len(secret) >= 4 && strings.Contains(lower, strings.ToLower(secret)) }) {
 			return true
 		}
@@ -1152,11 +1175,12 @@ func bindReviewReceiptTrace(in reviewReceiptArgs, required bool) error {
 type sessionKey struct{}
 
 // session carries per-connection argument repair state so repeated invalid
-// calls get a merged hint.
+// calls get a merged hint, plus the per-session Sidecar worker call counter.
 type session struct {
 	mu          sync.Mutex
 	lastProblem string
 	repeats     int
+	workerCalls int
 }
 
 // withSession attaches a fresh per-connection session to ctx.

@@ -19,6 +19,7 @@ import (
 	"github.com/always-day-1/persona-asset-kernel/internal/mcp"
 	"github.com/always-day-1/persona-asset-kernel/internal/receipt"
 	"github.com/always-day-1/persona-asset-kernel/internal/repokernel"
+	"github.com/always-day-1/persona-asset-kernel/internal/sidecar"
 	"github.com/always-day-1/persona-asset-kernel/internal/tier"
 )
 
@@ -39,6 +40,11 @@ func main() {
 	case llm.AgentRelayCommand:
 		// Runs only inside the worktree agent sandbox.
 		os.Exit(llm.RelayMain(os.Args[2:]))
+	case "harvest-scope":
+		if err := runHarvestScope(os.Args[2:], os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
 	case "mcp-serve":
 		if err := runMCPServe(os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -69,11 +75,12 @@ func printHelpTo(w io.Writer) {
 	fmt.Fprint(w, `persona-asset-kernel — generic two-layer asset-kernel MCP server for Persona
 
 Usage:
-  persona-asset-kernel mcp-serve [--config <path>] [--stdio-tier L1|L2]
-  persona-asset-kernel mcp-serve [--config <path>] --l1-socket <path> --l2-socket <path>
-  persona-asset-kernel mcp-serve [--config <path>] --runtime-dir <dir>   # <dir>/l1.sock + <dir>/l2.sock
-  persona-asset-kernel mcp-serve [--config <path>] --dual-socket         # $RUNTIME_DIR/l1.sock + l2.sock
+  persona-asset-kernel mcp-serve [--config <path>] [--sidecar] [--stdio-tier L1|L2]
+  persona-asset-kernel mcp-serve [--config <path>] [--sidecar] --l1-socket <path> --l2-socket <path>
+  persona-asset-kernel mcp-serve [--config <path>] [--sidecar] --runtime-dir <dir>   # <dir>/l1.sock + <dir>/l2.sock
+  persona-asset-kernel mcp-serve [--config <path>] [--sidecar] --dual-socket         # $RUNTIME_DIR/l1.sock + l2.sock
   persona-asset-kernel mcp-bridge [--socket <path> | --socket-env <ENV>] [--policy <token>]
+  persona-asset-kernel harvest-scope --worktree <dir> [--base-commit <sha>] [--allowed <p1,p2>] [--dep-dirs <d1,d2>]
   persona-asset-kernel validate-config [--config <path>]
   persona-asset-kernel version
 
@@ -132,6 +139,7 @@ type serveFlags struct {
 	runtimeDir string
 	dualSocket bool
 	stdioTier  string
+	sidecar    bool
 }
 
 type socketBinding struct {
@@ -187,6 +195,7 @@ func runMCPServe(args []string) error {
 	fs.BoolVar(&f.dualSocket, "dual-socket", false, "serve $RUNTIME_DIR/l1.sock and $RUNTIME_DIR/l2.sock")
 	fs.StringVar(&f.socket, "socket", "", "deprecated alias of --l1-socket")
 	fs.StringVar(&f.stdioTier, "stdio-tier", "L1", "tier bound to stdio sessions (L1 or L2)")
+	fs.BoolVar(&f.sidecar, "sidecar", false, "enable 2-tool lightweight Sidecar mode (list_assets + l2_worker_run)")
 	_ = fs.Parse(args)
 
 	bindings, err := resolveBindings(f, os.Getenv)
@@ -214,7 +223,13 @@ func runMCPServe(args []string) error {
 
 	docK := dockernel.New(cfg, docProvider, llmRouter)
 	repoK := repokernel.New(cfg, vcsProvider, llmRouter)
-	srv := mcp.NewServer(cfg, docK, repoK)
+	var srv *mcp.Server
+	if f.sidecar || cfg.Sidecar.Enabled {
+		worker := sidecar.NewWorker(cfg, docK, repoK, llmRouter, nil)
+		srv = mcp.NewSidecarServer(cfg, docK, repoK, worker)
+	} else {
+		srv = mcp.NewServer(cfg, docK, repoK)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -335,4 +350,40 @@ func runMCPBridge(args []string, lookupEnv func(string) string, in io.Reader, ou
 		Policy:     policy,
 		Log:        errOut,
 	}, in, out)
+}
+
+func runHarvestScope(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("harvest-scope", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	worktree := fs.String("worktree", "", "target git worktree directory")
+	baseCommit := fs.String("base-commit", "", "base commit SHA (defaults to HEAD)")
+	allowedCSV := fs.String("allowed", "", "comma-separated allowed relative path prefixes")
+	depDirsCSV := fs.String("dep-dirs", "", "comma-separated dependency byproduct directory names")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*worktree) == "" {
+		return errors.New("--worktree is required")
+	}
+	var allowed []string
+	for _, p := range strings.Split(*allowedCSV, ",") {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			allowed = append(allowed, trimmed)
+		}
+	}
+	var depDirs []string
+	for _, d := range strings.Split(*depDirsCSV, ",") {
+		if trimmed := strings.TrimSpace(d); trimmed != "" {
+			depDirs = append(depDirs, trimmed)
+		}
+	}
+	cfg := config.Default()
+	repoK := repokernel.New(cfg, nil, nil)
+	res, err := repoK.HarvestWorktreeInPlace(context.Background(), *worktree, *baseCommit, allowed, depDirs)
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(out)
+	enc.SetIndent("", "  ")
+	return enc.Encode(res)
 }
