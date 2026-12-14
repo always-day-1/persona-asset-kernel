@@ -146,6 +146,9 @@ func (s *Server) listSidecarAssets(ctx context.Context) []map[string]any {
 				entry["title"] = meta.Title
 			}
 			if nodes, _, err := s.docs.Skeleton(ctx, docID, false); err == nil {
+				for i := range nodes {
+					nodes[i].ReadOnly = nodes[i].Protected
+				}
 				entry["sections"] = nodes
 			}
 		}

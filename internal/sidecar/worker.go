@@ -587,12 +587,12 @@ func (w *Worker) rewriteBlockedPayload(ctx context.Context, pool string, rw reda
 		"Output ONLY ONE valid JSON object (no markdown fences). " +
 		"ZERO fenced code blocks, ZERO diff hunks, ZERO verbatim code/doc excerpts, ZERO host/sandbox absolute paths, " +
 		"ZERO URLs, ZERO internal hostnames, ZERO IPv4, ZERO emails, ZERO credentials, ZERO long raw hex IDs. " +
-		"For PLAN_A_ABS_PATH_DENIED on slash-joined words (such as mixed CJK/ASCII terms like wordA/wordB/wordC), " +
-		"replace '/' between words with '、' or spaces, keeping '/' ONLY inside clean repo-relative file paths."
+		"For PLAN_A_ABS_PATH_DENIED on slash-joined words (such as mixed CJK/ASCII terms like wordA/wordB/wordC) or leading-slash route prefixes (such as '/@fs/' or '/api/'), " +
+		"replace '/' between words with '、' or spaces and write route names without leading or trailing slashes (e.g. '@fs route', 'api route'), keeping '/' ONLY inside clean repo-relative file paths."
 	if rw.Round > 1 {
 		system += " RETRY ESCALATION: Your previous rewrite attempt STILL triggered the listed violation(s). " +
-			"For every listed field_path, aggressively simplify and paraphrase the field value into short, plain, " +
-			"abstract prose with NO code syntax, NO slashes/hostnames, and NO literal source phrasing, while leaving all non-violating fields untouched."
+			"For every listed field_path, aggressively shorten and replace the field value with a single concise plain-language sentence " +
+			"containing ZERO code syntax, ZERO leading slashes, ZERO slash-joined terms, ZERO hostnames, and ZERO literal source phrasing, while leaving all non-violating fields untouched."
 	}
 
 	userBytes, err := json.Marshal(map[string]any{
@@ -870,7 +870,7 @@ func (e *defaultSessionExecutor) executeResearchAgent(ctx context.Context, req m
 			"status (OK or PARTIAL), summary, findings (array of {path, lines, symbol, claim, verified}), recommendations, gaps. "+
 			"CRITICAL REDACTION RULES: every path MUST be repo-relative without any leading slash; "+
 			"ZERO fenced code blocks, ZERO verbatim source code statements (no const/let/var/func/def/import/package/return/:=/=>), ZERO raw diffs, ZERO absolute paths, ZERO URLs, ZERO hostnames, ZERO IPv4, ZERO emails, ZERO credentials. "+
-			"Avoid slash-joined prose words (use '、' or spaces instead of '/'), keeping '/' ONLY inside clean repo-relative file paths.",
+			"Avoid slash-joined prose words (use '、' or spaces instead of '/') and write route prefixes without leading slashes (e.g. '@fs route' instead of '/@fs/'), keeping '/' ONLY inside clean repo-relative file paths.",
 		maxTurns, targetTurn, targetTurn,
 	)
 	resp, err := e.llm.Complete(ctx, llm.CompletionRequest{
@@ -1016,7 +1016,7 @@ func (e *defaultSessionExecutor) runCodeAgentInCopy(ctx context.Context, req mcp
 			"status (OK, PARTIAL, or FAILED), summary, findings (array of {path, lines, symbol, claim, verified}), changes ({modified_files, symbols_changed, behavior_summary}), test_results, recommendations, gaps. "+
 			"CRITICAL REDACTION RULES: every path MUST be repo-relative without any leading slash; "+
 			"ZERO fenced code blocks, ZERO verbatim source code statements (no const/let/var/func/def/import/package/return/:=/=>), ZERO raw diffs, ZERO absolute paths, ZERO URLs, ZERO hostnames, ZERO IPv4, ZERO emails, ZERO credentials. "+
-			"Avoid slash-joined prose words (use '、' or spaces instead of '/'), keeping '/' ONLY inside clean repo-relative file paths.",
+			"Avoid slash-joined prose words (use '、' or spaces instead of '/') and write route prefixes without leading slashes (e.g. '@fs route' instead of '/@fs/'), keeping '/' ONLY inside clean repo-relative file paths.",
 		browserNote, maxTurns, targetTurn,
 	)
 
