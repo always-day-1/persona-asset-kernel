@@ -59,7 +59,7 @@ function startKernel(path, { serverName = 'persona-asset-kernel', tools = EXPECT
         const send = message => conn.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, ...message }) + '\n');
         if (req.method === 'initialize') {
           state.initialize.push(req.params);
-          send({ result: { protocolVersion: '2024-11-05', serverInfo: { name: serverName, version: '0.3.4' } } });
+          send({ result: { protocolVersion: '2024-11-05', serverInfo: { name: serverName, version: '0.3.5' } } });
         } else if (req.method === 'tools/list') {
           send({ result: { tools: tools.map(name => ({ name, description: name, inputSchema: { type: 'object' } })) } });
         } else if (req.method === 'tools/call') {
@@ -142,11 +142,11 @@ function startBridge(args) {
 
 const initialize = { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'cli-under-test', version: '1' } } };
 
-test('module exports expose the sorted 2-tool L1 allowlist and a 660 s default', () => {
+test('module exports expose the sorted 2-tool L1 allowlist and a 1200 s default', () => {
   assert.deepEqual([...ALLOWED_L1_TOOLS], EXPECTED_L1_TOOLS);
   assert.ok(Object.isFrozen(ALLOWED_L1_TOOLS));
   assert.deepEqual([...ALLOWED_WORKER_MODES], ['code', 'doc', 'research']);
-  assert.ok(DEFAULT_CALL_TIMEOUT_MS >= 660_000);
+  assert.ok(DEFAULT_CALL_TIMEOUT_MS >= 1_200_000);
   assert.equal(existsSync(join(here, 'launch.mjs')), false);
   const source = readFileSync(join(here, 'index.mjs'), 'utf8');
   for (const banned of ['--unshare-all', '--clearenv', '/home/agent', '--setting-sources', '--new-session']) {
@@ -993,7 +993,7 @@ test('bridge preflight catches unregistered asset_ref and invalid mode locally b
         const req = JSON.parse(line);
         const send = msg => conn.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, ...msg }) + '\n');
         if (req.method === 'initialize') {
-          send({ result: { protocolVersion: '2024-11-05', serverInfo: { name: 'persona-asset-kernel', version: '0.3.4' } } });
+          send({ result: { protocolVersion: '2024-11-05', serverInfo: { name: 'persona-asset-kernel', version: '0.3.5' } } });
         } else if (req.method === 'tools/list') {
           send({
             result: {

@@ -20,6 +20,14 @@ const (
 	DefaultSidecarMaxRedactionRetries = 2
 	HardSidecarMaxRedactionRetries    = 3
 	DefaultSidecarRewriteMaxTokens    = 8192
+
+	// DefaultCodeSessionTimeoutSeconds is the floor for one mode=code worker
+	// session when sidecar.mode_timeout_seconds.code is unset. A full eval
+	// round hit the 480 s pool limit on 52 code sessions running race tests and
+	// multi-file refactors; explicit mode values may lower or raise it.
+	DefaultCodeSessionTimeoutSeconds = 900
+	MinModeTimeoutSeconds            = 60
+	MaxModeTimeoutSeconds            = 3600
 )
 
 // DefaultDependencyByproductDirs lists dependency and build-cache directories
@@ -28,6 +36,11 @@ var DefaultDependencyByproductDirs = []string{
 	"node_modules", ".pnpm-store", ".npm", ".yarn", ".vite", ".next", ".cache",
 	"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
 }
+
+// DefaultScratchProbeGlobs names throwaway probe files and directories a
+// worker leaves behind while exploring. New ones are stripped during
+// harvesting; files the base snapshot already holds are kept.
+var DefaultScratchProbeGlobs = []string{"zz_scratch*", ".tmp_*"}
 
 type Config struct {
 	Version   int             `json:"version"`
@@ -69,6 +82,10 @@ type SidecarConfig struct {
 	// DocReferenceFiles maps a doc_ref to read-only reference files mounted under
 	// /work/fixtures/ inside the isolated doc worker sandbox.
 	DocReferenceFiles map[string][]string `json:"doc_reference_files,omitempty"`
+	// ModeTimeoutSeconds sets the wall-clock limit of one worker session per
+	// mode, replacing the pool's agent_timeout_seconds for that mode. When code
+	// is unset it runs for max(pool limit, DefaultCodeSessionTimeoutSeconds).
+	ModeTimeoutSeconds map[string]int `json:"mode_timeout_seconds,omitempty"`
 }
 
 // ShouldPublishCode reports whether mode=code should publish harvested edits
@@ -155,15 +172,21 @@ type GatesConfig struct {
 	Presets         map[string]string `json:"presets"`
 	// PresetDirs runs a preset in a repository subdirectory, e.g. a nested
 	// Go module. Directories are server configuration, never caller input.
-	PresetDirs     map[string]string `json:"preset_dirs,omitempty"`
-	ToolPaths      map[string]string `json:"tool_paths,omitempty"`
-	ModCacheDir    []string          `json:"modcache_dir,omitempty"`
-	GoToolchains   map[string]string `json:"go_toolchains,omitempty"`
-	GoCGO          bool              `json:"go_cgo,omitempty"`
-	CargoHome      string            `json:"cargo_home,omitempty"`
-	RustToolchain  string            `json:"rust_toolchain,omitempty"`
-	PythonHome     string            `json:"python_home,omitempty"`
-	PytestPackages string            `json:"pytest_packages,omitempty"`
+	PresetDirs   map[string]string `json:"preset_dirs,omitempty"`
+	ToolPaths    map[string]string `json:"tool_paths,omitempty"`
+	ModCacheDir  []string          `json:"modcache_dir,omitempty"`
+	GoToolchains map[string]string `json:"go_toolchains,omitempty"`
+	GoCGO        bool              `json:"go_cgo,omitempty"`
+	// CargoHome is the host CARGO_HOME. Only its registry and git source
+	// caches are mounted read-only into L2 sandboxes; credentials and config
+	// never are. RustToolchain names a toolchain directory (holding bin/cargo
+	// and bin/rustc) directly; RustupHome resolves its default toolchain when
+	// RustToolchain is unset.
+	CargoHome      string `json:"cargo_home,omitempty"`
+	RustToolchain  string `json:"rust_toolchain,omitempty"`
+	RustupHome     string `json:"rustup_home,omitempty"`
+	PythonHome     string `json:"python_home,omitempty"`
+	PytestPackages string `json:"pytest_packages,omitempty"`
 	// BrowserBinary is an optional host headless browser executable whose parent
 	// directory is mounted read-only at /browser (with CHROME set) inside L2 sandboxes.
 	BrowserBinary string `json:"browser_binary,omitempty"`
@@ -339,6 +362,11 @@ func (c *Config) NormalizeAndValidate() error {
 	}
 	if c.Gates.BrowserBinary != "" {
 		c.Gates.BrowserBinary = filepath.Clean(expandHome(strings.TrimSpace(c.Gates.BrowserBinary)))
+	}
+	for _, dir := range []*string{&c.Gates.CargoHome, &c.Gates.RustToolchain, &c.Gates.RustupHome} {
+		if strings.TrimSpace(*dir) != "" {
+			*dir = filepath.Clean(expandHome(strings.TrimSpace(*dir)))
+		}
 	}
 	if len(c.Gates.ExtraROMounts) > 0 {
 		cleaned := make(map[string]string, len(c.Gates.ExtraROMounts))
@@ -518,6 +546,14 @@ func (c *Config) normalizeAndValidateSidecar() error {
 			return fmt.Errorf("sidecar.mode_fallback_pools[%q] %q must be listed in sidecar.mode_allowed_pools[%q]", mode, pool, mode)
 		}
 	}
+	for mode, seconds := range sc.ModeTimeoutSeconds {
+		if !validModes[mode] {
+			return fmt.Errorf("sidecar.mode_timeout_seconds has unsupported mode %q", mode)
+		}
+		if seconds < MinModeTimeoutSeconds || seconds > MaxModeTimeoutSeconds {
+			return fmt.Errorf("sidecar.mode_timeout_seconds[%q] must be between %d and %d", mode, MinModeTimeoutSeconds, MaxModeTimeoutSeconds)
+		}
+	}
 	if sc.MinDocCards < 0 || sc.MinDocCards > 20 {
 		return fmt.Errorf("sidecar.min_doc_cards must be between 0 and 20")
 	}
@@ -573,6 +609,18 @@ func (c *Config) defaultSidecarPool(mode string) string {
 		return sc.DefaultPool
 	}
 	return c.InnerLLM.DefaultPool
+}
+
+// SidecarSessionTimeout returns the session limit in seconds for a worker
+// running mode on pool, or 0 to keep the pool's agent_timeout_seconds.
+func (c *Config) SidecarSessionTimeout(mode, pool string) int {
+	if seconds := c.Sidecar.ModeTimeoutSeconds[mode]; seconds > 0 {
+		return seconds
+	}
+	if mode != "code" {
+		return 0
+	}
+	return max(DefaultCodeSessionTimeoutSeconds, c.InnerLLM.Pools[pool].AgentTimeoutSeconds)
 }
 
 // ResolveSidecarPool selects the authorized inner LLM pool for a Sidecar L2 worker call.

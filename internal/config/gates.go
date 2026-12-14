@@ -123,11 +123,9 @@ func (gates GatesConfig) ValidateRuntimes(roots []string) error {
 			return errors.New("gates.modcache_dir: invalid module cache")
 		}
 	}
-	for _, dir := range []string{gates.RustToolchain, gates.CargoHome} {
-		if dir != "" {
-			if _, err := TrustedRuntimeDir(dir, roots); err != nil {
-				return err
-			}
+	if gates.RustToolchain != "" || gates.RustupHome != "" || gates.CargoHome != "" {
+		if _, _, err := gates.RustRuntime(roots); err != nil {
+			return err
 		}
 	}
 	if gates.BrowserBinary != "" {
@@ -141,6 +139,69 @@ func (gates GatesConfig) ValidateRuntimes(roots []string) error {
 		}
 	}
 	return nil
+}
+
+var rustToolchainName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
+// RustRuntime resolves the trusted read-only Rust toolchain directory and the
+// optional cargo home. The toolchain is rust_toolchain, or else the
+// default_toolchain named in rustup_home/settings.toml; it must hold trusted
+// bin/cargo and bin/rustc executables. Both results are empty when no
+// toolchain is configured.
+func (gates GatesConfig) RustRuntime(roots []string) (toolchain, cargoHome string, err error) {
+	dir := gates.RustToolchain
+	if dir == "" && gates.RustupHome != "" {
+		home, err := TrustedRuntimeDir(gates.RustupHome, roots)
+		if err != nil || isSensitiveHostPath(home) {
+			return "", "", errors.New("gates.rustup_home: invalid or untrusted rustup home")
+		}
+		name, err := rustupDefaultToolchain(filepath.Join(home, "settings.toml"))
+		if err != nil {
+			return "", "", err
+		}
+		dir = filepath.Join(home, "toolchains", name)
+	}
+	if gates.CargoHome != "" {
+		cargoHome, err = TrustedRuntimeDir(gates.CargoHome, roots)
+		if err != nil || isSensitiveHostPath(cargoHome) {
+			return "", "", errors.New("gates.cargo_home: invalid or untrusted cargo home")
+		}
+	}
+	if dir == "" {
+		return "", "", nil
+	}
+	toolchain, err = TrustedRuntimeDir(dir, roots)
+	if err != nil || isSensitiveHostPath(toolchain) {
+		return "", "", errors.New("gates.rust_toolchain: invalid or untrusted toolchain directory")
+	}
+	for _, tool := range []string{"cargo", "rustc"} {
+		info, err := os.Lstat(filepath.Join(toolchain, "bin", tool))
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 || !trustedOwner(info) {
+			return "", "", fmt.Errorf("gates.rust_toolchain: missing trusted bin/%s", tool)
+		}
+	}
+	return toolchain, cargoHome, nil
+}
+
+// rustupDefaultToolchain reads default_toolchain from a rustup settings file.
+func rustupDefaultToolchain(settings string) (string, error) {
+	denied := errors.New("gates.rustup_home: settings.toml names no valid default_toolchain")
+	data, err := os.ReadFile(settings)
+	if err != nil || len(data) > 64<<10 {
+		return "", denied
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		key, value, ok := strings.Cut(line, "=")
+		if !ok || strings.TrimSpace(key) != "default_toolchain" {
+			continue
+		}
+		name := strings.Trim(strings.TrimSpace(value), `"'`)
+		if !rustToolchainName.MatchString(name) || name == "." || name == ".." {
+			return "", denied
+		}
+		return name, nil
+	}
+	return "", denied
 }
 
 // isSensitiveHostPath blocks mounting sensitive user/system credential locations.

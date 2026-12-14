@@ -1,13 +1,16 @@
 package repokernel
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
 	"github.com/always-day-1/persona-asset-kernel/internal/llm"
@@ -39,6 +42,35 @@ func (k *Kernel) HasBrowserConfigured() bool {
 	_, err := config.TrustedBrowserBinary(k.cfg.Gates.BrowserBinary, k.cfg.Domains.ControlledPaths)
 	return err == nil
 }
+
+// rustRuntime returns the trusted Rust toolchain and cargo home mounted into
+// writable L2 sandboxes, or empty strings when none is configured.
+func (k *Kernel) rustRuntime() (toolchain, cargoHome string) {
+	if k == nil || k.cfg == nil {
+		return "", ""
+	}
+	toolchain, cargoHome, err := k.cfg.Gates.RustRuntime(k.cfg.Domains.ControlledPaths)
+	if err != nil {
+		return "", ""
+	}
+	return toolchain, cargoHome
+}
+
+// HasRustConfigured reports whether a trusted Rust toolchain is mounted
+// read-only inside writable L2 sandboxes.
+func (k *Kernel) HasRustConfigured() bool {
+	toolchain, _ := k.rustRuntime()
+	return toolchain != ""
+}
+
+// Sandbox locations of the read-only Rust toolchain. CARGO_HOME and the build
+// target directory live on the sandbox tmpfs, so cargo can take its package
+// lock and build without writing to the host or to the work copy.
+const (
+	sandboxRustToolchain = "/rust/toolchain"
+	sandboxCargoHome     = "/tmp/cargo-home"
+	sandboxCargoTarget   = "/tmp/cargo-target"
+)
 
 func (k *Kernel) agentLauncherWithMode(work, workdir string, readOnly bool) func(context.Context, []llm.AgentMount, []string, []string) (*exec.Cmd, error) {
 	return func(ctx context.Context, mounts []llm.AgentMount, argv, env []string) (*exec.Cmd, error) {
@@ -83,7 +115,7 @@ func (k *Kernel) agentLauncherWithMode(work, workdir string, readOnly bool) func
 			}
 			args = append(args, bind, mount.Source, mount.Target)
 		}
-		env = append(env, "PATH=/sdk/bin:/opt/node/bin:/usr/local/bin:/usr/bin:/bin")
+		pathDirs := []string{"/sdk/bin", "/opt/node/bin"}
 		if sdk, err := k.goSDK(work, workdir); err == nil && k.runtimeDir(sdk) == nil {
 			args = append(args, "--ro-bind", sdk, "/sdk")
 			env = append(env, "GOROOT=/sdk", "GOCACHE=/tmp/gocache", "GOPATH=/tmp/gopath", "GOTOOLCHAIN=local",
@@ -116,7 +148,30 @@ func (k *Kernel) agentLauncherWithMode(work, workdir string, readOnly bool) func
 					args = append(args, "--ro-bind", realSrc, target)
 				}
 			}
+			if toolchain, cargoHome := k.rustRuntime(); toolchain != "" {
+				args = append(args, "--ro-bind", toolchain, sandboxRustToolchain)
+				// Only the offline source caches cross; credentials.toml,
+				// config.toml and installed binaries of the host CARGO_HOME stay out.
+				for _, cache := range []string{"registry", "git"} {
+					if cargoHome == "" {
+						break
+					}
+					if real, err := config.TrustedRuntimeDir(filepath.Join(cargoHome, cache), k.cfg.Domains.ControlledPaths); err == nil {
+						args = append(args, "--ro-bind", real, sandboxCargoHome+"/"+cache)
+					}
+				}
+				// The default linker cc resolves through the alternatives
+				// symlink farm on Debian-family hosts.
+				if info, err := os.Stat("/etc/alternatives"); err == nil && info.IsDir() {
+					args = append(args, "--ro-bind", "/etc/alternatives", "/etc/alternatives")
+				}
+				pathDirs = append(pathDirs, sandboxRustToolchain+"/bin")
+				env = append(env, "CARGO_HOME="+sandboxCargoHome, "CARGO_TARGET_DIR="+sandboxCargoTarget,
+					"CARGO_NET_OFFLINE=true", "RUSTC="+sandboxRustToolchain+"/bin/rustc",
+					"RUSTDOC="+sandboxRustToolchain+"/bin/rustdoc")
+			}
 		}
+		env = append(env, "PATH="+strings.Join(append(pathDirs, "/usr/local/bin", "/usr/bin", "/bin"), ":"))
 		workBind := "--bind"
 		if readOnly {
 			workBind = "--ro-bind"
@@ -141,6 +196,38 @@ type agentTurn struct {
 	next               *wtSnapshot
 	reverted           int
 	strippedByproducts int
+	// strippedArtifacts lists new compiled executables and scratch probe
+	// files dropped from the delta, capped at maxStrippedArtifacts.
+	strippedArtifacts []string
+}
+
+const maxStrippedArtifacts = 20
+
+func (turn *agentTurn) stripArtifact(rel string) {
+	turn.strippedByproducts++
+	if len(turn.strippedArtifacts) < maxStrippedArtifacts {
+		turn.strippedArtifacts = append(turn.strippedArtifacts, rel)
+	}
+}
+
+// isScratchProbe reports whether a path segment matches a scratch probe glob.
+func isScratchProbe(rel string) bool {
+	return matchesAnyGlob(config.DefaultScratchProbeGlobs, rel)
+}
+
+// hasELFMagic reports whether the regular file at full starts with the ELF
+// header, i.e. is a compiled executable or object rather than source.
+func hasELFMagic(full string) bool {
+	file, err := os.OpenFile(full, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	head := make([]byte, 4)
+	if _, err := io.ReadFull(file, head); err != nil {
+		return false
+	}
+	return bytes.Equal(head, []byte("\x7fELF"))
 }
 
 // isDependencyDir reports whether dirName is a configured dependency/cache
@@ -242,6 +329,12 @@ func (k *Kernel) harvestAgentWithDeps(work string, base *wtSnapshot, allowed, de
 		}
 		if !before.exists && matchesAnyGlob(globs, rel) {
 			turn.strippedByproducts++
+			return nil
+		}
+		// New compiled executables and scratch probes never become changes;
+		// files the base snapshot already holds are compared as usual.
+		if !before.exists && (isScratchProbe(rel) || hasELFMagic(full)) {
+			turn.stripArtifact(rel)
 			return nil
 		}
 		state, err := readObject(work, rel, remaining)

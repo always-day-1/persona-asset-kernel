@@ -367,6 +367,12 @@ func PreflightL1RegisteredRefs(toolName string, args json.RawMessage, refs *Regi
 			return bridgeInvalidMode(nil)
 		}
 	}
+	var decoded schema
+	if json.Unmarshal(trimmed, &decoded) == nil {
+		if field := leadingSlashField(decoded); field != "" {
+			return leadingSlashProblem(field).response(context.Background(), nil, toolName)
+		}
+	}
 	if refs != nil && refs.AssetKnown {
 		if rawRef, ok := obj["asset_ref"]; ok {
 			var value string
@@ -517,7 +523,7 @@ func CheckBridgeSocket(socketPath string) error {
 	return checkAncestorChain(resolvedParent, false)
 }
 
-var defaultBridgeInitParams = json.RawMessage(`{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"persona-asset-kernel-bridge","version":"0.3.4"}}`)
+var defaultBridgeInitParams = json.RawMessage(`{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"persona-asset-kernel-bridge","version":"0.3.5"}}`)
 
 type bridgeConn struct {
 	conn *net.UnixConn

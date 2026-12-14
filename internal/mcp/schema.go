@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/always-day-1/persona-asset-kernel/internal/redaction"
 )
 
 type schema = map[string]any
@@ -20,6 +22,8 @@ type argumentProblem struct {
 	Allowed []string `json:"allowed"`
 	Repeat  int      `json:"repeat,omitempty"`
 	Hint    string   `json:"hint,omitempty"`
+	// Recoverable marks a problem L1 fixes by rewriting the named field.
+	Recoverable bool `json:"recoverable,omitempty"`
 }
 
 // fieldName is what an argument key must look like before UNKNOWN_FIELD
@@ -188,5 +192,61 @@ func (s *Server) checkArguments(tool toolDef, raw json.RawMessage) *argumentProb
 	if problem := validateValue("arguments", args, spec); problem != nil {
 		return problem
 	}
+	if tool.name == "l2_worker_run" {
+		if field := leadingSlashField(args); field != "" {
+			return leadingSlashProblem(field)
+		}
+	}
 	return nil
+}
+
+// leadingSlashPathHint tells L1 how to rewrite a refused argument without
+// echoing the refused value.
+const leadingSlashPathHint = "Rewrite every leading-slash path in this argument as a repository-relative path without the leading slash " +
+	"(for example internal/mcp/sidecar.go) or refer to the asset only through asset_ref; write route names without a leading slash " +
+	"and separate slash-joined words with commas or '、'. Retry with the same asset_ref."
+
+func leadingSlashProblem(field string) *argumentProblem {
+	return &argumentProblem{
+		Code:        "PLAN_A_ABS_PATH_DENIED",
+		Field:       field,
+		Reason:      "LEADING_SLASH_PATH",
+		Allowed:     []string{},
+		Hint:        leadingSlashPathHint,
+		Recoverable: true,
+	}
+}
+
+// leadingSlashField returns the first argument field, in key order, whose
+// string value holds a leading-slash Unix path, or "" when none does.
+func leadingSlashField(args schema) string {
+	var walk func(value any, field string) string
+	walk = func(value any, field string) string {
+		switch typed := value.(type) {
+		case string:
+			if redaction.HasLeadingSlashPath(typed) {
+				return field
+			}
+		case []any:
+			for index, item := range typed {
+				if found := walk(item, fmt.Sprintf("%s[%d]", field, index)); found != "" {
+					return found
+				}
+			}
+		case schema:
+			for _, key := range slices.Sorted(maps.Keys(typed)) {
+				name := key
+				if !fieldName.MatchString(name) {
+					name = "arguments"
+				} else if field != "" {
+					name = field + "." + key
+				}
+				if found := walk(typed[key], name); found != "" {
+					return found
+				}
+			}
+		}
+		return ""
+	}
+	return walk(args, "")
 }

@@ -68,9 +68,13 @@ type AgentMount struct {
 // Launch wraps the in-sandbox argv and environment into the sandbox command;
 // it owns the work copy mount and the toolchain mounts.
 type AgentSpec struct {
-	Launch         func(ctx context.Context, mounts []AgentMount, argv, env []string) (*exec.Cmd, error)
-	ReadOnly       bool
-	MaxTurns       int
+	Launch   func(ctx context.Context, mounts []AgentMount, argv, env []string) (*exec.Cmd, error)
+	ReadOnly bool
+	MaxTurns int
+	// SessionTimeoutSeconds, when positive, replaces the pool's
+	// agent_timeout_seconds for this session.
+	SessionTimeoutSeconds int
+	// TimeoutSeconds, when positive, caps the session limit.
 	TimeoutSeconds int
 	ExtraMounts    []AgentMount
 	ExtraEnv       []string
@@ -97,6 +101,7 @@ type agentStream struct {
 	Completed      bool
 	AssistantTexts []string
 	ToolNotes      []string
+	TestRuns       []TestRunSummary
 }
 
 func (stream *agentStream) note(model string) {
@@ -113,6 +118,7 @@ func (stream *agentStream) note(model string) {
 func parseAgentStream(raw []byte) agentStream {
 	var stream agentStream
 	toolLabels := make(map[string]string)
+	testCommands := make(map[string]string)
 	lines := bytes.Split(raw, []byte("\n"))
 	// A pretty-printed single object spans several lines, so a multi-line
 	// buffer is also offered whole. Valid NDJSON fails that parse and is then
@@ -180,6 +186,9 @@ func parseAgentStream(raw []byte) agentStream {
 					label := summarizeToolUse(blk.Name, blk.Input)
 					if blk.ID != "" {
 						toolLabels[blk.ID] = label
+						if category := bashTestCategory(blk.Name, blk.Input); category != "" {
+							testCommands[blk.ID] = category
+						}
 					}
 				}
 			}
@@ -192,7 +201,11 @@ func parseAgentStream(raw []byte) agentStream {
 				if label == "" {
 					label = "Tool"
 				}
-				body := stripSandboxWorkPrefix(extractToolResultText(blk.Content))
+				full := extractToolResultText(blk.Content)
+				if category := testCommands[blk.ToolUseID]; category != "" {
+					stream.TestRuns = appendTestRun(stream.TestRuns, summarizeTestRun(category, full, blk.IsError))
+				}
+				body := stripSandboxWorkPrefix(full)
 				body = compactHeadTail(strings.TrimSpace(body), 1400)
 				if body == "" {
 					continue
@@ -219,6 +232,20 @@ func parseAgentStream(raw []byte) agentStream {
 		}
 	}
 	return stream
+}
+
+// bashTestCategory classifies a Bash tool call as a test or build command.
+func bashTestCategory(name string, rawInput json.RawMessage) string {
+	if strings.TrimSpace(name) != "Bash" || len(rawInput) == 0 {
+		return ""
+	}
+	var input struct {
+		Command string `json:"command"`
+	}
+	if json.Unmarshal(rawInput, &input) != nil {
+		return ""
+	}
+	return classifyTestCommand(input.Command)
 }
 
 func stripSandboxWorkPrefix(s string) string {
@@ -622,6 +649,7 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 	resp.Agent = &AgentRun{Turns: stream.Turns, ModelRequests: requests, Subtype: stream.Subtype}
 	resp.AgentNotes = stream.AssistantTexts
 	resp.AgentToolNotes = stream.ToolNotes
+	resp.AgentTestRuns = stream.TestRuns
 	if violations > 0 {
 		return resp, errors.New("POLICY_DENIED: agent model request outside whitelist")
 	}

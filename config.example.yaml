@@ -1,4 +1,4 @@
-# Persona Asset Kernel — 2-Tool Lightweight Sidecar + L2 Native Worker Configuration
+# Persona Asset Kernel (0.3.5) — 2-Tool Lightweight Sidecar + L2 Native Worker Configuration
 # Copy to ~/.config/persona-asset-kernel/config.yaml or point ASSET_KERNEL_CONFIG here.
 # Keep private provider scripts and credentials outside this open-source repository.
 
@@ -116,6 +116,12 @@ sidecar:
     managed:
       - "scripts/"
       - "package.json"
+  # Optional per-mode wall-clock limit of one L2 worker session in seconds
+  # (keys: research | doc | code, 60..3600). It replaces the pool's
+  # agent_timeout_seconds for that mode. When code is unset, code sessions run
+  # for max(pool agent_timeout_seconds, 900); research and doc keep the pool value.
+  mode_timeout_seconds:
+    code: 900
   # Publish harvested in-scope edits back to the target writable worktree (default true).
   # Set false for zero-mutation isolated-copy validation runs.
   code_publish: true
@@ -144,6 +150,16 @@ sidecar:
 gates:
   # Optional host headless browser binary mounted read-only at /browser (with CHROME set).
   # browser_binary: "/opt/browsers/chromium-headless-shell/chrome-headless-shell"
+  # Optional read-only Rust toolchain for writable L2 sandboxes (code and doc).
+  # rust_toolchain names a toolchain directory holding bin/cargo and bin/rustc;
+  # without it, rustup_home resolves default_toolchain from its settings.toml.
+  # It is mounted at /rust/toolchain and put on PATH. Only the registry and git
+  # source caches of cargo_home are mounted (read-only); credentials and config
+  # never enter the sandbox. CARGO_HOME and the build target directory live on
+  # the sandbox tmpfs, so workers build and test with cargo --offline.
+  # rustup_home: "~/.rustup"
+  # rust_toolchain: "/opt/rust/toolchains/stable-x86_64-unknown-linux-gnu"
+  # cargo_home: "~/.cargo"
   # Optional extra read-only runtime mounts (sandbox_target: host_source).
   # extra_ro_mounts:
   #   "/etc/fonts": "/etc/fonts"
