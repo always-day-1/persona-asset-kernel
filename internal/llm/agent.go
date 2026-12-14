@@ -96,6 +96,7 @@ type agentStream struct {
 	Models         []string
 	Completed      bool
 	AssistantTexts []string
+	ToolNotes      []string
 }
 
 func (stream *agentStream) note(model string) {
@@ -105,10 +106,13 @@ func (stream *agentStream) note(model string) {
 	stream.Models = append(stream.Models, model)
 }
 
-// parseAgentStream reads the event stream without retaining any model text
-// beyond the final result payload the caller is allowed to return.
+// parseAgentStream reads the event stream and captures bounded in-domain
+// assistant text plus compact tool invocation/result trajectory summaries for
+// synthesis recovery on max_turns or deadline termination. Nothing captured
+// here is ever written to trace logs or returned raw to L1.
 func parseAgentStream(raw []byte) agentStream {
 	var stream agentStream
+	toolLabels := make(map[string]string)
 	lines := bytes.Split(raw, []byte("\n"))
 	// A pretty-printed single object spans several lines, so a multi-line
 	// buffer is also offered whole. Valid NDJSON fails that parse and is then
@@ -128,8 +132,14 @@ func parseAgentStream(raw []byte) agentStream {
 				Model   string         `json:"model"`
 				Usage   anthropicUsage `json:"usage"`
 				Content []struct {
-					Type string `json:"type"`
-					Text string `json:"text"`
+					Type      string          `json:"type"`
+					Text      string          `json:"text"`
+					ID        string          `json:"id"`
+					Name      string          `json:"name"`
+					Input     json.RawMessage `json:"input"`
+					ToolUseID string          `json:"tool_use_id"`
+					Content   json.RawMessage `json:"content"`
+					IsError   bool            `json:"is_error"`
 				} `json:"content"`
 			} `json:"message"`
 			Result     string                     `json:"result"`
@@ -158,14 +168,41 @@ func parseAgentStream(raw []byte) agentStream {
 			stream.Usage.TotalTokens += used.TotalTokens
 			stream.note(event.Message.Model)
 			for _, blk := range event.Message.Content {
-				if blk.Type == "text" {
+				switch blk.Type {
+				case "text":
 					if trimmed := strings.TrimSpace(blk.Text); trimmed != "" {
 						stream.AssistantTexts = append(stream.AssistantTexts, trimmed)
-						if len(stream.AssistantTexts) > 12 {
-							stream.AssistantTexts = stream.AssistantTexts[len(stream.AssistantTexts)-12:]
+						if len(stream.AssistantTexts) > 16 {
+							stream.AssistantTexts = stream.AssistantTexts[len(stream.AssistantTexts)-16:]
 						}
 					}
+				case "tool_use":
+					label := summarizeToolUse(blk.Name, blk.Input)
+					if blk.ID != "" {
+						toolLabels[blk.ID] = label
+					}
 				}
+			}
+		case "user":
+			for _, blk := range event.Message.Content {
+				if blk.Type != "tool_result" {
+					continue
+				}
+				label := toolLabels[blk.ToolUseID]
+				if label == "" {
+					label = "Tool"
+				}
+				body := stripSandboxWorkPrefix(extractToolResultText(blk.Content))
+				body = compactHeadTail(strings.TrimSpace(body), 1400)
+				if body == "" {
+					continue
+				}
+				status := ""
+				if blk.IsError {
+					status = " [error]"
+				}
+				entry := fmt.Sprintf("[%s]%s: %s", label, status, body)
+				stream.ToolNotes = appendBoundedToolNote(stream.ToolNotes, entry, 28, 4)
 			}
 		case "result":
 			stream.Completed = true
@@ -182,6 +219,127 @@ func parseAgentStream(raw []byte) agentStream {
 		}
 	}
 	return stream
+}
+
+func stripSandboxWorkPrefix(s string) string {
+	s = strings.ReplaceAll(s, agentWorkDir+"/", "")
+	return s
+}
+
+func summarizeToolUse(name string, rawInput json.RawMessage) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = "Tool"
+	}
+	if len(rawInput) == 0 {
+		return name
+	}
+	var m map[string]any
+	if err := json.Unmarshal(rawInput, &m); err != nil || len(m) == 0 {
+		return name
+	}
+	strField := func(keys ...string) string {
+		for _, k := range keys {
+			if v, ok := m[k].(string); ok {
+				v = strings.TrimSpace(stripSandboxWorkPrefix(v))
+				if v != "" {
+					return compactHeadTail(v, 160)
+				}
+			}
+		}
+		return ""
+	}
+	switch name {
+	case "Read", "Edit", "MultiEdit", "Write":
+		if p := strField("file_path", "path"); p != "" {
+			if off, ok := m["offset"].(float64); ok && off > 0 {
+				if lim, ok2 := m["limit"].(float64); ok2 && lim > 0 {
+					return fmt.Sprintf("%s %s (L%d+%d)", name, p, int(off), int(lim))
+				}
+				return fmt.Sprintf("%s %s (L%d)", name, p, int(off))
+			}
+			return name + " " + p
+		}
+	case "Grep":
+		pat := strField("pattern")
+		p := strField("path", "glob")
+		if pat != "" && p != "" {
+			return fmt.Sprintf("Grep %q in %s", pat, p)
+		}
+		if pat != "" {
+			return fmt.Sprintf("Grep %q", pat)
+		}
+	case "Glob":
+		pat := strField("pattern")
+		p := strField("path")
+		if pat != "" && p != "" {
+			return fmt.Sprintf("Glob %q in %s", pat, p)
+		}
+		if pat != "" {
+			return fmt.Sprintf("Glob %q", pat)
+		}
+	case "LS":
+		if p := strField("path"); p != "" {
+			return "LS " + p
+		}
+	case "Bash":
+		if cmd := strField("command"); cmd != "" {
+			return "Bash " + cmd
+		}
+	}
+	return name
+}
+
+func extractToolResultText(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	var direct string
+	if json.Unmarshal(trimmed, &direct) == nil {
+		return direct
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(trimmed, &blocks) == nil {
+		var parts []string
+		for _, b := range blocks {
+			if t := strings.TrimSpace(b.Text); t != "" {
+				parts = append(parts, t)
+			}
+		}
+		return strings.Join(parts, "\n")
+	}
+	return ""
+}
+
+func compactHeadTail(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return s
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	half := maxRunes / 2
+	return string(runes[:half]) + "\n...[truncated]...\n" + string(runes[len(runes)-half:])
+}
+
+func appendBoundedToolNote(notes []string, entry string, maxItems, keepHead int) []string {
+	notes = append(notes, entry)
+	if len(notes) <= maxItems {
+		return notes
+	}
+	if keepHead < 0 || keepHead >= maxItems {
+		return notes[len(notes)-maxItems:]
+	}
+	tailCount := maxItems - keepHead
+	out := make([]string, 0, maxItems)
+	out = append(out, notes[:keepHead]...)
+	out = append(out, notes[len(notes)-tailCount:]...)
+	return out
 }
 
 // cappedBuffer keeps at most limit bytes and reports overflow.
@@ -463,6 +621,7 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 	resp.Usage = stream.Usage
 	resp.Agent = &AgentRun{Turns: stream.Turns, ModelRequests: requests, Subtype: stream.Subtype}
 	resp.AgentNotes = stream.AssistantTexts
+	resp.AgentToolNotes = stream.ToolNotes
 	if violations > 0 {
 		return resp, errors.New("POLICY_DENIED: agent model request outside whitelist")
 	}

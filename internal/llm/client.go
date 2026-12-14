@@ -66,7 +66,13 @@ type CompletionResponse struct {
 	// session for in-domain synthesis on turn-limit or deadline termination.
 	// Never written to trace logs or returned to L1.
 	AgentNotes []string `json:"-"`
-	proofs     []attemptProof
+	// AgentToolNotes holds compact in-domain tool invocation and result
+	// summaries from a worktree_agent session so trajectory synthesis still has
+	// verified file/grep/test evidence when the model emits tool calls without
+	// prose text before hitting max_turns or deadline. Never written to trace
+	// logs or returned to L1.
+	AgentToolNotes []string `json:"-"`
+	proofs         []attemptProof
 }
 
 // AttemptTally accumulates the attempts (HTTP retries included) made by the

@@ -20,10 +20,10 @@ import (
 )
 
 const (
-	defaultResearchMaxTurns = 22
+	defaultResearchMaxTurns = 30
 	defaultDocMaxTurns      = 18
 	defaultCodeMaxTurns     = 36
-	maxSynthesisNoteRunes   = 14000
+	maxSynthesisNoteRunes   = 28000
 )
 
 // SessionExecutor executes a single L2 worker session for research, doc, or code
@@ -206,7 +206,7 @@ func (w *Worker) Run(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp.Sid
 			timedOut := errors.Is(runErr, context.DeadlineExceeded)
 			synthesized := false
 			if parsedPayload == nil {
-				hasWork := len(harvestRes.ModifiedFiles) > 0 || len(resp.AgentNotes) > 0 || strings.TrimSpace(resp.Content) != ""
+				hasWork := len(harvestRes.ModifiedFiles) > 0 || len(resp.AgentNotes) > 0 || len(resp.AgentToolNotes) > 0 || strings.TrimSpace(resp.Content) != ""
 				if !hasWork && runErr != nil {
 					return mcp.SidecarWorkerResult{}, runErr
 				}
@@ -498,7 +498,7 @@ func (w *Worker) runDocAgentSession(ctx context.Context, req mcp.SidecarWorkerRe
 	timedOut := errors.Is(runErr, context.DeadlineExceeded)
 	synthesized := false
 	if parsedPayload == nil {
-		hasWork := len(commitRes.ChangedSections) > 0 || len(resp.AgentNotes) > 0 || strings.TrimSpace(resp.Content) != ""
+		hasWork := len(commitRes.ChangedSections) > 0 || len(resp.AgentNotes) > 0 || len(resp.AgentToolNotes) > 0 || strings.TrimSpace(resp.Content) != ""
 		if !hasWork && runErr != nil {
 			return SessionOutput{}, nil, runErr
 		}
@@ -782,6 +782,37 @@ func (e *defaultSessionExecutor) Execute(ctx context.Context, req mcp.SidecarWor
 	return e.executeHTTP(ctx, req, docSnap)
 }
 
+func collectSynthesisNotes(resp llm.CompletionResponse, maxRunes int) string {
+	if maxRunes <= 0 {
+		maxRunes = maxSynthesisNoteRunes
+	}
+	hasAssistant := len(resp.AgentNotes) > 0 || strings.TrimSpace(resp.Content) != ""
+	hasTools := len(resp.AgentToolNotes) > 0
+	if !hasAssistant && !hasTools {
+		return ""
+	}
+	if !hasTools {
+		return joinAgentNotes(resp.AgentNotes, resp.Content, maxRunes)
+	}
+	if !hasAssistant {
+		return joinAgentNotes(resp.AgentToolNotes, "", maxRunes)
+	}
+	assistantBudget := maxRunes / 2
+	assistantPart := joinAgentNotes(resp.AgentNotes, resp.Content, assistantBudget)
+	remaining := maxRunes - len([]rune(assistantPart))
+	if remaining < maxRunes/2 {
+		remaining = maxRunes / 2
+	}
+	toolPart := joinAgentNotes(resp.AgentToolNotes, "", remaining)
+	if assistantPart == "" {
+		return toolPart
+	}
+	if toolPart == "" {
+		return assistantPart
+	}
+	return assistantPart + "\n\n--- Verified Tool Execution Trajectory (in-domain only) ---\n" + toolPart
+}
+
 func (e *defaultSessionExecutor) synthesizeFromTrajectory(
 	ctx context.Context,
 	req mcp.SidecarWorkerRequest,
@@ -791,16 +822,17 @@ func (e *defaultSessionExecutor) synthesizeFromTrajectory(
 	if e.llm == nil || ctx.Err() != nil {
 		return nil, false
 	}
-	notes := joinAgentNotes(resp.AgentNotes, resp.Content, maxSynthesisNoteRunes)
+	notes := collectSynthesisNotes(resp, maxSynthesisNoteRunes)
 	if notes == "" && deterministicCtx == nil {
 		return nil, false
 	}
 	system := "You are an L2 Trajectory Compliance Synthesizer. The preceding isolated multi-turn L2 worker session " +
 		"reached its turn or time budget before emitting a final structured JSON report. " +
-		"Convert the collected verified investigation/work notes and deterministic verification facts into ONE clean, " +
+		"Convert the collected verified investigation/work notes, in-domain tool execution trajectory (files read, grep matches, test commands and pass/fail/skip summaries), and deterministic verification facts into ONE clean, " +
 		"complete raw JSON object (NO markdown fences, NO prose outside JSON) with fields: " +
 		"status (OK or PARTIAL), summary, findings (array of {path, lines, symbol, claim, verified}), " +
-		"recommendations, gaps, and optional metrics, decisions, or changes if supported by the notes. " +
+		"recommendations, gaps, and optional metrics, decisions, changes, or test_results if supported by the notes. " +
+		"If the tool trajectory and deterministic context confirm that all requested edits were harvested and tests passed with exit code 0, 0 failures, and 0 skips, report status OK with exact verified test counts rather than PARTIAL. " +
 		"NEVER fabricate files, line numbers, symbols, contacts, or test results not present in the notes or deterministic context. " +
 		"CRITICAL REDACTION RULES: every path MUST be repo-relative without any leading slash; " +
 		"ZERO fenced code blocks, ZERO raw code statements (const/let/var/func/def/import/package/return/:=/=>), " +
@@ -863,7 +895,7 @@ func (e *defaultSessionExecutor) executeResearchAgent(ctx context.Context, req m
 		"You are an isolated read-only L2 codebase investigator operating inside a bwrap sandbox mounted read-only at the current working directory. "+
 			"Use Read, Glob, Grep, and LS to inspect actual repository files and verify every claim before answering. "+
 			"EFFICIENCY AND CONVERGENCE BUDGET (CRITICAL): You have a hard cap of %d turns. Aim to complete all reads and greps in 6 to %d turns and emit your final JSON BEFORE turn %d. "+
-			"Batch multiple independent Read/Grep/Glob tool calls in parallel in the same turn. Focus strictly on files directly relevant to task_brief and focus_questions (entrypoints, configs, branch conditions, counterexamples, routing docs). "+
+			"Batch multiple independent Read/Grep/Glob tool calls in parallel in the same turn. Prefer targeted Grep/Glob followed by line-ranged Read instead of repeatedly re-reading large files. Focus strictly on files directly relevant to task_brief and focus_questions (entrypoints, configs, branch conditions, counterexamples, routing docs). "+
 			"As soon as you have verified the main path, key branches, and counterexamples, STOP calling tools and immediately emit your final JSON. "+
 			"Check exact line numbers, symbol/config-key names, and clearly separate verified facts from unverified gaps; never fabricate unseen code or contacts. "+
 			"Your final response MUST be ONLY one valid JSON object (no markdown fences) with fields: "+
@@ -1010,7 +1042,7 @@ func (e *defaultSessionExecutor) runCodeAgentInCopy(ctx context.Context, req mcp
 		"You are an isolated L2 software engineering worker operating inside a bwrap sandbox on an isolated working copy at the current working directory. "+
 			"Implement the requested changes strictly within allowed_paths (if specified). NEVER run npm install or create dependency directories (such as node_modules); out-of-scope edits and dependency byproducts are automatically stripped.%s "+
 			"EFFICIENCY AND CONVERGENCE BUDGET (CRITICAL): Hard cap %d turns; aim to finish in 12 to %d turns. Batch independent Read/Grep calls in parallel. "+
-			"Explore all relevant implementation and test files first, apply clean minimal fixes, add thorough deterministic regression tests covering every edge case requested, and run local unit tests via Bash until ALL tests pass with exit code 0 and 0 skips. "+
+			"Explore all relevant implementation and test files first, apply clean minimal fixes covering every requested edge condition and caller entry point, add thorough deterministic regression tests, and run both targeted tests and any repository-level full or end-to-end test scripts available offline via Bash until ALL tests pass with exit code 0 and 0 skips (report exact commands and pass, fail, and skip counts). "+
 			"As soon as tests pass with 0 failures and 0 skips, STOP editing immediately and emit your final JSON response. "+
 			"Your final response MUST be ONLY one valid JSON object (no markdown fences) with fields: "+
 			"status (OK, PARTIAL, or FAILED), summary, findings (array of {path, lines, symbol, claim, verified}), changes ({modified_files, symbols_changed, behavior_summary}), test_results, recommendations, gaps. "+

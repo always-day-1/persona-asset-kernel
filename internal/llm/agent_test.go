@@ -326,3 +326,43 @@ func TestAgentCollectsNotesOnMaxTurnsAndTimeoutAndCapsTurns(t *testing.T) {
 		t.Fatalf("expected partial AgentNotes on timeout, got %+v", tResp.AgentNotes)
 	}
 }
+
+func TestAgentCollectsToolTrajectoryWithoutAssistantTextAndZeroTraceLeak(t *testing.T) {
+	gateway, _ := fakeGateway(t)
+	t.Setenv("ASSET_KERNEL_INNER_API_KEY", "fixture")
+	trace := filepath.Join(t.TempDir(), "trace")
+	t.Setenv(TraceFileEnv, trace)
+	pool := agentPool(t, gateway.URL)
+	router := NewRouter(config.InnerLLMConfig{DefaultPool: "worker", Pools: map[string]config.LLMPoolConfig{"worker": pool}})
+
+	// Simulate a silent tool-calling session (zero assistant text blocks) that hits error_max_turns.
+	script := "set -- route-a\n" + callRelay +
+		`printf '%s\n' '{"type":"assistant","message":{"model":"route-a","content":[{"type":"tool_use","id":"tu_1","name":"Read","input":{"file_path":"/work/src/router.go","offset":10,"limit":40}}],"usage":{"input_tokens":5,"output_tokens":3}}}'` + "\n" +
+		`printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu_1","content":"L10: DispatchRoute inspects /work/src/router.go branch table"}]}}'` + "\n" +
+		`printf '%s\n' '{"type":"assistant","message":{"model":"route-a","content":[{"type":"tool_use","id":"tu_2","name":"Bash","input":{"command":"node --test scripts/app.test.mjs"}}],"usage":{"input_tokens":6,"output_tokens":4}}}'` + "\n" +
+		`printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu_2","content":[{"type":"text","text":"tests 12\npass 12\nfail 0\nskipped 0"}]}]}}'` + "\n" +
+		`printf '%s\n' '{"type":"result","subtype":"error_max_turns","result":"","num_turns":22,"modelUsage":{"route-a":{}}}'` + "\n"
+
+	resp, err := router.Complete(context.Background(), CompletionRequest{
+		UserPrompt: "investigate router",
+		Agent:      scriptLauncher(t, script, nil),
+	})
+	if err != nil {
+		t.Fatalf("silent tool session failed unexpectedly: %v", err)
+	}
+	if len(resp.AgentNotes) != 0 {
+		t.Fatalf("expected 0 assistant text notes, got %+v", resp.AgentNotes)
+	}
+	if len(resp.AgentToolNotes) != 2 {
+		t.Fatalf("expected 2 captured tool trajectory notes, got %+v", resp.AgentToolNotes)
+	}
+	if !strings.Contains(resp.AgentToolNotes[0], "[Read src/router.go (L10+40)]") || strings.Contains(resp.AgentToolNotes[0], "/work/") {
+		t.Fatalf("expected stripped relative path in Read tool note, got %q", resp.AgentToolNotes[0])
+	}
+	if !strings.Contains(resp.AgentToolNotes[1], "[Bash node --test scripts/app.test.mjs]") || !strings.Contains(resp.AgentToolNotes[1], "pass 12") {
+		t.Fatalf("expected Bash tool result summary in note, got %q", resp.AgentToolNotes[1])
+	}
+	if data, _ := os.ReadFile(trace); strings.Contains(string(data), "DispatchRoute") || strings.Contains(string(data), "src/router.go") {
+		t.Fatal("trace leaked AgentToolNotes text")
+	}
+}
