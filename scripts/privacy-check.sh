@@ -24,6 +24,7 @@ INTERNAL = (
 
 EMAIL = r"""[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@([A-Z0-9-]+(?:\.[A-Z0-9-]+)+)(?![A-Z0-9_-])"""
 ALLOWED_EMAILS = {"users.noreply.github.com", "example.com", "internal.example.com"}
+ALLOWED_EXACT_EMAILS = {"noreply@github.com"}
 
 PATTERNS = {
     "internal identifier": (INTERNAL, None),
@@ -56,6 +57,8 @@ SKIP_DIRS = {".git", "bin", "dist"}
 
 def blocked(match, rule):
     if rule == "email":
+        if match.group(0).lower() in ALLOWED_EXACT_EMAILS:
+            return False
         return match.group(1).lower() not in ALLOWED_EMAILS
     if rule == "assignment":
         val = match.group(1).lower()
