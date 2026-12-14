@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
-	"github.com/always-day-1/persona-asset-kernel/internal/llm"
 )
 
 func loadOperation(t *testing.T, root string) operation {
@@ -62,131 +61,6 @@ func TestDraftWithoutCASOrUserRevision(t *testing.T) {
 			raw, _ := json.Marshal(result)
 			if strings.Contains(string(raw), request.Content) {
 				t.Fatal("draft exposed")
-			}
-		})
-	}
-}
-
-func TestPacketDraftOrStaleVersion(t *testing.T) {
-	root := testJournal(t)
-	provider := newAdapterDoc()
-	kernel := New(config.Default(), provider, basisPlan())
-	request := basisRequest("packet-test")
-	request.ExpectedRevision = "0"
-	stale := kernel.ExecPacket(context.Background(), request)
-	assertBlocked(t, stale)
-	hasCodes(t, stale, "DOC_BASE_CHANGED")
-	if stale.Metrics.Turns != 0 || provider.patches != 0 {
-		t.Fatal("stale base must fail before planning")
-	}
-	request.ExpectedRevision = ""
-	draft := kernel.ExecPacket(context.Background(), request)
-	assertBlocked(t, draft)
-	hasCodes(t, draft, CodeDraftOnly)
-	op := loadOperation(t, root)
-	if provider.patches != 0 || !strings.Contains(draft.GateSummary, op.ID) || op.State != "draft" {
-		t.Fatalf("draft receipt not bound to local operation: %+v", draft)
-	}
-}
-
-type interruptedDoc struct {
-	*adapterDoc
-	onWrite func(context.Context, PatchRequest) (PatchResult, error)
-	onRead  func(context.Context, string, string) (string, error)
-}
-
-func (provider *interruptedDoc) Patch(ctx context.Context, req PatchRequest) (PatchResult, error) {
-	return provider.onWrite(ctx, req)
-}
-
-func (provider *interruptedDoc) ReadSection(ctx context.Context, docID, sectionID string) (string, error) {
-	if provider.onRead != nil {
-		return provider.onRead(ctx, docID, sectionID)
-	}
-	return provider.adapterDoc.ReadSection(ctx, docID, sectionID)
-}
-
-func TestPartialFailureStopsReadsBackAndNeverRetries(t *testing.T) {
-	for _, fault := range []string{"rejected", "ack_lost", "read_failed", "wrong_ack"} {
-		t.Run(fault, func(t *testing.T) {
-			root := testJournal(t)
-			t.Setenv(llm.WitnessDirEnv, "")
-			backend := newAdapterDoc()
-			provider := &interruptedDoc{adapterDoc: backend}
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			attempts := 0
-			provider.onWrite = func(ctx context.Context, req PatchRequest) (PatchResult, error) {
-				attempts++
-				pending := loadOperation(t, root)
-				if pending.State != "pending" || len(pending.Before) != 3 || len(pending.Steps) != 3 ||
-					pending.Before["sec_01"].Content != "Background body." || pending.Steps[2].ExpectedContent != "third" {
-					t.Fatalf("missing write-ahead snapshot: %+v", pending)
-				}
-				switch attempts {
-				case 1:
-					if req.ExpectedRevision != "1" {
-						t.Fatal("first write lacks expected revision")
-					}
-					return backend.Patch(ctx, req)
-				case 2:
-					if pending.Steps[0].AckRevision != "2" || req.ExpectedRevision != "2" {
-						t.Fatal("second write lacks revision chain")
-					}
-					cancel()
-					switch fault {
-					case "ack_lost":
-						_, _ = backend.Patch(ctx, req)
-						return PatchResult{}, context.DeadlineExceeded
-					case "wrong_ack":
-						return PatchResult{DocID: req.DocID, SectionID: "other", Applied: true, Revision: "3"}, nil
-					default:
-						return PatchResult{}, errors.New("private error data")
-					}
-				default:
-					t.Fatal("unexpected write after failure")
-					return PatchResult{}, nil
-				}
-			}
-			recoveryReads := map[string]bool{}
-			provider.onRead = func(ctx context.Context, docID, sectionID string) (string, error) {
-				if attempts == 2 {
-					if ctx.Err() != nil {
-						t.Fatal("recovery must outlive caller cancellation")
-					}
-					recoveryReads[sectionID] = true
-					if fault == "read_failed" && sectionID == "sec_01" {
-						return "", errors.New("read failed")
-					}
-				}
-				return backend.ReadSection(ctx, docID, sectionID)
-			}
-			client := &mockLLM{fn: func(req llm.CompletionRequest) (llm.CompletionResponse, error) {
-				return llm.CompletionResponse{Content: `{"patches":[{"section_id":"sec_01","content":"first"},{"section_id":"sec_13","content":"second"},{"section_id":"sec_14","content":"third"}]}`}, nil
-			}}
-			request := DocExecPacketRequest{TaskID: "partial", DocID: "doc", Intent: "edit", ExpectedRevision: "1",
-				AllowedSections: []string{"sec_01", "sec_13", "sec_14"}, MaxTurns: 3}
-			kernel := New(config.Default(), provider, client)
-			result := kernel.ExecPacket(ctx, request)
-			assertBlocked(t, result)
-			hasCodes(t, result, CodeWriteUncertain, "DOC_PATCH_FAILED")
-			op := loadOperation(t, root)
-			if attempts != 2 || len(recoveryReads) != 3 || result.Metrics.DiffFilesCount != 1 ||
-				op.State != "uncertain" || op.Steps[1].AckRevision != "" || op.Observed["sec_14"].Content != op.Before["sec_14"].Content {
-				t.Fatalf("partial write recovery invalid: %+v %+v", result, op)
-			}
-			if fault == "read_failed" {
-				hasCodes(t, result, "DOC_READBACK_FAILED")
-			} else if op.Observed["sec_01"].Content != "first" {
-				t.Fatal("first write absent from recovery snapshot")
-			}
-			if fault == "ack_lost" && (op.ObservedRevision != "3" || op.Observed["sec_13"].Content != "second") {
-				t.Fatal("lost acknowledgement was treated as no write")
-			}
-			again := kernel.ExecPacket(context.Background(), request)
-			hasCodes(t, again, "DOC_BASE_CHANGED")
-			if attempts != 2 {
-				t.Fatal("stale replay repeated an edit")
 			}
 		})
 	}

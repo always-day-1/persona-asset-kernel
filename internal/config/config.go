@@ -14,11 +14,6 @@ import (
 const (
 	EnvConfigPath    = "ASSET_KERNEL_CONFIG"
 	DefaultRelConfig = ".config/persona-asset-kernel/config.yaml"
-	HardMaxTurns     = 3
-	// TransportBudgetSeconds is the wall clock one packet may take before a
-	// caller is entitled to stop reading. Session counts are derived from it,
-	// so a longer session timeout costs sessions rather than the receipt.
-	TransportBudgetSeconds = 2400
 
 	DefaultSidecarMaxWorkerCalls      = 5
 	HardSidecarMaxWorkerCalls         = 20
@@ -35,25 +30,17 @@ var DefaultDependencyByproductDirs = []string{
 }
 
 type Config struct {
-	Version         int `json:"version"`
-	DefaultMaxTurns int `json:"default_max_turns"`
-	MaxSliceBytes   int `json:"max_slice_bytes"`
-	// MaxSymbolSliceBytes is the budget for symbol/const/callers slices so a
-	// complete definition is returned instead of being cut mid-body.
-	MaxSymbolSliceBytes int             `json:"max_symbol_slice_bytes"`
-	MaxDiffLines        int             `json:"max_diff_lines"`
-	Domains             DomainsConfig   `json:"domains"`
-	Providers           ProvidersConfig `json:"providers"`
-	InnerLLM            InnerLLMConfig  `json:"inner_llm"`
-	Gates               GatesConfig     `json:"gates"`
-	Receipt             ReceiptConfig   `json:"receipt"`
-	Sidecar             SidecarConfig   `json:"sidecar,omitempty"`
+	Version   int             `json:"version"`
+	Domains   DomainsConfig   `json:"domains"`
+	Providers ProvidersConfig `json:"providers"`
+	InnerLLM  InnerLLMConfig  `json:"inner_llm"`
+	Gates     GatesConfig     `json:"gates"`
+	Sidecar   SidecarConfig   `json:"sidecar,omitempty"`
 }
 
-// SidecarConfig configures the optional 2-tool lightweight Sidecar L1 mode
-// (`list_assets` + `l2_worker_run`) and its L2 worker guardrails.
+// SidecarConfig configures the 2-tool lightweight Sidecar L1 surface
+// (`list_assets` + `l2_worker_run`) and its L2 native worker guardrails.
 type SidecarConfig struct {
-	Enabled                 bool                `json:"enabled,omitempty"`
 	MaxWorkerCalls          int                 `json:"max_worker_calls,omitempty"`
 	MaxRedactionRetries     int                 `json:"max_redaction_retries,omitempty"`
 	RewriteMaxTokens        int                 `json:"rewrite_max_tokens,omitempty"`
@@ -63,11 +50,6 @@ type SidecarConfig struct {
 	AllowedPools            []string            `json:"allowed_pools,omitempty"`
 	RepoAllowedPaths        map[string][]string `json:"repo_allowed_paths,omitempty"`
 	DependencyByproductDirs []string            `json:"dependency_byproduct_dirs,omitempty"`
-}
-
-type ReceiptConfig struct {
-	// AllowedArtifactHosts restricts receipt artifact URL hosts when non-empty.
-	AllowedArtifactHosts []string `json:"allowed_artifact_hosts"`
 }
 
 type DomainsConfig struct {
@@ -88,7 +70,6 @@ type DomainsConfig struct {
 
 type ProvidersConfig struct {
 	Doc CommandProviderConfig `json:"doc"`
-	VCS CommandProviderConfig `json:"vcs"`
 }
 
 type CommandProviderConfig struct {
@@ -169,11 +150,7 @@ var DefaultByproductGlobs = []string{
 // Default returns a safe generic baseline configuration with no private endpoints.
 func Default() *Config {
 	return &Config{
-		Version:             1,
-		DefaultMaxTurns:     HardMaxTurns,
-		MaxSliceBytes:       16384,
-		MaxSymbolSliceBytes: 65536,
-		MaxDiffLines:        3000,
+		Version: 1,
 		Domains: DomainsConfig{
 			OpenHosts: []string{"github.com"},
 		},
@@ -184,6 +161,12 @@ func Default() *Config {
 		},
 		InnerLLM: InnerLLMConfig{
 			Pools: map[string]LLMPoolConfig{},
+		},
+		Sidecar: SidecarConfig{
+			MaxWorkerCalls:          DefaultSidecarMaxWorkerCalls,
+			MaxRedactionRetries:     DefaultSidecarMaxRedactionRetries,
+			RewriteMaxTokens:        DefaultSidecarRewriteMaxTokens,
+			DependencyByproductDirs: append([]string(nil), DefaultDependencyByproductDirs...),
 		},
 	}
 }
@@ -228,8 +211,6 @@ func ParseBytes(data []byte) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	// control_plane_mode never had an effect; old files stay loadable.
-	delete(rawMap, "control_plane_mode")
 	if err := checkConfigKeys(rawMap, reflect.TypeOf(Config{}), "config"); err != nil {
 		return nil, err
 	}
@@ -299,21 +280,6 @@ func (c *Config) NormalizeAndValidate() error {
 	if c.Version != 1 {
 		return fmt.Errorf("unsupported config version %d (expected 1)", c.Version)
 	}
-	if c.DefaultMaxTurns <= 0 || c.DefaultMaxTurns > HardMaxTurns {
-		c.DefaultMaxTurns = HardMaxTurns
-	}
-	if c.MaxSliceBytes <= 0 {
-		c.MaxSliceBytes = 16384
-	}
-	if c.MaxSymbolSliceBytes < c.MaxSliceBytes {
-		c.MaxSymbolSliceBytes = max(c.MaxSliceBytes, 65536)
-	}
-	for i, h := range c.Receipt.AllowedArtifactHosts {
-		c.Receipt.AllowedArtifactHosts[i] = strings.ToLower(strings.TrimSpace(h))
-	}
-	if c.MaxDiffLines <= 0 {
-		c.MaxDiffLines = 3000
-	}
 	for i, h := range c.Domains.ControlledHosts {
 		c.Domains.ControlledHosts[i] = strings.ToLower(strings.TrimSpace(h))
 	}
@@ -351,14 +317,8 @@ func (c *Config) NormalizeAndValidate() error {
 	if c.Providers.Doc.Command != "" {
 		c.Providers.Doc.Command = expandHome(c.Providers.Doc.Command)
 	}
-	if c.Providers.VCS.Command != "" {
-		c.Providers.VCS.Command = expandHome(c.Providers.VCS.Command)
-	}
 	if c.Providers.Doc.TimeoutSeconds <= 0 {
 		c.Providers.Doc.TimeoutSeconds = 60
-	}
-	if c.Providers.VCS.TimeoutSeconds <= 0 {
-		c.Providers.VCS.TimeoutSeconds = 60
 	}
 	if c.InnerLLM.Pools == nil {
 		c.InnerLLM.Pools = map[string]LLMPoolConfig{}

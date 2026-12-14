@@ -2,8 +2,8 @@
   "manifest_version": 1,
   "id": "asset-kernel",
   "name": "Asset Kernel",
-  "version": "0.2.0",
-  "description": "Two-tier asset kernel: an external L1 commander orchestrates through logical repo_ref/doc_ref handles and pre-registered assertions; the single in-domain L2 kernel owns repository and document access, gates, repair and acceptance, and returns ControlPlaneReceipt v2 only.",
+  "version": "0.3.0",
+  "description": "2-tool lightweight Sidecar + L2 native Worker asset kernel: L1 external commander discovers controlled assets via list_assets and dispatches research, doc, or code briefs via l2_worker_run using registered asset_ref handles; isolated L2 native workers operate inside bwrap/doc sandboxes with harvestAgent scope filtering, optimistic-locked doc commits, and deterministic OutboundRedactionGate.",
   "publisher": "always-day-1",
   "homepage": "https://github.com/always-day-1/persona-asset-kernel",
   "tags": [
@@ -32,16 +32,8 @@
           "asset-kernel"
         ],
         "allow": [
-          "doc_outline",
-          "doc_meta",
-          "repo_tree",
-          "repo_verify_gate",
-          "repo_outline",
-          "repo_exec_packet",
-          "doc_exec_packet",
-          "repo_bundle_close",
-          "repo_review_packet",
-          "assertion_register"
+          "list_assets",
+          "l2_worker_run"
         ]
       }
     ],
@@ -66,7 +58,7 @@
       "config_path": {
         "type": "string",
         "title": "External Kernel Config Path",
-        "description": "Path to external YAML/JSON config file injecting document, VCS, and inner-model providers (defaults to ~/.config/persona-asset-kernel/config.yaml or ASSET_KERNEL_CONFIG).",
+        "description": "Path to external YAML/JSON config file injecting controlled asset handles, doc provider, inner LLM pools, and Sidecar guardrails (defaults to ~/.config/persona-asset-kernel/config.yaml or ASSET_KERNEL_CONFIG).",
         "default": "~/.config/persona-asset-kernel/config.yaml"
       }
     }

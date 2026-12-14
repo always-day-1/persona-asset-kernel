@@ -16,14 +16,17 @@ func TestParseExampleConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseBytes failed: %v", err)
 	}
-	if cfg.DefaultMaxTurns != 3 {
-		t.Fatalf("expected default_max_turns=3, got %d", cfg.DefaultMaxTurns)
+	if cfg.Sidecar.MaxWorkerCalls != 5 || cfg.Sidecar.RewriteMaxTokens != 8192 {
+		t.Fatalf("unexpected sidecar config: %+v", cfg.Sidecar)
 	}
 	if len(cfg.Domains.ControlledHosts) != 1 || cfg.Domains.ControlledHosts[0] != "git.internal.example.com" {
 		t.Fatalf("unexpected controlled_hosts: %+v", cfg.Domains.ControlledHosts)
 	}
 	if cfg.InnerLLM.DefaultPool != "kernel_worker" || cfg.InnerLLM.ReasoningPool != "kernel_reasoner" {
 		t.Fatalf("unexpected inner_llm pools: %+v", cfg.InnerLLM)
+	}
+	if cfg.Sidecar.DefaultPool != "kernel_reasoner" || cfg.Sidecar.DocPool != "kernel_worker" {
+		t.Fatalf("unexpected sidecar pools: %+v", cfg.Sidecar)
 	}
 	if cfg.Gates.Presets["go_test"] != "go test ./..." {
 		t.Fatalf("unexpected gates presets: %+v", cfg.Gates.Presets)
@@ -34,7 +37,6 @@ func TestInnerExecutionMode(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	cfg, err := ParseBytes([]byte(`
 version: 1
-control_plane_mode: true
 inner_llm:
   pools:
     worker:
@@ -77,8 +79,6 @@ func TestParseYAMLWithEnvExpansionAndValidation(t *testing.T) {
 	t.Setenv("TEST_KERNEL_HOST", "git.corp.example.com")
 	raw := []byte(`
 version: 1
-control_plane_mode: true
-default_max_turns: 99
 domains:
   controlled_hosts:
     - "${TEST_KERNEL_HOST}"
@@ -94,8 +94,8 @@ inner_llm:
 	if err != nil {
 		t.Fatalf("ParseBytes: %v", err)
 	}
-	if cfg.DefaultMaxTurns != HardMaxTurns {
-		t.Fatalf("expected turns clamped to %d, got %d", HardMaxTurns, cfg.DefaultMaxTurns)
+	if cfg.Sidecar.MaxWorkerCalls != DefaultSidecarMaxWorkerCalls {
+		t.Fatalf("expected default max_worker_calls=%d, got %d", DefaultSidecarMaxWorkerCalls, cfg.Sidecar.MaxWorkerCalls)
 	}
 	if cfg.Domains.ControlledHosts[0] != "git.corp.example.com" {
 		t.Fatalf("env expansion failed: %+v", cfg.Domains.ControlledHosts)
@@ -121,14 +121,11 @@ func TestExampleConfigContractDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.MaxSymbolSliceBytes != 65536 || len(cfg.Gates.ByproductGlobs) != 6 || len(cfg.Receipt.AllowedArtifactHosts) != 2 {
-		t.Fatalf("unexpected contract defaults: %+v %+v %+v", cfg.MaxSymbolSliceBytes, cfg.Gates.ByproductGlobs, cfg.Receipt)
+	if len(cfg.Gates.ByproductGlobs) != 6 || len(cfg.Sidecar.DependencyByproductDirs) == 0 {
+		t.Fatalf("unexpected defaults: %+v %+v", cfg.Gates.ByproductGlobs, cfg.Sidecar.DependencyByproductDirs)
 	}
-	if def := Default(); len(def.Gates.ByproductGlobs) == 0 || def.MaxSymbolSliceBytes < def.MaxSliceBytes || def.MaxDiffLines != 3000 {
-		t.Fatalf("defaults must include byproduct globs, a symbol budget and max_diff_lines=3000: %+v", def)
-	}
-	if cfg.MaxDiffLines != 3000 {
-		t.Fatalf("expected example max_diff_lines=3000, got %d", cfg.MaxDiffLines)
+	if def := Default(); len(def.Gates.ByproductGlobs) == 0 || def.Sidecar.MaxWorkerCalls != DefaultSidecarMaxWorkerCalls || def.Sidecar.RewriteMaxTokens != DefaultSidecarRewriteMaxTokens {
+		t.Fatalf("defaults must include byproduct globs and sidecar guardrails: %+v", def)
 	}
 }
 
@@ -164,6 +161,7 @@ func TestLogicalHandlesStayInsideControlledScope(t *testing.T) {
 		"  repo_refs:\n    Main: \"/srv/ws/main\"\n",
 		"  doc_refs:\n    weekly: \"doc-b\"\n",
 		"  doc_refs:\n    a: \"doc-a\"\n    b: \"doc-a\"\n",
+		"  repo_refs:\n    shared: \"/srv/ws/main\"\n  doc_refs:\n    shared: \"doc-a\"\n",
 	} {
 		if _, err := ParseBytes([]byte(base + bad)); err == nil {
 			t.Fatalf("accepted %q", bad)

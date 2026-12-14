@@ -13,11 +13,11 @@ import (
 type Tier string
 
 const (
-	// L1 is the external commander. It orchestrates through logical handles
-	// and only receives structured receipts.
+	// L1 is the external commander. It orchestrates through the 2-tool
+	// lightweight Sidecar surface (`list_assets` + `l2_worker_run`).
 	L1 Tier = "L1"
-	// L2 is the single in-domain kernel tier: direct repository and document
-	// reads and writes, slices, gates, repair and acceptance.
+	// L2 is the in-domain worker tier: native sandboxed repository and
+	// document operations behind OutboundRedactionGate.
 	L2 Tier = "L2"
 )
 
@@ -32,9 +32,4 @@ func ParseOperatorFlag(s string) (Tier, error) {
 	default:
 		return "", fmt.Errorf("unsupported transport tier %q (expected L1 or L2)", s)
 	}
-}
-
-// MaySliceSource reports whether the tier may read raw source slices.
-func (t Tier) MaySliceSource() bool {
-	return t == L2
 }

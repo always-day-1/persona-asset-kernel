@@ -11,13 +11,11 @@ import (
 	"strings"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
-	"github.com/always-day-1/persona-asset-kernel/internal/dockernel"
 	"github.com/always-day-1/persona-asset-kernel/internal/redaction"
-	"github.com/always-day-1/persona-asset-kernel/internal/repokernel"
 	"github.com/always-day-1/persona-asset-kernel/internal/tier"
 )
 
-// SidecarL1Tools is the exact 2-tool L1 surface exposed in lightweight Sidecar mode.
+// SidecarL1Tools is the exact 2-tool L1 surface exposed by the server.
 var SidecarL1Tools = []string{
 	"l2_worker_run",
 	"list_assets",
@@ -48,21 +46,6 @@ type SidecarWorker interface {
 	Run(ctx context.Context, req SidecarWorkerRequest) (SidecarWorkerResult, error)
 }
 
-// NewSidecarServer constructs an MCP server exposing ONLY the 2 lightweight
-// Sidecar tools (`list_assets` and `l2_worker_run`) on L1 while keeping the
-// existing 10-tool NewServer untouched for backward compatibility.
-func NewSidecarServer(cfg *config.Config, docs *dockernel.Kernel, repo *repokernel.Kernel, worker SidecarWorker) *Server {
-	s := &Server{
-		cfg:           cfg,
-		docs:          docs,
-		repo:          repo,
-		sidecarMode:   true,
-		sidecarWorker: worker,
-	}
-	s.tools = s.buildSidecarTools()
-	return s
-}
-
 var safeAliasRX = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_-]{0,63}$`)
 
 func safeProjectAlias(pathStr string) string {
@@ -78,6 +61,39 @@ func (s *Server) sidecarMaxWorkerCalls() int {
 		return s.cfg.Sidecar.MaxWorkerCalls
 	}
 	return config.DefaultSidecarMaxWorkerCalls
+}
+
+func (s *Server) registeredAssetRefs() []string {
+	if s.cfg == nil {
+		return nil
+	}
+	refs := make([]string, 0, len(s.cfg.Domains.RepoRefs)+len(s.cfg.Domains.DocRefs))
+	for ref := range s.cfg.Domains.RepoRefs {
+		refs = append(refs, ref)
+	}
+	for ref, docID := range s.cfg.Domains.DocRefs {
+		if s.allowDoc(docID) {
+			refs = append(refs, ref)
+		}
+	}
+	sort.Strings(refs)
+	return refs
+}
+
+func (s *Server) assetRefSchema() map[string]any {
+	refs := s.registeredAssetRefs()
+	desc := "Registered logical asset handle from list_assets."
+	if len(refs) > 0 {
+		desc = "asset_refs: " + strings.Join(refs, ", ") + ". Pass a registered handle verbatim."
+	}
+	prop := map[string]any{
+		"type":        "string",
+		"description": desc,
+	}
+	if len(refs) > 0 {
+		prop["enum"] = refs
+	}
+	return prop
 }
 
 func (s *Server) listSidecarAssets(ctx context.Context) []map[string]any {
@@ -145,10 +161,7 @@ func (s *Server) buildSidecarTools() []toolDef {
 			"enum":        []string{"research", "doc", "code"},
 			"description": "Execution mode: research (read-only codebase investigation), doc (sandboxed doc authoring + gate), or code (isolated worktree implementation + harvestAgent scope filter).",
 		},
-		"asset_ref": map[string]any{
-			"type":        "string",
-			"description": "Registered logical asset handle from list_assets.",
-		},
+		"asset_ref": s.assetRefSchema(),
 		"task_brief": map[string]any{
 			"type":        "string",
 			"description": "Natural-language engineering brief describing goals, scope, and deliverables. Never include host paths, URLs, hostnames, or credentials.",
@@ -170,7 +183,7 @@ func (s *Server) buildSidecarTools() []toolDef {
 			tiers: controlAndDomain,
 			spec: spec(
 				"list_assets",
-				"List registered controlled assets (repo_ref / doc_ref handles, safe project aliases, allowed modes, and non-sensitive document section outline). Never exposes host paths.",
+				"List registered controlled assets (asset_ref handles, safe project aliases, allowed modes, and non-sensitive document section outline). Never exposes host paths.",
 				obj([]string{}, map[string]any{}),
 			),
 			handler: func(ctx context.Context, _ tier.Tier, args json.RawMessage) (any, error) {
@@ -238,7 +251,7 @@ func (s *Server) buildSidecarTools() []toolDef {
 						return nil, errors.New("MODE_DENIED")
 					}
 				} else {
-					return nil, errors.New("UNREGISTERED_REF")
+					return nil, errRefUnknown
 				}
 
 				// Resolve authorized L2 inner pool according to Sidecar routing policy.

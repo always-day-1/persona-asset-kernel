@@ -27,7 +27,6 @@ inner_llm:
       endpoint: "http://127.0.0.1:8080/v1/messages"
       model: "other-model-c"
 sidecar:
-  enabled: true
   default_pool: "primary_agent"
   doc_pool: "doc_fast"
   allowed_pools: ["primary_agent", "doc_fast"]
@@ -38,7 +37,7 @@ sidecar:
 	if err != nil {
 		t.Fatalf("ParseBytes failed: %v", err)
 	}
-	if !cfg.Sidecar.Enabled || cfg.Sidecar.MaxWorkerCalls != 5 || cfg.Sidecar.MaxRedactionRetries != 2 || cfg.Sidecar.RewriteMaxTokens != 8192 {
+	if cfg.Sidecar.MaxWorkerCalls != 5 || cfg.Sidecar.MaxRedactionRetries != 2 || cfg.Sidecar.RewriteMaxTokens != 8192 {
 		t.Fatalf("unexpected sidecar defaults: %+v", cfg.Sidecar)
 	}
 	if len(cfg.Sidecar.DependencyByproductDirs) == 0 {
@@ -83,6 +82,9 @@ sidecar:
 sidecar:
   repo_allowed_paths:
     repo_main: ["../escape"]`,
+		`version: 1
+sidecar:
+  enabled: true`,
 		`version: 1
 sidecar:
   dependency_byproduct_dirs: ["bad/dir"]`,

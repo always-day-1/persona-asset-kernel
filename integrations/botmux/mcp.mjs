@@ -4,30 +4,30 @@ import { createConnection } from 'node:net';
 import { fileURLToPath } from 'node:url';
 
 export const ALLOWED_L1_TOOLS = Object.freeze([
-  'assertion_register',
-  'doc_exec_packet',
-  'doc_meta',
-  'doc_outline',
-  'repo_bundle_close',
-  'repo_exec_packet',
-  'repo_outline',
-  'repo_review_packet',
-  'repo_tree',
-  'repo_verify_gate',
+  'l2_worker_run',
+  'list_assets',
 ]);
 
-// One kernel call may run a 600 s model request plus gates; the default
-// leaves headroom above that. ASSET_KERNEL_L1_CALL_TIMEOUT_MS overrides it.
+export const ALLOWED_WORKER_MODES = Object.freeze([
+  'code',
+  'doc',
+  'research',
+]);
+
+// One L2 worker call may run a 600 s model request plus sandboxed work; the
+// default leaves headroom above that. ASSET_KERNEL_L1_CALL_TIMEOUT_MS overrides it.
 export const DEFAULT_CALL_TIMEOUT_MS = 660_000;
 const HANDSHAKE_TIMEOUT_MS = 5_000;
 const RECONNECT_ATTEMPTS = 5;
 export const EXIT_KERNEL_UNAVAILABLE = 69;
-const CLIENT_INFO = { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'botmux-l1-bridge', version: '2' } };
+const CLIENT_INFO = { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'botmux-l1-bridge', version: '3' } };
 
-// Kept identical to requestPath in internal/mcp/server.go: the ASCII boundary
-// also refuses absolute paths glued to CJK text such as 查看/data00/...
+// Kept identical to requestPath / bridgeEnterpriseHost / bridgeRawToken in internal/mcp/.
+// The ASCII boundary also refuses absolute paths glued to CJK text such as 查看/data00/...
 const rawIdentifier = /(?:^|[^A-Za-z0-9_.~-])(?:\/(?:home|Users|data\d*|tmp|var|etc|opt|srv|usr|root|private|Volumes|proc|run|mnt|dev|sys|media|boot)(?:\/|$)|~\/|[a-z]:[/\\]|\\\\[^\\\s]+\\)|:\/\/|\b[a-z0-9._-]+@[a-z0-9.-]+:[a-z0-9_.~/-]/iu;
 const enterpriseHost = /\b(?:(?:git|code|docs|wiki|intranet|internal|corp)\.(?:[a-z0-9-]+\.)+(?:com|net|org|cn|cloud)|[a-z0-9-]+\.(?:internal|corp)|sandbox\.local|(?:[a-z0-9-]+\.)*(?:\x66eishu\.cn|\x6carkoffice\.com|\x6carksuite\.com))\b(?!\.)/i;
+const rawToken = /-----BEGIN [A-Z ]*PRIVATE\s+KEY-----|\bbearer\s+\S+|\b(?:sk-|ghp_|github_pat_)[a-z0-9_-]{8,}|\beyJ[a-z0-9_-]{6,}\.[a-z0-9_-]{6,}\.[a-z0-9_-]{6,}/i;
+const RAW_ASSET_KEY = /^(?:worktree|doc_id|target_path|repo_path)$/i;
 
 function digest(salt, value) {
   return createHash('sha256').update(salt).update('\0').update(value).digest('hex').slice(0, 32);
@@ -71,7 +71,7 @@ function controlledHit(value, policy) {
 
 function recovery() {
   const code = 'ASSET_RAW_IDENTIFIER_DENIED';
-  const hint = 'Remove paths, links and host names from text. Retry with repo_ref or doc_ref and relative file names.';
+  const hint = 'Remove host paths, links, host names and credentials from text. Retry with a registered asset_ref from list_assets and relative file names.';
   return {
     isError: true,
     content: [{ type: 'text', text: code }, { type: 'text', text: hint }],
@@ -80,122 +80,89 @@ function recovery() {
 }
 
 export function preflight(args, policy = loadPolicy()) {
-  if (args && typeof args === 'object' && Object.keys(args).some(key => /^(?:worktree|doc_id)$/i.test(key))) return recovery();
+  if (args && typeof args === 'object' && Object.keys(args).some(key => RAW_ASSET_KEY.test(key))) return recovery();
   const pending = [args];
   while (pending.length) {
     const value = pending.pop();
     if (value && typeof value === 'object') {
       for (const [key, item] of Object.entries(value)) pending.push(key, item);
     } else if (typeof value === 'string'
-      && (rawIdentifier.test(value) || enterpriseHost.test(value) || controlledHit(value, policy))) {
+      && (rawIdentifier.test(value) || enterpriseHost.test(value) || rawToken.test(value) || controlledHit(value, policy))) {
       return recovery();
     }
   }
 }
 
-// The root of a tree is spelled by omitting subpath. A peer that writes "",
-// ".", "./", or "/" means that same root, and a benign leading "./" on a
-// relative path means that same relative path; the boundary rule refuses a "."
-// path segment, so those spellings are canonicalised before the frame is
-// written rather than costing a round trip. A value carrying "..", an empty
-// segment, an interior "." segment, or a .git segment is returned untouched
-// so it still fails closed downstream.
-const ROOT_SPELLINGS = new Set(['', '.']);
-
-function canonicalRelative(value) {
-  let trimmed = value.trim();
-  if (trimmed === '/') return '';
-  trimmed = trimmed.replace(/\/+$/, '').replace(/\/\.$/, '');
-  while (trimmed.startsWith('./')) trimmed = trimmed.slice(2);
-  if (ROOT_SPELLINGS.has(trimmed)) return '';
-  const parts = trimmed.split('/');
-  if (parts.some(part => part === '' || part === '.' || part === '..' || part.toLowerCase() === '.git')) return value;
-  return trimmed;
-}
-
-export function canonicalizeRootPaths(args) {
-  if (!args || typeof args !== 'object' || Array.isArray(args)) return args;
-  if (typeof args.subpath === 'string') {
-    const canonical = canonicalRelative(args.subpath);
-    if (canonical === '') delete args.subpath;
-    else args.subpath = canonical;
-  }
-  if (typeof args.repo_ref === 'string') {
-    const slash = args.repo_ref.indexOf('/');
-    if (slash >= 0) {
-      const handle = args.repo_ref.slice(0, slash);
-      const canonical = canonicalRelative(args.repo_ref.slice(slash + 1));
-      args.repo_ref = canonical === '' ? handle : `${handle}/${canonical}`;
-    }
-  }
-  return args;
-}
-
 export function extractRegisteredRefs(tools) {
   if (!Array.isArray(tools)) return undefined;
-  let repoKnown = false;
-  let docKnown = false;
-  const repoRefs = new Set();
-  const docRefs = new Set();
+  let assetKnown = false;
+  const assetRefs = new Set();
   for (const tool of tools) {
-    const props = tool?.inputSchema?.properties;
-    if (!props || typeof props !== 'object') continue;
-    for (const [field, target, mark] of [
-      ['repo_ref', repoRefs, () => { repoKnown = true; }],
-      ['doc_ref', docRefs, () => { docKnown = true; }],
-    ]) {
-      const prop = props[field];
-      if (!prop || typeof prop !== 'object') continue;
-      if (Array.isArray(prop.enum)) {
-        mark();
-        for (const item of prop.enum) {
-          if (typeof item === 'string' && item) target.add(item);
-        }
-      } else if (prop.not && typeof prop.not === 'object') {
-        mark();
-      } else if (typeof prop.description === 'string') {
-        const prefix = `${field}s:`;
-        if (prop.description.startsWith(prefix)) {
-          mark();
-          const rest = prop.description.slice(prefix.length);
-          const stop = rest.indexOf('. ');
-          const list = (stop >= 0 ? rest.slice(0, stop) : rest).trim();
-          if (list) {
-            for (const entry of list.split(',')) {
-              const handle = entry.trim().split(/\s+/)[0];
-              if (handle) target.add(handle);
-            }
-          }
+    const prop = tool?.inputSchema?.properties?.asset_ref;
+    if (!prop || typeof prop !== 'object') continue;
+    if (Array.isArray(prop.enum)) {
+      assetKnown = true;
+      for (const item of prop.enum) {
+        if (typeof item === 'string' && item) assetRefs.add(item);
+      }
+    } else if (prop.not && typeof prop.not === 'object') {
+      assetKnown = true;
+    } else if (typeof prop.description === 'string' && prop.description.startsWith('asset_refs:')) {
+      assetKnown = true;
+      const rest = prop.description.slice('asset_refs:'.length);
+      const stop = rest.indexOf('. ');
+      const list = (stop >= 0 ? rest.slice(0, stop) : rest).trim();
+      if (list) {
+        for (const entry of list.split(',')) {
+          const handle = entry.trim().split(/\s+/)[0];
+          if (handle) assetRefs.add(handle);
         }
       }
     }
   }
-  if (!repoKnown && !docKnown) return undefined;
-  return {
-    repoRefs: repoKnown ? repoRefs : null,
-    docRefs: docKnown ? docRefs : null,
-  };
+  if (!assetKnown) return undefined;
+  return { assetRefs };
 }
 
-function unregisteredRefRecovery(field, allowedSet) {
-  const code = 'ASSET_REF_UNKNOWN';
-  const checkCode = field === 'doc_ref' ? 'CHECK_DOC_REF' : 'CHECK_REPO_REF';
-  const allowed = [...allowedSet].sort();
-  const allowedLabel = allowed.length ? allowed.join(', ') : 'none';
-  const hint = field === 'repo_ref'
-    ? `Use only a registered repo_ref handle from allowed (${allowedLabel}); never pass a guessed repo, directory, worktree, or package name. Put subdirectories and files in subpath or paths.`
-    : `Use only a registered doc_ref handle from allowed (${allowedLabel}) verbatim.`;
+function invalidModeRecovery() {
+  const code = 'INVALID_ARGUMENTS';
+  const allowed = [...ALLOWED_WORKER_MODES];
+  const hint = 'mode must be one of: research, doc, code.';
   return {
     isError: true,
     content: [
       { type: 'text', text: code },
-      { type: 'text', text: checkCode },
+      { type: 'text', text: 'CHECK_MODE' },
+      { type: 'text', text: 'NOT_IN_ENUM' },
+    ],
+    structuredContent: {
+      code,
+      error_code: code,
+      field: 'mode',
+      reason: 'NOT_IN_ENUM',
+      allowed,
+      recoverable: true,
+      hint,
+    },
+  };
+}
+
+function unregisteredRefRecovery(allowedSet) {
+  const code = 'ASSET_REF_UNKNOWN';
+  const allowed = [...allowedSet].sort();
+  const allowedLabel = allowed.length ? allowed.join(', ') : 'none';
+  const hint = `Use only a registered asset_ref handle from list_assets (${allowedLabel}) verbatim; never pass a guessed repo, directory, worktree, or document name.`;
+  return {
+    isError: true,
+    content: [
+      { type: 'text', text: code },
+      { type: 'text', text: 'CHECK_ASSET_REF' },
       { type: 'text', text: 'UNREGISTERED_REF' },
     ],
     structuredContent: {
       code,
       error_code: code,
-      field,
+      field: 'asset_ref',
       reason: 'UNREGISTERED_REF',
       allowed,
       recoverable: true,
@@ -204,19 +171,17 @@ function unregisteredRefRecovery(field, allowedSet) {
   };
 }
 
-export function preflightRegisteredRefs(args, registeredRefs) {
-  if (!registeredRefs || !args || typeof args !== 'object' || Array.isArray(args)) return undefined;
-  if (registeredRefs.repoRefs && Object.prototype.hasOwnProperty.call(args, 'repo_ref')) {
-    const value = args.repo_ref;
-    if (typeof value !== 'string') return unregisteredRefRecovery('repo_ref', registeredRefs.repoRefs);
-    const slash = value.indexOf('/');
-    const handle = slash >= 0 ? value.slice(0, slash) : value;
-    if (!registeredRefs.repoRefs.has(handle)) return unregisteredRefRecovery('repo_ref', registeredRefs.repoRefs);
+export function preflightRegisteredRefs(args, registeredRefs, toolName = 'l2_worker_run') {
+  if (toolName !== 'l2_worker_run' || !args || typeof args !== 'object' || Array.isArray(args)) return undefined;
+  if (Object.prototype.hasOwnProperty.call(args, 'mode')) {
+    if (typeof args.mode !== 'string' || !ALLOWED_WORKER_MODES.includes(args.mode.trim())) {
+      return invalidModeRecovery();
+    }
   }
-  if (registeredRefs.docRefs && Object.prototype.hasOwnProperty.call(args, 'doc_ref')) {
-    const value = args.doc_ref;
-    if (typeof value !== 'string' || value.includes('/') || !registeredRefs.docRefs.has(value)) {
-      return unregisteredRefRecovery('doc_ref', registeredRefs.docRefs);
+  if (registeredRefs?.assetRefs && Object.prototype.hasOwnProperty.call(args, 'asset_ref')) {
+    const value = args.asset_ref;
+    if (typeof value !== 'string' || value.includes('/') || !registeredRefs.assetRefs.has(value.trim())) {
+      return unregisteredRefRecovery(registeredRefs.assetRefs);
     }
   }
 }
@@ -224,8 +189,20 @@ export function preflightRegisteredRefs(args, registeredRefs) {
 export function filterRequest(line, policy = loadPolicy(), registeredRefs = undefined) {
   const request = JSON.parse(line);
   if (request?.method === 'tools/call') {
+    const name = request.params?.name;
+    if (typeof name === 'string' && !ALLOWED_L1_TOOLS.includes(name)) {
+      return {
+        jsonrpc: '2.0',
+        id: request.id ?? null,
+        error: {
+          code: -32001,
+          message: 'tier_method_forbidden: tool is not allowed on the L1 bridge',
+          data: { reason: 'tier_method_forbidden', tier: 'L1' },
+        },
+      };
+    }
     const result = preflight(request.params?.arguments, policy)
-      ?? preflightRegisteredRefs(request.params?.arguments, registeredRefs);
+      ?? preflightRegisteredRefs(request.params?.arguments, registeredRefs, name);
     if (result) return { jsonrpc: '2.0', id: request.id ?? null, result };
   }
 }
@@ -338,7 +315,7 @@ class Connection {
   }
 }
 
-/** Verifies the server identity and the exact L1 tool inventory. */
+/** Verifies the server identity and the exact 2-tool L1 inventory. */
 async function handshake(connection, initialize = CLIENT_INFO) {
   const hello = await connection.request('initialize', initialize, HANDSHAKE_TIMEOUT_MS);
   if (hello.serverInfo?.name !== 'persona-asset-kernel') throw Error('Unexpected MCP server');
@@ -395,15 +372,15 @@ export class KernelClient {
   }
 
   async call(name, args, signal) {
+    if (!ALLOWED_L1_TOOLS.includes(name)) {
+      throw new KernelRpcError({ code: -32001, message: 'tier_method_forbidden: tool is not allowed on the L1 bridge' });
+    }
     const denied = preflight(args, this.policy);
     if (denied) return denied;
-    const prepared = args && typeof args === 'object' && !Array.isArray(args)
-      ? canonicalizeRootPaths({ ...args })
-      : args;
     const connection = await this.connect();
-    const badRef = preflightRegisteredRefs(prepared, this.registeredRefs);
+    const badRef = preflightRegisteredRefs(args, this.registeredRefs, name);
     if (badRef) return badRef;
-    return connection.request('tools/call', { name, arguments: prepared }, this.timeoutMs, signal);
+    return connection.request('tools/call', { name, arguments: args }, this.timeoutMs, signal);
   }
 
   close() {
@@ -425,10 +402,11 @@ export async function inspectKernel(path = defaultSocket(), call, options = {}) 
 }
 
 /**
- * stdio <-> l1.sock bridge. Client lines are preflighted, empty lines are
- * skipped, both directions honour backpressure, and a lost kernel connection
- * fails in-flight requests, then reconnects and replays the client's
- * initialize. When the kernel stays away the bridge exits 69.
+ * stdio <-> l1.sock bridge. Client lines are preflighted against the exact
+ * 2-tool allowlist, raw identifiers, mode, and registered asset_ref handles;
+ * empty lines are skipped; both directions honour backpressure; and a lost
+ * kernel connection fails in-flight requests, then reconnects and replays the
+ * client's initialize. When the kernel stays away the bridge exits 69.
  */
 export async function runBridge({ socket = defaultSocket(), policy = loadPolicy(), input = process.stdin, output = process.stdout, exit = code => process.exit(code), log = message => process.stderr.write(message + '\n') } = {}) {
   const fail = message => {
@@ -483,8 +461,6 @@ export async function runBridge({ socket = defaultSocket(), policy = loadPolicy(
       const candidate = new Connection(socket, { onMessage: deliver, onClose: () => lost(candidate) });
       try {
         await candidate.open();
-        // A replacement connection replays the client's own initialize and
-        // re-verifies the server before queued traffic resumes.
         if (initialize) {
           const { tools } = await handshake(candidate, initialize);
           const refreshed = extractRegisteredRefs(tools);
@@ -537,7 +513,6 @@ export async function runBridge({ socket = defaultSocket(), policy = loadPolicy(
         continue;
       }
       if (message.method === 'initialize') initialize = message.params;
-      if (message.method === 'tools/call') canonicalizeRootPaths(message.params?.arguments);
       if (message.method && message.id !== undefined) pending.add(message.id);
       forward(JSON.stringify(message));
     }
@@ -549,7 +524,7 @@ export async function runBridge({ socket = defaultSocket(), policy = loadPolicy(
   });
 }
 
-/** Pi extension entry: registers the L1 tools over one persistent client. */
+/** Pi extension entry: registers the 2 L1 Sidecar tools over one persistent client. */
 export default async function register(pi) {
   const client = new KernelClient();
   await client.connect();

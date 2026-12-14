@@ -202,7 +202,7 @@ func TestWorkerCodeModeHarvestsAllowedScopeAndRewritesRedactionWith8192(t *testi
 	cfg.Domains.ControlledPaths = []string{filepath.Dir(dir)}
 	cfg.Sidecar.RewriteMaxTokens = 8192
 	cfg.Sidecar.MaxRedactionRetries = 2
-	repoK := repokernel.New(cfg, nil, nil)
+	repoK := repokernel.New(cfg, nil)
 
 	rewriter := &stubLLM{
 		fn: func(req llm.CompletionRequest) (llm.CompletionResponse, error) {

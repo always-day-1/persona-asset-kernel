@@ -310,7 +310,7 @@ func extractJSONObject(raw string) (map[string]any, error) {
 	return nil, errors.New("failed to parse json object")
 }
 
-// llmSessionExecutor is the default LLM-backed executor for mcp-serve --sidecar.
+// llmSessionExecutor is the default LLM-backed executor for mcp-serve.
 type llmSessionExecutor struct {
 	llm llm.Client
 }

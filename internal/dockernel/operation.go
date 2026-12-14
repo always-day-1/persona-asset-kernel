@@ -12,8 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/always-day-1/persona-asset-kernel/internal/packet"
 )
 
 const (
@@ -205,7 +203,7 @@ func (k *Kernel) checkedPreflight(ctx context.Context, docID, revision string, t
 	return nil
 }
 
-func (k *Kernel) executeWrites(ctx context.Context, taskID, docID string, base docBaseline, steps []writeStep, units []string, contract *packet.Compiled) writeOutcome {
+func (k *Kernel) executeWrites(ctx context.Context, taskID, docID string, base docBaseline, steps []writeStep, units []string) writeOutcome {
 	op := operation{
 		TaskID: taskID, DocID: docID, Revision: base.revision, Before: base.pinned,
 		Outline: base.outline, Protected: base.protected, Steps: steps,
@@ -291,7 +289,7 @@ func (k *Kernel) executeWrites(ctx context.Context, taskID, docID string, base d
 				out.codes = []string{errBaseChanged.Error()}
 				break
 			}
-			interim := k.readBack(ctx, docID, out.revision, base, out.patched, units, &packet.Compiled{})
+			interim := k.readBack(ctx, docID, out.revision, base, out.patched, units)
 			if len(interim.codes) != 0 || !matchesProposal(interim.committed[step.SectionID], step.ExpectedContent) {
 				out.codes = []string{"DOC_READBACK_FAILED"}
 				break
@@ -302,7 +300,7 @@ func (k *Kernel) executeWrites(ctx context.Context, taskID, docID string, base d
 	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 60*time.Second)
 	defer cancel()
 	before, beforeErr := k.provider.Meta(readCtx, docID)
-	rb := k.readBack(readCtx, docID, before.Revision, base, out.patched, units, contract)
+	rb := k.readBack(readCtx, docID, before.Revision, base, out.patched, units)
 	after, afterErr := k.provider.Meta(readCtx, docID)
 	if beforeErr != nil || afterErr != nil || checkRevision(before, docID, out.revision) != nil ||
 		checkRevision(after, docID, out.revision) != nil {

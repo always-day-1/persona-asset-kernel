@@ -22,43 +22,14 @@ import {
   withL1Instructions,
 } from './index.mjs';
 import register, {
-  ALLOWED_L1_TOOLS, DEFAULT_CALL_TIMEOUT_MS, EXIT_KERNEL_UNAVAILABLE, KernelClient, filterRequest, inspectKernel,
-  canonicalizeRootPaths, extractRegisteredRefs, loadPolicy, preflight, preflightPolicy, preflightRegisteredRefs,
+  ALLOWED_L1_TOOLS, ALLOWED_WORKER_MODES, DEFAULT_CALL_TIMEOUT_MS, EXIT_KERNEL_UNAVAILABLE, KernelClient, filterRequest, inspectKernel,
+  extractRegisteredRefs, loadPolicy, preflight, preflightPolicy, preflightRegisteredRefs,
 } from './mcp.mjs';
-
-test('root paths are canonicalised and traversal is left to fail closed', () => {
-  // A peer that spells the root as "", "." or "./" means the tree root, which
-  // is spelled by omitting subpath. Canonicalising costs nothing and keeps a
-  // legitimate root listing off the boundary rule for a "." path segment.
-  for (const subpath of ['', '.', './', '/', ' . ']) {
-    const args = canonicalizeRootPaths({ repo_ref: 'r0', subpath });
-    assert.equal('subpath' in args, false, `root spelled ${JSON.stringify(subpath)} still carries subpath`);
-  }
-  assert.deepEqual(canonicalizeRootPaths({ repo_ref: 'r0', subpath: 'src/' }), { repo_ref: 'r0', subpath: 'src' });
-  assert.deepEqual(canonicalizeRootPaths({ repo_ref: 'r0', subpath: './src/' }), { repo_ref: 'r0', subpath: 'src' });
-  assert.deepEqual(canonicalizeRootPaths({ repo_ref: 'r0', subpath: './internal/pkg' }), { repo_ref: 'r0', subpath: 'internal/pkg' });
-  assert.deepEqual(canonicalizeRootPaths({ repo_ref: 'r0', subpath: 'src/.' }), { repo_ref: 'r0', subpath: 'src' });
-  assert.deepEqual(canonicalizeRootPaths({ repo_ref: 'r0/' }), { repo_ref: 'r0' });
-  assert.deepEqual(canonicalizeRootPaths({ repo_ref: 'r0/.' }), { repo_ref: 'r0' });
-  assert.deepEqual(canonicalizeRootPaths({ repo_ref: 'r0/./src/' }), { repo_ref: 'r0/src' });
-  assert.deepEqual(canonicalizeRootPaths({ repo_ref: 'r0/src/' }), { repo_ref: 'r0/src' });
-  // Everything that is not a root spelling is handed on exactly as written, so
-  // the kernel and the boundary rule still refuse it.
-  for (const subpath of ['..', '../x', 'src/../..', '.git', 'src/.git', '/etc/passwd', 'a//b']) {
-    assert.deepEqual(canonicalizeRootPaths({ repo_ref: 'r0', subpath }), { repo_ref: 'r0', subpath }, subpath);
-  }
-  assert.deepEqual(canonicalizeRootPaths({ repo_ref: 'r0/..' }), { repo_ref: 'r0/..' });
-  assert.deepEqual(canonicalizeRootPaths({ repo_ref: 'r0/.git' }), { repo_ref: 'r0/.git' });
-  assert.deepEqual(canonicalizeRootPaths({ repo_ref: 'r0/.github/workflows' }), { repo_ref: 'r0/.github/workflows' });
-});
 
 const here = dirname(fileURLToPath(import.meta.url));
 const bridgePath = join(here, 'mcp.mjs');
 const node = realpathSync(process.execPath);
-const EXPECTED_L1_TOOLS = [
-  'assertion_register', 'doc_exec_packet', 'doc_meta', 'doc_outline', 'repo_bundle_close',
-  'repo_exec_packet', 'repo_outline', 'repo_review_packet', 'repo_tree', 'repo_verify_gate',
-];
+const EXPECTED_L1_TOOLS = ['l2_worker_run', 'list_assets'];
 const cases = JSON.parse(readFileSync(join(here, 'preflight-cases.json'), 'utf8'));
 
 function findBwrap() {
@@ -88,13 +59,14 @@ function startKernel(path, { serverName = 'persona-asset-kernel', tools = EXPECT
         const send = message => conn.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, ...message }) + '\n');
         if (req.method === 'initialize') {
           state.initialize.push(req.params);
-          send({ result: { protocolVersion: '2024-11-05', serverInfo: { name: serverName, version: '0.2.0' } } });
+          send({ result: { protocolVersion: '2024-11-05', serverInfo: { name: serverName, version: '0.3.0' } } });
         } else if (req.method === 'tools/list') {
           send({ result: { tools: tools.map(name => ({ name, description: name, inputSchema: { type: 'object' } })) } });
         } else if (req.method === 'tools/call') {
           state.calls.push(req.params);
-          if (req.params.name === 'repo_tree') send({ error: { code: -32003, message: 'CONTROL_PLANE_LEAK_BLOCKED' } });
-          else if (req.params.name === 'doc_meta') {
+          if (req.params.arguments?.simulate_leak) {
+            send({ error: { code: -32003, message: 'CONTROL_PLANE_LEAK_BLOCKED' } });
+          } else if (req.params.arguments?.asset_ref === 'missing') {
             send({ result: { isError: true, content: [{ type: 'text', text: 'ASSET_REF_UNKNOWN' }], structuredContent: { error_code: 'ASSET_REF_UNKNOWN' } } });
           } else if (req.params.arguments?.hold) {
             // never answers: lets a test cut the connection mid-call
@@ -170,9 +142,10 @@ function startBridge(args) {
 
 const initialize = { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'cli-under-test', version: '1' } } };
 
-test('module exports expose the sorted 10-tool L1 allowlist and a 660 s default', () => {
+test('module exports expose the sorted 2-tool L1 allowlist and a 660 s default', () => {
   assert.deepEqual([...ALLOWED_L1_TOOLS], EXPECTED_L1_TOOLS);
   assert.ok(Object.isFrozen(ALLOWED_L1_TOOLS));
+  assert.deepEqual([...ALLOWED_WORKER_MODES], ['code', 'doc', 'research']);
   assert.ok(DEFAULT_CALL_TIMEOUT_MS >= 660_000);
   assert.equal(existsSync(join(here, 'launch.mjs')), false);
   const source = readFileSync(join(here, 'index.mjs'), 'utf8');
@@ -182,27 +155,47 @@ test('module exports expose the sorted 10-tool L1 allowlist and a 660 s default'
 });
 
 test('both L1 entry points accept prose, routes and dotted file names', () => {
-  for (const intent of cases.allow) {
-    const params = { name: 'doc_exec_packet', arguments: { doc_ref: 'draft', intent } };
-    assert.equal(preflight(params.arguments, undefined), undefined, intent);
-    assert.equal(filterRequest(JSON.stringify({ method: 'tools/call', id: 1, params }), undefined), undefined, intent);
+  for (const brief of cases.allow) {
+    const params = { name: 'l2_worker_run', arguments: { mode: 'research', asset_ref: 'demo', task_brief: brief } };
+    assert.equal(preflight(params.arguments, undefined), undefined, brief);
+    assert.equal(filterRequest(JSON.stringify({ method: 'tools/call', id: 1, params }), undefined), undefined, brief);
   }
 });
 
-test('both L1 entry points refuse nested raw identifiers before socket access', async () => {
-  for (const key of ['worktree', 'Doc_ID']) {
-    const result = await inspectKernel('/missing', { name: 'doc_meta', arguments: { [key]: 'opaque' } });
+test('both L1 entry points refuse nested raw identifiers and credentials before socket access', async () => {
+  for (const key of ['worktree', 'Doc_ID', 'target_path', 'repo_path']) {
+    const result = await inspectKernel('/missing', { name: 'l2_worker_run', arguments: { [key]: 'opaque' } });
     assert.equal(result.structuredContent.code, 'ASSET_RAW_IDENTIFIER_DENIED');
   }
-  for (const value of cases.deny) {
-    const params = { name: 'doc_exec_packet', arguments: { doc_ref: 'draft', intent: 'edit', nested: [value] } };
+  const extraDeny = [
+    'auth ' + 'Bearer ' + 'sampletok123',
+    'key ' + 'sk-' + 'testtoken1234',
+    '-----BEGIN RSA ' + 'PRIVATE ' + 'KEY-----',
+  ];
+  for (const value of [...cases.deny, ...extraDeny]) {
+    const params = { name: 'l2_worker_run', arguments: { mode: 'doc', asset_ref: 'draft', task_brief: 'edit', focus_questions: [value] } };
     const result = await inspectKernel('/missing', params);
     assert.equal(result.structuredContent.code, 'ASSET_RAW_IDENTIFIER_DENIED', value);
     assert.equal(result.structuredContent.recoverable, true);
-    assert.match(result.structuredContent.hint, /repo_ref.*doc_ref/);
+    assert.match(result.structuredContent.hint, /asset_ref.*list_assets/);
     assert.ok(!JSON.stringify(result).includes(value));
     assert.deepEqual(filterRequest(JSON.stringify({ method: 'tools/call', id: 2, params }), undefined), { jsonrpc: '2.0', id: 2, result });
   }
+});
+
+test('retired legacy tools are blocked locally by filterRequest and KernelClient', async () => {
+  const blocked = filterRequest(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 9,
+    method: 'tools/call',
+    params: { name: 'repo_tree', arguments: { repo_ref: 'demo' } },
+  }), undefined);
+  assert.equal(blocked.error.code, -32001);
+  assert.equal(blocked.error.data.reason, 'tier_method_forbidden');
+  await assert.rejects(
+    inspectKernel('/missing', { name: 'repo_exec_packet', arguments: {} }),
+    err => err.code === -32001,
+  );
 });
 
 test('configured controlled domains and secrets are refused from salted digests only', () => {
@@ -211,10 +204,10 @@ test('configured controlled domains and secrets are refused from salted digests 
   assert.ok(!/controlled|toksecret/i.test(decoded), 'plain text must not reach the sandbox');
   const policy = loadPolicy(token);
   for (const unsafe of ['see docs.controlled.example/page', '查看DOCS.CONTROLLED.EXAMPLE', 'id=toksecretabc123', '文档tokSecretABC123']) {
-    assert.equal(preflight({ repo_ref: 'demo', intent: unsafe }, policy)?.structuredContent.code, 'ASSET_RAW_IDENTIFIER_DENIED', unsafe);
+    assert.equal(preflight({ mode: 'research', asset_ref: 'demo', task_brief: unsafe }, policy)?.structuredContent.code, 'ASSET_RAW_IDENTIFIER_DENIED', unsafe);
   }
-  assert.equal(preflight({ repo_ref: 'demo', intent: 'abc is too short to be a secret' }, policy), undefined);
-  assert.equal(preflight({ repo_ref: 'demo', intent: 'controlled example docs' }, policy), undefined);
+  assert.equal(preflight({ mode: 'research', asset_ref: 'demo', task_brief: 'abc is too short to be a secret' }, policy), undefined);
+  assert.equal(preflight({ mode: 'research', asset_ref: 'demo', task_brief: 'controlled example docs' }, policy), undefined);
 });
 
 test('KernelClient reuses one connection, passes isError and RPC codes, and reconnects after a restart', async t => {
@@ -224,22 +217,25 @@ test('KernelClient reuses one connection, passes isError and RPC codes, and reco
   const client = new KernelClient(socket, { policy: undefined, idleUnref: false });
   t.after(() => client.close());
   for (let index = 0; index < 3; index++) {
-    assert.equal((await client.call('repo_outline', { repo_ref: 'demo' })).isError, false);
+    assert.equal((await client.call('list_assets', {})).isError, false);
   }
   assert.equal(kernel.connections, 1, 'Pi calls must share one handshake');
-  const failed = await client.call('doc_meta', { doc_ref: 'missing' });
+  const failed = await client.call('l2_worker_run', { mode: 'research', asset_ref: 'missing', task_brief: 'check' });
   assert.equal(failed.isError, true);
   assert.equal(failed.structuredContent.error_code, 'ASSET_REF_UNKNOWN');
-  await assert.rejects(client.call('repo_tree', { repo_ref: 'demo' }), err => err.code === -32003 && /CONTROL_PLANE_LEAK_BLOCKED/.test(err.message));
+  await assert.rejects(
+    client.call('l2_worker_run', { mode: 'research', asset_ref: 'demo', task_brief: 'leak', simulate_leak: true }),
+    err => err.code === -32003 && /CONTROL_PLANE_LEAK_BLOCKED/.test(err.message),
+  );
 
-  const held = client.call('repo_exec_packet', { repo_ref: 'demo', hold: true });
+  const held = client.call('l2_worker_run', { mode: 'code', asset_ref: 'demo', task_brief: 'hold', hold: true });
   await new Promise(resolve => setTimeout(resolve, 100));
   await kernel.close();
   await assert.rejects(held, /KERNEL_CONNECTION_LOST/);
   rmSync(socket, { force: true });
   kernel = await startKernel(socket);
   t.after(() => kernel.close());
-  assert.equal((await client.call('repo_outline', { repo_ref: 'demo' })).isError, false);
+  assert.equal((await client.call('list_assets', {})).isError, false);
   assert.equal(client.connections, 2);
 });
 
@@ -254,7 +250,7 @@ test('KernelClient refuses unsafe sockets, foreign servers and tool drift', asyn
   }
 });
 
-test('Pi extension registers L1 tools over one persistent connection and keeps isError', async t => {
+test('Pi extension registers 2 L1 tools over one persistent connection and keeps isError', async t => {
   const { dir, socket } = fixture();
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const kernel = await startKernel(socket);
@@ -265,15 +261,18 @@ test('Pi extension registers L1 tools over one persistent connection and keeps i
   const tools = new Map();
   await register({ registerTool: tool => tools.set(tool.name, tool) });
   assert.deepEqual([...tools.keys()].sort(), EXPECTED_L1_TOOLS);
-  const ok = await tools.get('repo_outline').execute('call-1', { repo_ref: 'demo' });
+  const ok = await tools.get('list_assets').execute('call-1', {});
   assert.equal(ok.isError, false);
-  const failed = await tools.get('doc_meta').execute('call-2', { doc_ref: 'missing' });
+  const failed = await tools.get('l2_worker_run').execute('call-2', { mode: 'research', asset_ref: 'missing', task_brief: 'check' });
   assert.equal(failed.isError, true);
   assert.deepEqual(failed.details, { error_code: 'ASSET_REF_UNKNOWN' });
-  const denied = await tools.get('doc_outline').execute('call-3', { doc_ref: 'a', intent: '查看/data00/x' });
+  const denied = await tools.get('l2_worker_run').execute('call-3', { mode: 'doc', asset_ref: 'a', task_brief: '查看/data00/x' });
   assert.equal(denied.isError, true);
   assert.equal(denied.details.code, 'ASSET_RAW_IDENTIFIER_DENIED');
-  await assert.rejects(tools.get('repo_tree').execute('call-4', { repo_ref: 'demo' }), err => err.code === -32003);
+  await assert.rejects(
+    tools.get('l2_worker_run').execute('call-4', { mode: 'research', asset_ref: 'demo', task_brief: 'leak', simulate_leak: true }),
+    err => err.code === -32003,
+  );
   assert.equal(kernel.connections, 1);
 });
 
@@ -290,22 +289,22 @@ test('stdio bridge skips blank lines, preflights, replays initialize after a res
   bridge.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
   bridge.send('{not json');
   assert.equal((await bridge.next(m => m.error?.code === -32700)).id, null);
-  bridge.send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'repo_outline', arguments: { repo_ref: 'demo', intent: '查看/data00/work' } } });
+  bridge.send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'l2_worker_run', arguments: { mode: 'research', asset_ref: 'demo', task_brief: '查看/data00/work' } } });
   assert.equal((await bridge.next(m => m.id === 2)).result.structuredContent.code, 'ASSET_RAW_IDENTIFIER_DENIED');
-  bridge.send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'repo_outline', arguments: { repo_ref: 'demo', intent: 'open docs.controlled.example' } } });
+  bridge.send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'l2_worker_run', arguments: { mode: 'research', asset_ref: 'demo', task_brief: 'open docs.controlled.example' } } });
   assert.equal((await bridge.next(m => m.id === 3)).result.structuredContent.code, 'ASSET_RAW_IDENTIFIER_DENIED');
-  bridge.send({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'repo_outline', arguments: { repo_ref: 'demo' } } });
+  bridge.send({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'list_assets', arguments: {} } });
   assert.equal((await bridge.next(m => m.id === 4)).result.isError, false);
   assert.equal(bridge.lines.length, 0, 'blank lines must not produce replies');
   assert.equal(kernel.calls.length, 1, 'refused calls never reach the kernel');
 
-  bridge.send({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'repo_exec_packet', arguments: { repo_ref: 'demo', hold: true } } });
+  bridge.send({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'l2_worker_run', arguments: { mode: 'code', asset_ref: 'demo', task_brief: 'hold', hold: true } } });
   await new Promise(resolve => setTimeout(resolve, 200));
   await kernel.close();
   assert.equal((await bridge.next(m => m.id === 5)).error.message, 'KERNEL_CONNECTION_LOST');
   rmSync(socket, { force: true });
   kernel = await startKernel(socket);
-  bridge.send({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'repo_outline', arguments: { repo_ref: 'demo' } } });
+  bridge.send({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'list_assets', arguments: {} } });
   assert.equal((await bridge.next(m => m.id === 6)).result.isError, false);
   assert.equal(kernel.initialize[0].clientInfo.name, 'cli-under-test', 'reconnect replays the client initialize');
 
@@ -408,7 +407,6 @@ async function sandboxFixture(t) {
   return { dir, socket, l2, kernel, inner, home, controlled: join(dir, 'controlled'), repo, creds, work, configPath };
 }
 
-
 test('beforeAgentSpawn fails closed on unsupported, remote, controlled-cwd and unsafe-socket launches', { skip: !bwrap && 'bwrap not installed' }, async t => {
   const f = await sandboxFixture(t);
   const launch = { cliId: 'codex', bin: '/bin/true', args: [], cwd: f.work, env: { HOME: f.home }, backendType: 'pty' };
@@ -427,7 +425,7 @@ test('beforeAgentSpawn fails closed on unsupported, remote, controlled-cwd and u
   for (const banned of ['--unshare-all', '--clearenv', '--unshare-net', '--setting-sources', '--new-session']) assert.ok(!plan.args.includes(banned), banned);
 });
 
-test('real bwrap: controlled assets are hidden, everything else stays reachable and the L1 bridge round-trips', { skip: !bwrap && 'bwrap not installed' }, async t => {
+test('real bwrap: controlled assets are hidden, everything else stays reachable and the 2-tool L1 bridge round-trips', { skip: !bwrap && 'bwrap not installed' }, async t => {
   const f = await sandboxFixture(t);
   const loopback = createServer(conn => conn.end('loopback-ok'));
   await new Promise(resolve => loopback.listen(0, '127.0.0.1', resolve));
@@ -476,11 +474,11 @@ const call = (id, method, params) => bridge.stdin.write(JSON.stringify({ jsonrpc
 call(1, 'initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'probe', version: '1' } });
 bridge.stdin.write('\\n');
 call(2, 'tools/list', {});
-call(3, 'tools/call', { name: 'repo_outline', arguments: { repo_ref: 'demo', paths: ['pkg/main.go'] } });
-call(4, 'tools/call', { name: 'repo_outline', arguments: { repo_ref: 'demo', intent: '查看/data00/work' } });
-call(5, 'tools/call', { name: 'doc_outline', arguments: { doc_ref: 'spec', intent: 'see docs.controlled.example' } });
-call(6, 'tools/call', { name: 'doc_outline', arguments: { doc_ref: 'spec', intent: 'token rawDocToken42' } });
-for (let waited = 0; replies.size < 5 && waited < 100; waited++) await new Promise(r => setTimeout(r, 100));
+call(3, 'tools/call', { name: 'l2_worker_run', arguments: { mode: 'research', asset_ref: 'demo', task_brief: 'inspect pkg/main.go' } });
+call(4, 'tools/call', { name: 'l2_worker_run', arguments: { mode: 'research', asset_ref: 'demo', task_brief: '查看/data00/work' } });
+call(5, 'tools/call', { name: 'l2_worker_run', arguments: { mode: 'doc', asset_ref: 'spec', task_brief: 'see docs.controlled.example' } });
+call(6, 'tools/call', { name: 'l2_worker_run', arguments: { mode: 'doc', asset_ref: 'spec', task_brief: 'token rawDocToken42' } });
+for (let waited = 0; replies.size < 6 && waited < 100; waited++) await new Promise(r => setTimeout(r, 100));
 bridge.stdin.end();
 out.mcp = Object.fromEntries(replies);
 out.bridgeExit = await new Promise(resolve => bridge.once('exit', resolve));
@@ -501,7 +499,6 @@ process.stdout.write(JSON.stringify(out));
     },
     backendType: 'tmux',
   }, { configPath: f.configPath });
-  // Spawned asynchronously: this event loop also hosts the mock kernel.
   const child = spawn(plan.bin, plan.args, { cwd: plan.cwd, env: plan.env });
   let stdout = '';
   let stderr = '';
@@ -567,7 +564,6 @@ test('detectHostConflicts catches built-in sandbox conflicts across .env, env, b
   const botmuxHome = join(dir, '.botmux');
   mkdirSync(botmuxHome, { recursive: true });
 
-  // Clean baseline: inactive .env + off bots + empty config
   writeFileSync(join(botmuxHome, '.env'), '# comment\nBOTMUX_SANDBOX=0\nOTHER=1\n');
   writeFileSync(join(botmuxHome, 'bots.json'), JSON.stringify([
     { name: 'Clean Bot', larkAppId: 'app_clean', sandbox: 'off', readIsolation: false },
@@ -575,13 +571,11 @@ test('detectHostConflicts catches built-in sandbox conflicts across .env, env, b
   writeFileSync(join(botmuxHome, 'config.json'), JSON.stringify({ sandbox: 'off', readIsolation: false }));
   assert.deepEqual(detectHostConflicts({ home: dir, botmuxHome, env: { HOME: dir } }), []);
 
-  // Inactive false/empty env values stay clean
   for (const inactive of ['', '0', 'false']) {
     writeFileSync(join(botmuxHome, '.env'), `export BOTMUX_SANDBOX=${JSON.stringify(inactive)}\n`);
     assert.deepEqual(detectHostConflicts({ home: dir, botmuxHome, env: { HOME: dir, BOTMUX_SANDBOX: inactive } }), [], `inactive=${inactive}`);
   }
 
-  // Active conflicts across .env, runtime env, bots.json (sandbox + readIsolation), and config.json
   writeFileSync(join(botmuxHome, '.env'), 'export BOTMUX_SANDBOX=scratch # enabled\n');
   writeFileSync(join(botmuxHome, 'bots.json'), JSON.stringify([
     { name: 'Clean Bot', larkAppId: 'app_clean', sandbox: 'off' },
@@ -602,12 +596,10 @@ test('detectHostConflicts catches built-in sandbox conflicts across .env, env, b
   assert.equal(alphaConflict.file, join(botmuxHome, 'bots.json'));
   assert.match(alphaConflict.remediation, /"sandbox": "off"/);
 
-  // Scoped to a clean bot still flags host-wide .env and config.json conflicts, not sibling bots
   const scopedClean = detectHostConflicts({ home: dir, botmuxHome, env: { HOME: dir }, botAppId: 'app_clean' });
   assert.ok(scopedClean.every(c => c.bot === undefined));
   assert.equal(scopedClean.length, 3);
 
-  // Malformed bots.json fails closed
   writeFileSync(join(botmuxHome, '.env'), '');
   writeFileSync(join(botmuxHome, 'config.json'), '{}');
   writeFileSync(join(botmuxHome, 'bots.json'), '{not-json');
@@ -624,13 +616,11 @@ test('detectHostConflicts catches credential-only isolation conflicts (device.js
   mkdirSync(join(botmuxHome, 'device-auth'), { recursive: true });
   mkdirSync(join(altRoot, 'sessions'), { recursive: true });
 
-  // Empty protectedMcpPolicy is clean
   writeFileSync(join(botmuxHome, 'bots.json'), JSON.stringify([
     { name: 'Empty Policy Bot', larkAppId: 'app_empty', protectedMcpPolicy: { capabilities: [], protectedHomePaths: [], redactEnv: [] } },
   ]));
   assert.deepEqual(detectHostConflicts({ home: dir, botmuxHome, env: { HOME: dir } }), []);
 
-  // Broken symlink at device-auth/device.json still fails closed (no-follow lstat)
   symlinkSync(join(dir, 'nonexistent-target'), join(botmuxHome, 'device-auth', 'device.json'));
   writeFileSync(join(botmuxHome, 'device.json'), '{}');
   writeFileSync(join(botmuxHome, '.device-credential-isolation'), '1\n');
@@ -690,7 +680,6 @@ test('controlled_env_keys rejects required BotMux PR #5143 channel, lifecycle an
       new RegExp(`controlled_env_keys must not remove.*${key}`),
     );
   }
-  // Leveled entry inactive under enforce_levels does not trip; active one does.
   const ok = loadConfig(writeConfig(dir, {
     ...base,
     enforce_levels: ['L4'],
@@ -728,7 +717,6 @@ test('beforeAgentSpawn enforces host conflicts, preserves BotMux channel keys an
     backendType: 'pty',
   };
 
-  // Clean bot launches and keeps all BotMux channel keys + PR #5143 plain-object clean env
   const plan = await beforeAgentSpawn(baseLaunch, { configPath: f.configPath });
   assert.equal(Object.getPrototypeOf(plan.env), Object.prototype);
   assert.equal(plan.env.BOTMUX_PI_INITIAL_PROMPT_FILE, '/tmp/pi-initial.md');
@@ -741,17 +729,14 @@ test('beforeAgentSpawn enforces host conflicts, preserves BotMux channel keys an
   assert.equal('NUL_VAL' in plan.env, false);
   assert.ok(!plan.args.includes('BOTMUX_PI_INITIAL_PROMPT_FILE'), 'must not --unsetenv required channel key');
 
-  // NUL in launch args/bin/cwd is refused up front
   await assert.rejects(beforeAgentSpawn({ ...baseLaunch, args: ['ok', 'bad\0arg'] }, { configPath: f.configPath }), /Invalid launch arguments/);
   await assert.rejects(beforeAgentSpawn({ ...baseLaunch, bin: '/bin/tr\0ue' }, { configPath: f.configPath }), /Invalid launch arguments/);
 
-  // Launching Beta (sandbox: oncall) fails closed with conflict details
   await assert.rejects(
     beforeAgentSpawn({ ...baseLaunch, env: { ...baseLaunch.env, BOTMUX_LARK_APP_ID: 'app_beta' } }, { configPath: f.configPath }),
     /Beta \(app_beta\).*oncall/s,
   );
 
-  // Adding device-auth/device.json blocks even clean Alpha
   mkdirSync(join(botmuxHome, 'device-auth'), { recursive: true });
   writeFileSync(join(botmuxHome, 'device-auth', 'device.json'), '{}');
   await assert.rejects(
@@ -770,7 +755,6 @@ test('PR #5143 snapshot binding: plugin runs from content-addressed snapshot fil
   chmodSync(snapEntry, 0o600);
   chmodSync(join(snapDir, 'mcp.mjs'), 0o600);
 
-  // Note: index.mjs does NOT exist in snapDir; only the snapshot entry does.
   const mod = await import(pathToFileURL(snapEntry).href);
   const plan = await mod.beforeAgentSpawn(
     { cliId: 'codex', bin: '/bin/true', args: [], cwd: f.work, env: { HOME: f.home }, backendType: 'pty' },
@@ -778,7 +762,6 @@ test('PR #5143 snapshot binding: plugin runs from content-addressed snapshot fil
   );
   assert.equal(plan.bin, bwrap);
 
-  // Snapshot directory writability guard
   assert.equal(checkSnapshotDirectory(snapDir), snapDir);
   try {
     chmodSync(snapDir, 0o500);
@@ -790,8 +773,7 @@ test('PR #5143 snapshot binding: plugin runs from content-addressed snapshot fil
   }
 });
 
-test('L1 path guidance injects cleanly for claude-code and pi without clobbering BotMux prompts or codex/antigravity', { skip: !bwrap && 'bwrap not installed' }, async t => {
-  // Unit-level withL1Instructions checks
+test('L1 Sidecar guidance injects cleanly for claude-code and pi without clobbering BotMux prompts or codex/antigravity', { skip: !bwrap && 'bwrap not installed' }, async t => {
   const merged = withL1Instructions(
     'claude-code',
     ['--dangerously-skip-permissions', '--append-system-prompt', 'botmux routing', '--', '--append-system-prompt', 'user text'],
@@ -812,8 +794,6 @@ test('L1 path guidance injects cleanly for claude-code and pi without clobbering
     assert.deepEqual(withL1Instructions(untouched, orig, DEFAULT_L1_PATH_GUIDANCE), orig, untouched);
   }
 
-  // End-to-end beforeAgentSpawn: l1_path_guidance defaults to true across all CLIs,
-  // and can be opted out explicitly with l1_path_guidance: false.
   const f = await sandboxFixture(t);
   const guidanceConfig = writeConfig(f.dir, {
     socket: f.socket, bwrap, node,
@@ -828,7 +808,7 @@ test('L1 path guidance injects cleanly for claude-code and pi without clobbering
   const cliArgs = claudePlan.args.slice(sepIdx + 2);
   const promptIdx = cliArgs.indexOf('--append-system-prompt');
   assert.ok(promptIdx >= 0);
-  assert.match(cliArgs[promptIdx + 1], /^botmux base\n\nAsset Kernel L1 Path Rules:/);
+  assert.match(cliArgs[promptIdx + 1], /^botmux base\n\nAsset Kernel Lightweight Sidecar Rules:/);
   assert.equal('ASSET_KERNEL_L1_INSTRUCTIONS' in claudePlan.env, false);
 
   for (const envCli of ['pi', 'codex', 'antigravity']) {
@@ -839,7 +819,6 @@ test('L1 path guidance injects cleanly for claude-code and pi without clobbering
     assert.equal(plan.env.ASSET_KERNEL_L1_INSTRUCTIONS, DEFAULT_L1_PATH_GUIDANCE, envCli);
   }
 
-  // Explicit opt-out disables default guidance.
   const disabledConfig = writeConfig(f.dir, {
     socket: f.socket, bwrap, node,
     controlled_paths: [f.controlled],
@@ -851,9 +830,8 @@ test('L1 path guidance injects cleanly for claude-code and pi without clobbering
   );
   assert.equal('ASSET_KERNEL_L1_INSTRUCTIONS' in disabledPlan.env, false);
 
-  // Trusted instructions_file overrides l1_path_guidance; world-writable file is rejected
   const instPath = join(f.dir, 'instructions.md');
-  writeFileSync(instPath, 'Rule 1: omit subpath at root.\n', { mode: 0o600 });
+  writeFileSync(instPath, 'Rule 1: call list_assets before l2_worker_run.\n', { mode: 0o600 });
   const fileConfig = writeConfig(f.dir, {
     socket: f.socket, bwrap, node,
     controlled_paths: [f.controlled],
@@ -863,7 +841,7 @@ test('L1 path guidance injects cleanly for claude-code and pi without clobbering
     { cliId: 'pi', bin: '/bin/true', args: [], cwd: f.work, env: { HOME: f.home }, backendType: 'pty' },
     { configPath: fileConfig },
   );
-  assert.equal(filePiPlan.env.ASSET_KERNEL_L1_INSTRUCTIONS, 'Rule 1: omit subpath at root.');
+  assert.equal(filePiPlan.env.ASSET_KERNEL_L1_INSTRUCTIONS, 'Rule 1: call list_assets before l2_worker_run.');
 
   chmodSync(instPath, 0o666);
   await assert.rejects(
@@ -872,7 +850,7 @@ test('L1 path guidance injects cleanly for claude-code and pi without clobbering
   );
 });
 
-test('Pi extension appends ASSET_KERNEL_L1_INSTRUCTIONS on before_agent_start and canonicalises root subpath', async t => {
+test('Pi extension appends ASSET_KERNEL_L1_INSTRUCTIONS on before_agent_start', async t => {
   const { dir, socket } = fixture();
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const kernel = await startKernel(socket);
@@ -880,7 +858,7 @@ test('Pi extension appends ASSET_KERNEL_L1_INSTRUCTIONS on before_agent_start an
   const savedSock = process.env.ASSET_KERNEL_L1_SOCKET;
   const savedInst = process.env.ASSET_KERNEL_L1_INSTRUCTIONS;
   process.env.ASSET_KERNEL_L1_SOCKET = socket;
-  process.env.ASSET_KERNEL_L1_INSTRUCTIONS = 'L1 Rule: omit subpath at root.';
+  process.env.ASSET_KERNEL_L1_INSTRUCTIONS = 'L1 Rule: consolidate sub-questions.';
   t.after(() => {
     if (savedSock === undefined) delete process.env.ASSET_KERNEL_L1_SOCKET;
     else process.env.ASSET_KERNEL_L1_SOCKET = savedSock;
@@ -897,16 +875,13 @@ test('Pi extension appends ASSET_KERNEL_L1_INSTRUCTIONS on before_agent_start an
 
   assert.ok(handlers.has('before_agent_start'));
   const hook = handlers.get('before_agent_start');
-  assert.deepEqual(hook({ systemPrompt: 'base' }), { systemPrompt: 'base\n\nL1 Rule: omit subpath at root.' });
-  assert.deepEqual(hook({ systemPrompt: ['a', 'b'] }), { systemPrompt: ['a', 'b', 'L1 Rule: omit subpath at root.'] });
-  assert.deepEqual(hook({}), { systemPrompt: 'L1 Rule: omit subpath at root.' });
+  assert.deepEqual(hook({ systemPrompt: 'base' }), { systemPrompt: 'base\n\nL1 Rule: consolidate sub-questions.' });
+  assert.deepEqual(hook({ systemPrompt: ['a', 'b'] }), { systemPrompt: ['a', 'b', 'L1 Rule: consolidate sub-questions.'] });
+  assert.deepEqual(hook({}), { systemPrompt: 'L1 Rule: consolidate sub-questions.' });
 
-  // KernelClient.call canonicalises root subpath without mutating caller input
-  const rawArgs = { repo_ref: 'demo/.', subpath: './' };
-  const ok = await tools.get('repo_outline').execute('call-root', rawArgs);
+  const ok = await tools.get('l2_worker_run').execute('call-worker', { mode: 'research', asset_ref: 'demo', task_brief: 'inspect' });
   assert.equal(ok.isError, false);
-  assert.deepEqual(ok.details.echo, { repo_ref: 'demo' });
-  assert.deepEqual(rawArgs, { repo_ref: 'demo/.', subpath: './' });
+  assert.deepEqual(ok.details.echo, { mode: 'research', asset_ref: 'demo', task_brief: 'inspect' });
 });
 
 test('preflight CLI (--check) reports clean and conflicting host layouts accurately', { skip: !bwrap && 'bwrap not installed' }, async t => {
@@ -926,7 +901,6 @@ test('preflight CLI (--check) reports clean and conflicting host layouts accurat
   assert.deepEqual(clean.errors, []);
   assert.deepEqual(clean.conflicts, []);
 
-  // Introduce conflicts and run CLI subprocess
   writeFileSync(join(botmuxHome, '.env'), 'BOTMUX_SANDBOX=oncall\n');
   writeFileSync(join(botmuxHome, '.device-credential-isolation'), '1\n');
   const child = spawn(node, [join(here, 'index.mjs'), '--check', '--json', '--config', f.configPath, '--botmux-home', botmuxHome], {
@@ -943,73 +917,67 @@ test('preflight CLI (--check) reports clean and conflicting host layouts accurat
   assert.ok(report.conflicts.some(c => c.code === 'BOTMUX_CREDENTIAL_ISOLATION_MARKER_CONFLICT'));
 });
 
-test('bridge preflight catches unregistered repo_ref and doc_ref locally with recoverable allowed list', async t => {
+test('bridge preflight catches unregistered asset_ref and invalid mode locally before socket traffic', async t => {
   const sampleTools = [
     {
-      name: 'repo_review_packet',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          repo_ref: {
-            type: 'string',
-            description: 'repo_refs: repo_main read_only, repo_aux writable. Pass a registered handle verbatim.',
-            pattern: '^(?:repo_aux|repo_main)(?:/[^/].*)?$',
-          },
-        },
-      },
+      name: 'list_assets',
+      inputSchema: { type: 'object', properties: {} },
     },
     {
-      name: 'doc_meta',
+      name: 'l2_worker_run',
       inputSchema: {
         type: 'object',
         properties: {
-          doc_ref: {
+          mode: { type: 'string', enum: ['research', 'doc', 'code'] },
+          asset_ref: {
             type: 'string',
-            enum: ['target_doc'],
-            description: 'doc_refs: target_doc writable. Pass a registered handle verbatim.',
+            enum: ['repo_aux', 'repo_main', 'target_doc'],
+            description: 'asset_refs: repo_aux, repo_main, target_doc. Pass a registered handle verbatim.',
           },
         },
       },
     },
   ];
   const refs = extractRegisteredRefs(sampleTools);
-  assert.deepEqual([...refs.repoRefs].sort(), ['repo_aux', 'repo_main']);
-  assert.deepEqual([...refs.docRefs].sort(), ['target_doc']);
+  assert.deepEqual([...refs.assetRefs].sort(), ['repo_aux', 'repo_main', 'target_doc']);
 
-  // Registered repo_ref (bare or with subpath) and doc_ref pass.
-  assert.equal(preflightRegisteredRefs({ repo_ref: 'repo_main', paths: ['a.ts'] }, refs), undefined);
-  assert.equal(preflightRegisteredRefs({ repo_ref: 'repo_aux/pkg', paths: ['b.ts'] }, refs), undefined);
-  assert.equal(preflightRegisteredRefs({ doc_ref: 'target_doc' }, refs), undefined);
+  // Valid asset_ref + mode pass.
+  assert.equal(preflightRegisteredRefs({ mode: 'research', asset_ref: 'repo_main', task_brief: 'inspect' }, refs), undefined);
+  assert.equal(preflightRegisteredRefs({ mode: 'doc', asset_ref: 'target_doc', task_brief: 'rewrite' }, refs), undefined);
+  assert.equal(preflightRegisteredRefs({ mode: 'code', asset_ref: 'repo_aux', task_brief: 'fix bug' }, refs), undefined);
 
-  // Unregistered repo_ref (e.g. guessed package/directory name on repo_review_packet) fails locally.
-  const denied = filterRequest(JSON.stringify({
+  // Invalid mode rejected locally.
+  const badMode = filterRequest(JSON.stringify({
     jsonrpc: '2.0',
-    id: 7,
+    id: 6,
     method: 'tools/call',
-    params: {
-      name: 'repo_review_packet',
-      arguments: { repo_ref: 'standalone_pkg', intent: 'inspect config', paths: ['vite.config.ts'] },
-    },
+    params: { name: 'l2_worker_run', arguments: { mode: 'deploy', asset_ref: 'repo_main', task_brief: 'ship' } },
   }), undefined, refs);
-  assert.equal(denied.id, 7);
-  assert.equal(denied.result.isError, true);
-  assert.deepEqual(denied.result.content.map(c => c.text), ['ASSET_REF_UNKNOWN', 'CHECK_REPO_REF', 'UNREGISTERED_REF']);
-  assert.equal(denied.result.structuredContent.code, 'ASSET_REF_UNKNOWN');
-  assert.equal(denied.result.structuredContent.reason, 'UNREGISTERED_REF');
-  assert.equal(denied.result.structuredContent.field, 'repo_ref');
-  assert.equal(denied.result.structuredContent.recoverable, true);
-  assert.deepEqual(denied.result.structuredContent.allowed, ['repo_aux', 'repo_main']);
-  assert.match(denied.result.structuredContent.hint, /repo_aux, repo_main/);
+  assert.equal(badMode.id, 6);
+  assert.equal(badMode.result.isError, true);
+  assert.deepEqual(badMode.result.content.map(c => c.text), ['INVALID_ARGUMENTS', 'CHECK_MODE', 'NOT_IN_ENUM']);
+  assert.equal(badMode.result.structuredContent.field, 'mode');
 
-  // Unregistered doc_ref or doc_ref with slash fails locally.
-  for (const badDoc of ['other_doc', 'target_doc/sub']) {
-    const res = preflightRegisteredRefs({ doc_ref: badDoc }, refs);
-    assert.equal(res.isError, true, badDoc);
-    assert.equal(res.structuredContent.field, 'doc_ref', badDoc);
-    assert.deepEqual(res.structuredContent.allowed, ['target_doc'], badDoc);
+  // Unregistered asset_ref (or handle with slash) fails locally.
+  for (const badRef of ['standalone_pkg', 'repo_main/sub']) {
+    const denied = filterRequest(JSON.stringify({
+      jsonrpc: '2.0',
+      id: 7,
+      method: 'tools/call',
+      params: { name: 'l2_worker_run', arguments: { mode: 'research', asset_ref: badRef, task_brief: 'inspect' } },
+    }), undefined, refs);
+    assert.equal(denied.id, 7);
+    assert.equal(denied.result.isError, true, badRef);
+    assert.deepEqual(denied.result.content.map(c => c.text), ['ASSET_REF_UNKNOWN', 'CHECK_ASSET_REF', 'UNREGISTERED_REF']);
+    assert.equal(denied.result.structuredContent.code, 'ASSET_REF_UNKNOWN');
+    assert.equal(denied.result.structuredContent.reason, 'UNREGISTERED_REF');
+    assert.equal(denied.result.structuredContent.field, 'asset_ref');
+    assert.equal(denied.result.structuredContent.recoverable, true);
+    assert.deepEqual(denied.result.structuredContent.allowed, ['repo_aux', 'repo_main', 'target_doc']);
+    assert.match(denied.result.structuredContent.hint, /repo_aux, repo_main, target_doc/);
   }
 
-  // KernelClient blocks unregistered repo_ref before any socket tools/call frame is sent.
+  // KernelClient blocks unregistered asset_ref and invalid mode before any socket tools/call frame is sent.
   const { dir, socket } = fixture();
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const calls = [];
@@ -1025,17 +993,24 @@ test('bridge preflight catches unregistered repo_ref and doc_ref locally with re
         const req = JSON.parse(line);
         const send = msg => conn.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, ...msg }) + '\n');
         if (req.method === 'initialize') {
-          send({ result: { protocolVersion: '2024-11-05', serverInfo: { name: 'persona-asset-kernel', version: '0.2.0' } } });
+          send({ result: { protocolVersion: '2024-11-05', serverInfo: { name: 'persona-asset-kernel', version: '0.3.0' } } });
         } else if (req.method === 'tools/list') {
           send({
             result: {
-              tools: EXPECTED_L1_TOOLS.map(name => ({
-                name,
-                description: name,
-                inputSchema: name.startsWith('repo_')
-                  ? { type: 'object', properties: { repo_ref: { type: 'string', description: 'repo_refs: repo_main read_only. Pass verbatim.' } } }
-                  : { type: 'object', properties: { doc_ref: { type: 'string', enum: ['target_doc'] } } },
-              })),
+              tools: [
+                { name: 'list_assets', description: 'list_assets', inputSchema: { type: 'object', properties: {} } },
+                {
+                  name: 'l2_worker_run',
+                  description: 'l2_worker_run',
+                  inputSchema: {
+                    type: 'object',
+                    properties: {
+                      mode: { type: 'string', enum: ['research', 'doc', 'code'] },
+                      asset_ref: { type: 'string', enum: ['repo_main'], description: 'asset_refs: repo_main. Pass verbatim.' },
+                    },
+                  },
+                },
+              ],
             },
           });
         } else if (req.method === 'tools/call') {
@@ -1050,13 +1025,18 @@ test('bridge preflight catches unregistered repo_ref and doc_ref locally with re
 
   const client = new KernelClient(socket, { idleUnref: false });
   t.after(() => client.close());
-  const blocked = await client.call('repo_review_packet', { repo_ref: 'guessed_repo', intent: 'check', paths: ['a.ts'] });
+  const blocked = await client.call('l2_worker_run', { mode: 'research', asset_ref: 'guessed_repo', task_brief: 'check' });
   assert.equal(blocked.isError, true);
   assert.equal(blocked.structuredContent.reason, 'UNREGISTERED_REF');
   assert.deepEqual(blocked.structuredContent.allowed, ['repo_main']);
-  assert.equal(calls.length, 0, 'unregistered repo_ref must never be forwarded over l1.sock');
+  assert.equal(calls.length, 0, 'unregistered asset_ref must never be forwarded over l1.sock');
 
-  const allowedCall = await client.call('repo_review_packet', { repo_ref: 'repo_main', intent: 'check', paths: ['a.ts'] });
+  const blockedMode = await client.call('l2_worker_run', { mode: 'shell', asset_ref: 'repo_main', task_brief: 'check' });
+  assert.equal(blockedMode.isError, true);
+  assert.equal(blockedMode.structuredContent.field, 'mode');
+  assert.equal(calls.length, 0, 'invalid mode must never be forwarded over l1.sock');
+
+  const allowedCall = await client.call('l2_worker_run', { mode: 'research', asset_ref: 'repo_main', task_brief: 'check' });
   assert.equal(allowedCall.isError, false);
   assert.equal(calls.length, 1);
 });

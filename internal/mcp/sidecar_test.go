@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
 	"github.com/always-day-1/persona-asset-kernel/internal/dockernel"
+	"github.com/always-day-1/persona-asset-kernel/internal/redaction"
 	"github.com/always-day-1/persona-asset-kernel/internal/tier"
 )
 
@@ -46,7 +48,6 @@ func newSidecarTestConfig() *config.Config {
 		"blocked_pool":  {Kind: "anthropic_messages", Endpoint: "http://127.0.0.1:8080/v1/messages", Model: "m-c"},
 	}
 	cfg.Sidecar = config.SidecarConfig{
-		Enabled:          true,
 		MaxWorkerCalls:   5,
 		DefaultPool:      "primary_agent",
 		DocPool:          "doc_fast",
@@ -57,30 +58,33 @@ func newSidecarTestConfig() *config.Config {
 	return cfg
 }
 
-func TestSidecarServerExposesOnlyTwoToolsAndPreservesLegacy10ToolMode(t *testing.T) {
+func TestServerExposesOnlyTwoSidecarTools(t *testing.T) {
 	cfg := newSidecarTestConfig()
-	legacySrv := NewServer(cfg, nil, nil)
-	if got := len(legacySrv.ToolSpecs(tier.L1)); got != 10 {
-		t.Fatalf("legacy L1 server must keep 10 tools, got %d", got)
-	}
-
 	worker := &stubSidecarWorker{}
-	scSrv := NewSidecarServer(cfg, nil, nil, worker)
-	specs := scSrv.ToolSpecs(tier.L1)
+	srv := NewServer(cfg, nil, nil, worker)
+	specs := srv.ToolSpecs(tier.L1)
 	var names []string
 	for _, sp := range specs {
 		names = append(names, sp["name"].(string))
 	}
 	slices.Sort(names)
 	if !slices.Equal(names, SidecarL1Tools) {
-		t.Fatalf("sidecar L1 tools want %v, got %v", SidecarL1Tools, names)
+		t.Fatalf("L1 tools want %v, got %v", SidecarL1Tools, names)
+	}
+	for _, retired := range []string{
+		"doc_outline", "doc_meta", "repo_tree", "repo_verify_gate", "repo_outline",
+		"repo_exec_packet", "doc_exec_packet", "repo_bundle_close", "repo_review_packet", "assertion_register",
+	} {
+		if _, ok := srv.lookupTool(retired); ok {
+			t.Fatalf("retired legacy tool %q must not exist", retired)
+		}
 	}
 }
 
 func TestSidecarBudgetRoutingPermissionsAndCJKSlashPass(t *testing.T) {
 	cfg := newSidecarTestConfig()
 	worker := &stubSidecarWorker{}
-	srv := NewSidecarServer(cfg, (*dockernel.Kernel)(nil), nil, worker)
+	srv := NewServer(cfg, (*dockernel.Kernel)(nil), nil, worker)
 	ctx := withSession(context.Background())
 
 	call := func(tool string, args map[string]any) *rpcResponse {
@@ -99,8 +103,8 @@ func TestSidecarBudgetRoutingPermissionsAndCJKSlashPass(t *testing.T) {
 		t.Fatalf("list_assets failed: %+v", listResp)
 	}
 	rawList, _ := json.Marshal(listResp.Result)
-	if string(rawList) == "" || slices.Contains([]string{string(rawList)}, "/srv/ws") {
-		t.Fatalf("unexpected list_assets output: %s", string(rawList))
+	if strings.Contains(string(rawList), "/srv/ws") {
+		t.Fatalf("list_assets leaked host path: %s", string(rawList))
 	}
 
 	// 2. Read-only repo refuses code mode.
@@ -113,7 +117,7 @@ func TestSidecarBudgetRoutingPermissionsAndCJKSlashPass(t *testing.T) {
 	unkResp := call("l2_worker_run", map[string]any{
 		"mode": "research", "asset_ref": "unknown_ref", "task_brief": "inspect",
 	})
-	assertToolErrorCode(t, unkResp, "UNREGISTERED_REF")
+	assertToolErrorCode(t, unkResp, "ASSET_REF_UNKNOWN")
 
 	// 4. Unauthorized pool override refused.
 	poolResp := call("l2_worker_run", map[string]any{
@@ -123,10 +127,8 @@ func TestSidecarBudgetRoutingPermissionsAndCJKSlashPass(t *testing.T) {
 
 	// 5. Default routing + explicit authorized pool switch + 5-call hard budget guardrail.
 	for i := 0; i < 5; i++ {
-		mode := "research"
-		ref := "repo_main"
 		args := map[string]any{
-			"mode": mode, "asset_ref": ref, "task_brief": "investigate routing",
+			"mode": "research", "asset_ref": "repo_main", "task_brief": "investigate routing",
 		}
 		if i == 1 {
 			args["mode"] = "doc"
@@ -164,6 +166,32 @@ func TestSidecarBudgetRoutingPermissionsAndCJKSlashPass(t *testing.T) {
 	assertToolErrorCode(t, sixth, "WORKER_CALL_BUDGET_EXCEEDED")
 }
 
+func TestSidecarOutboundGateBackstopBlocksLeakedWorkerPayload(t *testing.T) {
+	cfg := newSidecarTestConfig()
+	leakingWorker := &stubSidecarWorker{
+		fn: func(req SidecarWorkerRequest) (SidecarWorkerResult, error) {
+			return SidecarWorkerResult{
+				Payload: map[string]any{
+					"status":  "OK",
+					"summary": "leaked host path /data00/home/dev/repo/main.go",
+				},
+			}, nil
+		},
+	}
+	srv := NewServer(cfg, nil, nil, leakingWorker)
+	raw, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "l2_worker_run",
+			"arguments": map[string]any{"mode": "research", "asset_ref": "repo_main", "task_brief": "inspect"},
+		},
+	})
+	resp := srv.HandleMessage(withSession(context.Background()), tier.L1, raw)
+	assertToolErrorCode(t, resp, redaction.CodeBlocked)
+}
+
 func assertToolErrorCode(t *testing.T, resp *rpcResponse, want string) {
 	t.Helper()
 	if resp == nil || resp.Result == nil {
@@ -173,8 +201,12 @@ func assertToolErrorCode(t *testing.T, resp *rpcResponse, want string) {
 	if res["isError"] != true {
 		t.Fatalf("expected isError=true (%s), got %+v", want, res)
 	}
-	content := res["content"].([]map[string]any)
-	if got := content[0]["text"].(string); got != want {
-		t.Fatalf("want error code %s, got %s", want, got)
+	content, ok := res["content"].([]map[string]any)
+	if !ok || len(content) == 0 {
+		t.Fatalf("unexpected content %T (%+v)", res["content"], res["content"])
+	}
+	got := content[0]["text"].(string)
+	if got != want {
+		t.Fatalf("want error code %s, got %s (full: %+v)", want, got, res)
 	}
 }

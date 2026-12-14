@@ -54,7 +54,7 @@ func TestHarvestWorktreeInPlaceStripsNodeModulesAndOutOfScopeFiles(t *testing.T)
 	dir, baseCommit := initHarvestGitRepo(t)
 	cfg := config.Default()
 	cfg.Domains.ControlledPaths = []string{filepath.Dir(dir)}
-	k := New(cfg, nil, nil)
+	k := New(cfg, nil)
 
 	// Simulate an L2 code worker that fixes scripts/shot.mjs, adds a regression test,
 	// AND accidentally leaves behind node_modules/@scope/pkg, __pycache__, an out-of-scope
@@ -124,7 +124,7 @@ func TestHarvestWorktreeFromCopyStripsNodeModulesEvenWithoutExplicitAllowedPaths
 	dir, _ := initHarvestGitRepo(t)
 	cfg := config.Default()
 	cfg.Domains.ControlledPaths = []string{filepath.Dir(dir)}
-	k := New(cfg, nil, nil)
+	k := New(cfg, nil)
 
 	snap, _, err := k.SnapshotWorktree(context.Background(), dir)
 	if err != nil {
