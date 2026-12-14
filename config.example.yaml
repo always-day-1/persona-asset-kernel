@@ -102,6 +102,9 @@ sidecar:
     managed:
       - "scripts/"
       - "package.json"
+  # Publish harvested in-scope edits back to the target writable worktree (default true).
+  # Set false for zero-mutation isolated-copy validation runs.
+  code_publish: true
   # Dependency and build-cache directories stripped automatically by harvestAgent
   # unless explicitly permitted in repo_allowed_paths.
   dependency_byproduct_dirs:

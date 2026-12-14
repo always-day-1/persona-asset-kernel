@@ -17,10 +17,20 @@ import (
 // no network except loopback relay, no host home, no controlled tree; only
 // the work copy is writable.
 func (k *Kernel) AgentLauncher(work, workdir string) func(context.Context, []llm.AgentMount, []string, []string) (*exec.Cmd, error) {
-	return k.agentLauncher(work, workdir)
+	return k.agentLauncherWithMode(work, workdir, false)
+}
+
+// ReadOnlyAgentLauncher builds an isolated bwrap session sandbox where the
+// repository is mounted strictly read-only (--ro-bind) at /work.
+func (k *Kernel) ReadOnlyAgentLauncher(work, workdir string) func(context.Context, []llm.AgentMount, []string, []string) (*exec.Cmd, error) {
+	return k.agentLauncherWithMode(work, workdir, true)
 }
 
 func (k *Kernel) agentLauncher(work, workdir string) func(context.Context, []llm.AgentMount, []string, []string) (*exec.Cmd, error) {
+	return k.agentLauncherWithMode(work, workdir, false)
+}
+
+func (k *Kernel) agentLauncherWithMode(work, workdir string, readOnly bool) func(context.Context, []llm.AgentMount, []string, []string) (*exec.Cmd, error) {
 	return func(ctx context.Context, mounts []llm.AgentMount, argv, env []string) (*exec.Cmd, error) {
 		launcher, err := k.executable("bwrap")
 		if err != nil {
@@ -72,7 +82,11 @@ func (k *Kernel) agentLauncher(work, workdir string) func(context.Context, []llm
 				}
 			}
 		}
-		args = append(args, "--bind", work, "/work", "--chdir", "/work", "--")
+		workBind := "--bind"
+		if readOnly {
+			workBind = "--ro-bind"
+		}
+		args = append(args, workBind, work, "/work", "--chdir", "/work", "--")
 		cmd := exec.CommandContext(ctx, limiter, append(args, argv...)...)
 		cmd.Dir, cmd.Env = "/", env
 		return cmd, nil

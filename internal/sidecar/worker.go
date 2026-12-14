@@ -30,18 +30,23 @@ type SessionExecutor interface {
 type SessionOutput struct {
 	Payload    map[string]any
 	DocUpdates map[string]string
+	Executor   string
+	Agent      *llm.AgentRun
 }
 
 // Worker implements mcp.SidecarWorker by combining:
+//   - repokernel worktree_agent bwrap sandboxes (read-only research / isolated-copy code)
 //   - repokernel harvestAgent scope & dependency byproduct enforcement (code mode)
 //   - dockernel optimistic-locked, protected-section, readback & doc-craft commit (doc mode)
 //   - deterministic OutboundRedactionGate with field-level rewrite feedback & 8192 token budget
 type Worker struct {
-	cfg      *config.Config
-	docs     *dockernel.Kernel
-	repo     *repokernel.Kernel
-	llm      llm.Client
-	executor SessionExecutor
+	cfg        *config.Config
+	docs       *dockernel.Kernel
+	repo       *repokernel.Kernel
+	llm        llm.Client
+	executor   SessionExecutor
+	defaultEx  *defaultSessionExecutor
+	customExec bool
 	// MinDocCards sets the minimum required self-contained visual cards for doc mode.
 	MinDocCards int
 	// StrictLegacySlash enables dual-check compatibility with legacy non-CJK-aware slash rules.
@@ -50,16 +55,27 @@ type Worker struct {
 
 // NewWorker constructs a production Sidecar L2 Worker.
 func NewWorker(cfg *config.Config, docs *dockernel.Kernel, repo *repokernel.Kernel, llmClient llm.Client, exec SessionExecutor) *Worker {
+	w := &Worker{
+		cfg:        cfg,
+		docs:       docs,
+		repo:       repo,
+		llm:        llmClient,
+		executor:   exec,
+		customExec: exec != nil,
+	}
 	if exec == nil {
-		exec = &llmSessionExecutor{llm: llmClient}
+		w.defaultEx = &defaultSessionExecutor{cfg: cfg, repo: repo, llm: llmClient}
+		w.executor = w.defaultEx
 	}
-	return &Worker{
-		cfg:      cfg,
-		docs:     docs,
-		repo:     repo,
-		llm:      llmClient,
-		executor: exec,
+	return w
+}
+
+func isAgentPool(client llm.Client, pool string) bool {
+	if client == nil {
+		return false
 	}
+	ap, ok := client.(llm.AgentPools)
+	return ok && ap.AgentPool(pool)
 }
 
 // Run executes one L2 worker request end-to-end and enforces the deterministic
@@ -70,44 +86,49 @@ func (w *Worker) Run(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp.Sid
 		docParagraphs     []string
 		sourceFiles       []string
 		deterministicMeta map[string]any
+		out               SessionOutput
+		err               error
 	)
 
 	switch req.Mode {
 	case "research":
+		if w.repo != nil && strings.TrimSpace(req.TargetPath) != "" {
+			if _, valErr := w.repo.ValidateGitRepo(ctx, req.TargetPath); valErr != nil {
+				return mcp.SidecarWorkerResult{}, valErr
+			}
+		}
 		sourceFiles = collectRepoSourceFiles(req.TargetPath, 60)
+		out, err = w.executor.Execute(ctx, req, nil)
+		if err != nil {
+			return mcp.SidecarWorkerResult{}, err
+		}
 		deterministicMeta = map[string]any{
 			"read_only_sandbox": true,
 			"asset_ref":         req.AssetRef,
+		}
+		if out.Executor != "" {
+			deterministicMeta["executor"] = out.Executor
+		}
+		if out.Agent != nil {
+			deterministicMeta["agent_turns"] = out.Agent.Turns
+			deterministicMeta["model_requests"] = out.Agent.ModelRequests
 		}
 	case "doc":
 		if w.docs == nil {
 			return mcp.SidecarWorkerResult{}, errors.New("DOC_KERNEL_UNCONFIGURED")
 		}
-		snap, err := w.docs.ExportWorkspace(ctx, req.DocID)
-		if err != nil {
-			return mcp.SidecarWorkerResult{}, err
+		snap, expErr := w.docs.ExportWorkspace(ctx, req.DocID)
+		if expErr != nil {
+			return mcp.SidecarWorkerResult{}, expErr
 		}
 		docSnap = &snap
 		for _, sec := range snap.Sections {
 			docParagraphs = append(docParagraphs, strings.Split(sec.Content, "\n")...)
 		}
-	case "code":
-		if w.repo == nil {
-			return mcp.SidecarWorkerResult{}, errors.New("REPO_KERNEL_UNCONFIGURED")
+		out, err = w.executor.Execute(ctx, req, docSnap)
+		if err != nil {
+			return mcp.SidecarWorkerResult{}, err
 		}
-		sourceFiles = collectRepoSourceFiles(req.TargetPath, 60)
-	default:
-		return mcp.SidecarWorkerResult{}, errors.New("UNSUPPORTED_MODE")
-	}
-
-	out, err := w.executor.Execute(ctx, req, docSnap)
-	if err != nil {
-		return mcp.SidecarWorkerResult{}, err
-	}
-
-	// Host-side authoritative post-processing per mode.
-	switch req.Mode {
-	case "doc":
 		commitRes, commitErr := w.docs.CommitWorkspaceUpdates(ctx, req.DocID, *docSnap, out.DocUpdates, w.MinDocCards)
 		if commitErr != nil {
 			return mcp.SidecarWorkerResult{}, commitErr
@@ -125,22 +146,80 @@ func (w *Worker) Run(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp.Sid
 			},
 		}
 	case "code":
-		harvestRes, harvestErr := w.repo.HarvestWorktreeInPlace(
-			ctx,
-			req.TargetPath,
-			"",
-			req.AllowedPaths,
-			w.cfg.Sidecar.DependencyByproductDirs,
-		)
-		if harvestErr != nil {
-			return mcp.SidecarWorkerResult{}, harvestErr
+		if w.repo == nil {
+			return mcp.SidecarWorkerResult{}, errors.New("REPO_KERNEL_UNCONFIGURED")
 		}
-		deterministicMeta = map[string]any{
-			"modified_files":  harvestRes.ModifiedFiles,
-			"reverted_count":  harvestRes.RevertedCount,
-			"stripped_count":  harvestRes.StrippedCount,
-			"harvest_applied": true,
+		// Pre-validate git repository root BEFORE spending any inner-LLM tokens.
+		if _, valErr := w.repo.ValidateGitRepo(ctx, req.TargetPath); valErr != nil {
+			return mcp.SidecarWorkerResult{}, valErr
 		}
+		sourceFiles = collectRepoSourceFiles(req.TargetPath, 60)
+
+		if !w.customExec && w.defaultEx != nil && isAgentPool(w.llm, req.Pool) {
+			baseSnap, workCopy, cleanup, copyErr := w.repo.MaterializeIsolatedCopy(ctx, req.TargetPath)
+			if copyErr != nil {
+				return mcp.SidecarWorkerResult{}, copyErr
+			}
+			defer cleanup()
+
+			out, err = w.defaultEx.executeCodeInCopy(ctx, req, workCopy)
+			if err != nil {
+				return mcp.SidecarWorkerResult{}, err
+			}
+			publish := w.cfg.Sidecar.ShouldPublishCode()
+			harvestRes, harvestErr := w.repo.HarvestCopyResult(
+				ctx,
+				baseSnap,
+				workCopy,
+				req.AllowedPaths,
+				w.cfg.Sidecar.DependencyByproductDirs,
+				publish,
+			)
+			if harvestErr != nil {
+				return mcp.SidecarWorkerResult{}, harvestErr
+			}
+			deterministicMeta = map[string]any{
+				"modified_files":  harvestRes.ModifiedFiles,
+				"reverted_count":  harvestRes.RevertedCount,
+				"stripped_count":  harvestRes.StrippedCount,
+				"harvest_applied": true,
+				"isolated_copy":   true,
+				"published":       publish,
+				"executor":        "worktree_agent",
+			}
+			if out.Agent != nil {
+				deterministicMeta["agent_turns"] = out.Agent.Turns
+				deterministicMeta["model_requests"] = out.Agent.ModelRequests
+			}
+		} else {
+			out, err = w.executor.Execute(ctx, req, nil)
+			if err != nil {
+				return mcp.SidecarWorkerResult{}, err
+			}
+			harvestRes, harvestErr := w.repo.HarvestWorktreeInPlace(
+				ctx,
+				req.TargetPath,
+				"",
+				req.AllowedPaths,
+				w.cfg.Sidecar.DependencyByproductDirs,
+			)
+			if harvestErr != nil {
+				return mcp.SidecarWorkerResult{}, harvestErr
+			}
+			deterministicMeta = map[string]any{
+				"modified_files":  harvestRes.ModifiedFiles,
+				"reverted_count":  harvestRes.RevertedCount,
+				"stripped_count":  harvestRes.StrippedCount,
+				"harvest_applied": true,
+				"isolated_copy":   false,
+				"published":       true,
+			}
+			if out.Executor != "" {
+				deterministicMeta["executor"] = out.Executor
+			}
+		}
+	default:
+		return mcp.SidecarWorkerResult{}, errors.New("UNSUPPORTED_MODE")
 	}
 
 	candidate := normalizeCandidate(out.Payload, req, deterministicMeta)
@@ -310,15 +389,109 @@ func extractJSONObject(raw string) (map[string]any, error) {
 	return nil, errors.New("failed to parse json object")
 }
 
-// llmSessionExecutor is the default LLM-backed executor for mcp-serve.
-type llmSessionExecutor struct {
-	llm llm.Client
+// defaultSessionExecutor dispatches L2 sessions:
+//   - research on worktree_agent pool -> read-only bwrap sandbox (--ro-bind /work)
+//   - code on worktree_agent pool     -> isolated copy bwrap sandbox (--bind copy /work)
+//   - doc mode or plain http pool     -> single-turn HTTP completion
+type defaultSessionExecutor struct {
+	cfg  *config.Config
+	repo *repokernel.Kernel
+	llm  llm.Client
 }
 
-func (e *llmSessionExecutor) Execute(ctx context.Context, req mcp.SidecarWorkerRequest, docSnap *dockernel.WorkspaceSnapshot) (SessionOutput, error) {
+func (e *defaultSessionExecutor) Execute(ctx context.Context, req mcp.SidecarWorkerRequest, docSnap *dockernel.WorkspaceSnapshot) (SessionOutput, error) {
 	if e.llm == nil {
 		return SessionOutput{}, errors.New("INNER_LLM_UNCONFIGURED")
 	}
+	if req.Mode == "research" && e.repo != nil && isAgentPool(e.llm, req.Pool) {
+		return e.executeResearchAgent(ctx, req)
+	}
+	return e.executeHTTP(ctx, req, docSnap)
+}
+
+func (e *defaultSessionExecutor) executeResearchAgent(ctx context.Context, req mcp.SidecarWorkerRequest) (SessionOutput, error) {
+	promptMap := map[string]any{
+		"mode":            "research",
+		"asset_ref":       req.AssetRef,
+		"task_brief":      req.TaskBrief,
+		"focus_questions": req.FocusQuestions,
+	}
+	body, err := json.Marshal(promptMap)
+	if err != nil {
+		return SessionOutput{}, err
+	}
+	system := "You are an isolated read-only L2 research worker operating inside a bwrap sandbox mounted read-only at the current working directory. " +
+		"Use Read, Glob, Grep, and LS to inspect actual repository files and verify every claim before answering. " +
+		"Your final response MUST be ONLY one valid JSON object (no markdown fences) with fields: " +
+		"status (OK or PARTIAL), summary, findings (array of {path, lines, symbol, claim, verified}), recommendations, gaps. " +
+		"CRITICAL REDACTION RULES: every path MUST be repo-relative without any leading slash or /work/ prefix; " +
+		"ZERO fenced code blocks, ZERO verbatim source code statements, ZERO raw diffs, ZERO absolute paths, ZERO URLs, ZERO hostnames, ZERO IPv4, ZERO emails, ZERO credentials."
+	resp, err := e.llm.Complete(ctx, llm.CompletionRequest{
+		Pool:         req.Pool,
+		SystemPrompt: system,
+		UserPrompt:   string(body),
+		MaxTokens:    redaction.DefaultRewriteMaxToken,
+		TraceTag:     fmt.Sprintf("sidecar-research-%s", req.AssetRef),
+		Agent: &llm.AgentSpec{
+			Launch:   e.repo.ReadOnlyAgentLauncher(req.TargetPath, ""),
+			ReadOnly: true,
+		},
+	})
+	if err != nil {
+		return SessionOutput{}, err
+	}
+	parsed, err := extractJSONObject(resp.Content)
+	if err != nil {
+		return SessionOutput{}, err
+	}
+	return SessionOutput{Payload: parsed, Executor: "worktree_agent", Agent: resp.Agent}, nil
+}
+
+func (e *defaultSessionExecutor) executeCodeInCopy(ctx context.Context, req mcp.SidecarWorkerRequest, workCopy string) (SessionOutput, error) {
+	if e.llm == nil {
+		return SessionOutput{}, errors.New("INNER_LLM_UNCONFIGURED")
+	}
+	promptMap := map[string]any{
+		"mode":            "code",
+		"asset_ref":       req.AssetRef,
+		"task_brief":      req.TaskBrief,
+		"focus_questions": req.FocusQuestions,
+	}
+	if len(req.AllowedPaths) > 0 {
+		promptMap["allowed_paths"] = req.AllowedPaths
+	}
+	body, err := json.Marshal(promptMap)
+	if err != nil {
+		return SessionOutput{}, err
+	}
+	system := "You are an isolated L2 code worker operating inside a bwrap sandbox on an isolated working copy mounted at the current working directory. " +
+		"Implement the requested changes strictly within allowed_paths (if specified) and run the relevant local unit tests via Bash to verify your changes. " +
+		"Your final response MUST be ONLY one valid JSON object (no markdown fences) with fields: " +
+		"status (OK or FAILED), summary, findings (array of {path, lines, symbol, claim, verified}), test_results (summary of executed tests), recommendations, gaps. " +
+		"CRITICAL REDACTION RULES: every path MUST be repo-relative without any leading slash or /work/ prefix; " +
+		"ZERO fenced code blocks, ZERO verbatim source code excerpts, ZERO raw diffs, ZERO absolute paths, ZERO URLs, ZERO hostnames, ZERO IPv4, ZERO emails, ZERO credentials."
+	resp, err := e.llm.Complete(ctx, llm.CompletionRequest{
+		Pool:         req.Pool,
+		SystemPrompt: system,
+		UserPrompt:   string(body),
+		MaxTokens:    redaction.DefaultRewriteMaxToken,
+		TraceTag:     fmt.Sprintf("sidecar-code-%s", req.AssetRef),
+		Agent: &llm.AgentSpec{
+			Launch:   e.repo.AgentLauncher(workCopy, ""),
+			ReadOnly: false,
+		},
+	})
+	if err != nil {
+		return SessionOutput{}, err
+	}
+	parsed, err := extractJSONObject(resp.Content)
+	if err != nil {
+		return SessionOutput{}, err
+	}
+	return SessionOutput{Payload: parsed, Executor: "worktree_agent", Agent: resp.Agent}, nil
+}
+
+func (e *defaultSessionExecutor) executeHTTP(ctx context.Context, req mcp.SidecarWorkerRequest, docSnap *dockernel.WorkspaceSnapshot) (SessionOutput, error) {
 	promptMap := map[string]any{
 		"mode":            req.Mode,
 		"asset_ref":       req.AssetRef,
@@ -360,5 +533,5 @@ func (e *llmSessionExecutor) Execute(ctx context.Context, req mcp.SidecarWorkerR
 		}
 		delete(parsed, "doc_updates")
 	}
-	return SessionOutput{Payload: parsed, DocUpdates: docUpdates}, nil
+	return SessionOutput{Payload: parsed, DocUpdates: docUpdates, Executor: "http"}, nil
 }

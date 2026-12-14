@@ -247,3 +247,36 @@ func TestAgentIgnoresSyntheticStreamModelAnd413NotPolicyDenied(t *testing.T) {
 		t.Fatalf("413 body limit must not count as a policy violation, got %d", relay.violations)
 	}
 }
+
+func TestAgentReadOnlyToolRestrictionsAndLoopbackKeyless(t *testing.T) {
+	gateway, _ := fakeGateway(t)
+	// Loopback gateway must work without an API key when APIKeyEnv is unset.
+	t.Setenv("ASSET_KERNEL_INNER_API_KEY", "")
+	pool := agentPool(t, gateway.URL)
+	var seenArgv []string
+	script := "set -- route-a\n" + callRelay + `echo '{"subtype":"success","result":"ok","num_turns":1,"modelUsage":{"route-a":{}}}'`
+	resp, err := callAgent(context.Background(), "worker", pool, CompletionRequest{
+		UserPrompt: "read-only inspect",
+		Agent:      &AgentSpec{Launch: scriptLauncher(t, script, &seenArgv).Launch, ReadOnly: true},
+	}, 64)
+	if err != nil {
+		t.Fatalf("loopback keyless read-only agent failed: %v", err)
+	}
+	if resp.Content != "ok" {
+		t.Fatalf("unexpected content: %q", resp.Content)
+	}
+	joined := strings.Join(seenArgv, " ")
+	if !strings.Contains(joined, "--allowedTools Read,Glob,Grep,LS") || !strings.Contains(joined, "--disallowedTools Edit,MultiEdit,Write,Bash") {
+		t.Fatalf("expected strict read-only tool flags, got argv: %s", joined)
+	}
+
+	// Non-loopback gateway must still fail closed when API key is missing.
+	remotePool := pool
+	remotePool.Endpoint = "https://gateway.example.com/v1/messages"
+	if _, err := callAgent(context.Background(), "worker", remotePool, CompletionRequest{
+		UserPrompt: "remote keyless",
+		Agent:      &AgentSpec{Launch: scriptLauncher(t, "true", nil).Launch, ReadOnly: true},
+	}, 64); err == nil {
+		t.Fatal("non-loopback keyless worktree_agent pool must fail closed")
+	}
+}

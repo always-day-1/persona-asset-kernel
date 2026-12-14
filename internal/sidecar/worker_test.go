@@ -291,3 +291,135 @@ func TestWorkerCodeModeHarvestsAllowedScopeAndRewritesRedactionWith8192(t *testi
 		t.Fatalf("expected fail-closed %s, got %v", redaction.CodeBlocked, err)
 	}
 }
+
+type stubAgentLLM struct {
+	agentPool bool
+	reqs      []llm.CompletionRequest
+	fn        func(req llm.CompletionRequest) (llm.CompletionResponse, error)
+}
+
+func (s *stubAgentLLM) AgentPool(string) bool { return s.agentPool }
+
+func (s *stubAgentLLM) Complete(_ context.Context, req llm.CompletionRequest) (llm.CompletionResponse, error) {
+	s.reqs = append(s.reqs, req)
+	return s.fn(req)
+}
+
+func TestDefaultExecutorPreValidatesGitAndWiresWorktreeAgent(t *testing.T) {
+	parentDir := t.TempDir()
+	repoDir := filepath.Join(parentDir, "repo")
+	if err := os.MkdirAll(filepath.Join(repoDir, "scripts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, string(out))
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "t@example.com")
+	runGit("config", "user.name", "t")
+	_ = os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# base\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repoDir, "scripts", "app.mjs"), []byte("export const a = 1;\n"), 0o644)
+	runGit("add", "-A")
+	runGit("commit", "-m", "init")
+
+	publishFalse := false
+	cfg := config.Default()
+	cfg.Domains.ControlledPaths = []string{parentDir}
+	cfg.Domains.RepoRefs = map[string]string{"repo_main": repoDir, "parent_dir": parentDir}
+	cfg.Sidecar.CodePublish = &publishFalse
+	repoK := repokernel.New(cfg, nil)
+
+	agentClient := &stubAgentLLM{
+		agentPool: true,
+		fn: func(req llm.CompletionRequest) (llm.CompletionResponse, error) {
+			if req.Agent == nil || req.Agent.Launch == nil {
+				t.Fatalf("expected worktree_agent AgentSpec, got %+v", req.Agent)
+			}
+			// Simulate research read-only vs code isolated-copy edit.
+			if req.Agent.ReadOnly {
+				return llm.CompletionResponse{
+					Content: `{"status":"OK","summary":"verified scripts/app.mjs","findings":[{"path":"scripts/app.mjs","lines":"1-1","symbol":"a","claim":"exports constant a","verified":true}]}`,
+					Agent:   &llm.AgentRun{Turns: 2, ModelRequests: 2, Subtype: "success"},
+				}, nil
+			}
+			// In code mode, find the bound copy path from the launcher command args and edit inside it.
+			cmd, err := req.Agent.Launch(context.Background(), nil, []string{"/bin/true"}, nil)
+			if err != nil {
+				t.Fatalf("launch build failed: %v", err)
+			}
+			var copyPath string
+			for i := 0; i+2 < len(cmd.Args); i++ {
+				if cmd.Args[i] == "--bind" && cmd.Args[i+2] == "/work" {
+					copyPath = cmd.Args[i+1]
+					break
+				}
+			}
+			if copyPath == "" || copyPath == repoDir {
+				t.Fatalf("expected isolated copy bind path different from repoDir, got %q", copyPath)
+			}
+			_ = os.WriteFile(filepath.Join(copyPath, "scripts", "app.mjs"), []byte("export const a = 99;\n"), 0o644)
+			_ = os.WriteFile(filepath.Join(copyPath, "README.md"), []byte("# out of scope\n"), 0o644)
+			nm := filepath.Join(copyPath, "node_modules", "pkg", "index.js")
+			_ = os.MkdirAll(filepath.Dir(nm), 0o755)
+			_ = os.WriteFile(nm, []byte("x"), 0o644)
+			return llm.CompletionResponse{
+				Content: `{"status":"OK","summary":"updated scripts/app.mjs and verified tests","findings":[{"path":"scripts/app.mjs","lines":"1-1","symbol":"a","claim":"updated constant","verified":true}]}`,
+				Agent:   &llm.AgentRun{Turns: 3, ModelRequests: 3, Subtype: "success"},
+			}, nil
+		},
+	}
+
+	worker := NewWorker(cfg, nil, repoK, agentClient, nil)
+
+	// 1. Non-git parent directory must fail fast with ZERO LLM calls.
+	if _, err := worker.Run(context.Background(), mcp.SidecarWorkerRequest{
+		Mode: "code", AssetRef: "parent_dir", AssetType: "repo", TargetPath: parentDir,
+		Pool: "primary_agent", TaskBrief: "edit",
+	}); err == nil || !strings.Contains(err.Error(), "INVALID_GIT_WORKTREE") {
+		t.Fatalf("expected INVALID_GIT_WORKTREE, got %v", err)
+	}
+	if len(agentClient.reqs) != 0 {
+		t.Fatalf("expected 0 LLM calls on invalid git dir, got %d", len(agentClient.reqs))
+	}
+
+	// 2. Research mode wires ReadOnly AgentSpec.
+	resResearch, err := worker.Run(context.Background(), mcp.SidecarWorkerRequest{
+		Mode: "research", AssetRef: "repo_main", AssetType: "repo", TargetPath: repoDir,
+		Pool: "primary_agent", TaskBrief: "inspect scripts/app.mjs",
+	})
+	if err != nil {
+		t.Fatalf("research run failed: %v", err)
+	}
+	verR := resResearch.Payload["verification"].(map[string]any)
+	if verR["executor"] != "worktree_agent" || verR["agent_turns"] != 2 {
+		t.Fatalf("unexpected research verification metadata: %+v", verR)
+	}
+
+	// 3. Code mode runs in isolated copy, harvests scope, strips node_modules, and keeps repo untouched when code_publish=false.
+	resCode, err := worker.Run(context.Background(), mcp.SidecarWorkerRequest{
+		Mode: "code", AssetRef: "repo_main", AssetType: "repo", TargetPath: repoDir,
+		Pool: "primary_agent", TaskBrief: "update scripts/app.mjs", AllowedPaths: []string{"scripts/"},
+	})
+	if err != nil {
+		t.Fatalf("code run failed: %v", err)
+	}
+	verC := resCode.Payload["verification"].(map[string]any)
+	if verC["executor"] != "worktree_agent" || verC["isolated_copy"] != true || verC["published"] != false {
+		t.Fatalf("unexpected code verification metadata: %+v", verC)
+	}
+	if !slices.Equal(verC["modified_files"].([]string), []string{"scripts/app.mjs"}) {
+		t.Fatalf("unexpected modified files: %+v", verC)
+	}
+	if verC["reverted_count"].(int) != 1 || verC["stripped_count"].(int) == 0 {
+		t.Fatalf("expected reverted=1 stripped>0, got %+v", verC)
+	}
+	// Source repo must remain 100% untouched.
+	raw, _ := os.ReadFile(filepath.Join(repoDir, "scripts", "app.mjs"))
+	if string(raw) != "export const a = 1;\n" {
+		t.Fatalf("source repo mutated despite code_publish=false: %q", string(raw))
+	}
+}

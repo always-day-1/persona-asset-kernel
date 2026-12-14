@@ -168,3 +168,30 @@ func TestLogicalHandlesStayInsideControlledScope(t *testing.T) {
 		}
 	}
 }
+
+func TestConfiguredToolAllowsScopedPackageDirAndCodePublishFlag(t *testing.T) {
+	dir := t.TempDir()
+	scopedBin := filepath.Join(dir, "node_modules", "@vendor-scope", "agent-cli", "bin", "claude")
+	if err := os.MkdirAll(filepath.Dir(scopedBin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(scopedBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gates := GatesConfig{ToolPaths: map[string]string{"claude": scopedBin}}
+	got, err := gates.ConfiguredTool("claude", nil)
+	if err != nil || got == "" {
+		t.Fatalf("expected scoped package tool path accepted, got path=%q err=%v", got, err)
+	}
+
+	cfg, err := ParseBytes([]byte("version: 1\nsidecar:\n  code_publish: false\n"))
+	if err != nil {
+		t.Fatalf("parse sidecar.code_publish: %v", err)
+	}
+	if cfg.Sidecar.ShouldPublishCode() {
+		t.Fatal("expected ShouldPublishCode() == false when explicitly disabled")
+	}
+	if !Default().Sidecar.ShouldPublishCode() {
+		t.Fatal("expected Default().Sidecar.ShouldPublishCode() == true")
+	}
+}

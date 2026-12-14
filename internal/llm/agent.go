@@ -68,7 +68,8 @@ type AgentMount struct {
 // Launch wraps the in-sandbox argv and environment into the sandbox command;
 // it owns the work copy mount and the toolchain mounts.
 type AgentSpec struct {
-	Launch func(ctx context.Context, mounts []AgentMount, argv, env []string) (*exec.Cmd, error)
+	Launch   func(ctx context.Context, mounts []AgentMount, argv, env []string) (*exec.Cmd, error)
+	ReadOnly bool
 }
 
 // AgentRun summarises one session for the kernel; it never carries model text.
@@ -237,8 +238,10 @@ func (relay *modelRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			out.Header.Set(name, value)
 		}
 	}
-	out.Header.Set("X-Api-Key", relay.key)
-	out.Header.Set("Authorization", "Bearer "+relay.key)
+	if relay.key != "" {
+		out.Header.Set("X-Api-Key", relay.key)
+		out.Header.Set("Authorization", "Bearer "+relay.key)
+	}
 	relay.mu.Lock()
 	relay.requests++
 	relay.mu.Unlock()
@@ -288,17 +291,32 @@ func agentEnv(pool config.LLMPoolConfig, maxTokens int) []string {
 	return env
 }
 
-func agentArgs(pool config.LLMPoolConfig) []string {
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+func agentArgs(pool config.LLMPoolConfig, readOnly bool) []string {
 	// stream-json emits one event per turn as it happens, so a session the
 	// deadline cuts short still leaves its turns, token usage and model names
 	// on stdout. --verbose is mandatory for this format under --print.
+	allowedTools := "Read,Edit,MultiEdit,Write,Glob,Grep,LS,Bash,TodoWrite"
+	disallowedTools := "WebFetch,WebSearch,Task,NotebookEdit"
+	if readOnly {
+		allowedTools = "Read,Glob,Grep,LS"
+		disallowedTools = "Edit,MultiEdit,Write,Bash,WebFetch,WebSearch,Task,NotebookEdit"
+	}
 	args := []string{agentKernel, AgentRelayCommand, "--listen", agentListen, "--socket", agentRunDir + "/llm.sock", "--",
 		agentCLI, "-p", "--output-format", "stream-json", "--verbose",
 		"--model", pool.Model, "--max-turns", strconv.Itoa(pool.AgentMaxTurns),
 		"--setting-sources", "", "--strict-mcp-config", "--mcp-config", `{"mcpServers":{}}`,
 		"--no-session-persistence", "--permission-mode", "bypassPermissions",
-		"--allowedTools", "Read,Edit,MultiEdit,Write,Glob,Grep,LS,Bash,TodoWrite",
-		"--disallowedTools", "WebFetch,WebSearch,Task,NotebookEdit"}
+		"--allowedTools", allowedTools,
+		"--disallowedTools", disallowedTools}
 	if pool.AgentSettings != "" {
 		args = append(args, "--settings", agentSettings)
 	}
@@ -322,9 +340,12 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 	if keyEnv == "" {
 		keyEnv = "ASSET_KERNEL_INNER_API_KEY"
 	}
-	key := os.Getenv(keyEnv)
+	key := strings.TrimSpace(os.Getenv(keyEnv))
 	upstream, err := url.Parse(strings.TrimSuffix(strings.TrimRight(pool.Endpoint, "/"), "/v1/messages"))
-	if key == "" || err != nil || upstream.Scheme != "http" && upstream.Scheme != "https" || upstream.Host == "" {
+	if err != nil || (upstream.Scheme != "http" && upstream.Scheme != "https") || upstream.Host == "" {
+		return resp, denied
+	}
+	if key == "" && !isLoopbackHost(upstream.Hostname()) {
 		return resp, denied
 	}
 	self, err := os.Executable()
@@ -368,7 +389,7 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 	if pool.AgentSettings != "" {
 		mounts = append(mounts, AgentMount{Source: pool.AgentSettings, Target: agentSettings})
 	}
-	cmd, err := req.Agent.Launch(ctx, mounts, agentArgs(pool), agentEnv(pool, maxTokens))
+	cmd, err := req.Agent.Launch(ctx, mounts, agentArgs(pool, req.Agent.ReadOnly), agentEnv(pool, maxTokens))
 	if err != nil {
 		return resp, fmt.Errorf("POLICY_DENIED: agent sandbox unavailable")
 	}
