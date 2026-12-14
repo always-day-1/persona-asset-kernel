@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
+	"github.com/always-day-1/persona-asset-kernel/internal/llm"
 )
 
 func initTempGitGoRepo(t *testing.T, remoteURL string) string {
@@ -141,5 +142,63 @@ exit 0`
 	}
 	if data, err := os.ReadFile(filepath.Join(work, "written")); err != nil || string(data) != "ok\n" {
 		t.Fatal("work copy is not writable")
+	}
+}
+
+func TestAgentSandboxBrowserAndWorkOverlayMountsAreReadOnly(t *testing.T) {
+	dir := initTempGitGoRepo(t, "")
+	runtimeBase := t.TempDir()
+	browserDir := filepath.Join(runtimeBase, "browser")
+	if err := os.MkdirAll(browserDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	browserBin := filepath.Join(browserDir, "chrome-headless-shell")
+	if err := os.WriteFile(browserBin, []byte("#!/bin/sh\necho browser-ok\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := repoTestConfig(dir)
+	cfg.Gates.BrowserBinary = browserBin
+	k := New(cfg, nil)
+	if _, err := k.executable("bwrap"); err != nil {
+		t.Skip(err)
+	}
+	if !k.HasBrowserConfigured() {
+		t.Fatal("expected HasBrowserConfigured()=true")
+	}
+
+	work := t.TempDir()
+	secDir := filepath.Join(work, "sections")
+	if err := os.MkdirAll(secDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	protFile := filepath.Join(secDir, "protected.md")
+	editFile := filepath.Join(secDir, "editable.md")
+	_ = os.WriteFile(protFile, []byte("immutable"), 0o600)
+	_ = os.WriteFile(editFile, []byte("before"), 0o600)
+
+	overlay := []llm.AgentMount{
+		{Source: protFile, Target: "/work/sections/protected.md", Writable: false},
+	}
+	script := `set -e
+test "$CHROME" = "/browser/chrome-headless-shell"
+test "$("$CHROME")" = "browser-ok"
+test -d /dev/shm
+(echo hacked > /browser/tamper) 2>/dev/null && echo browser-writable && exit 1 || true
+(echo hacked > /work/sections/protected.md) 2>/dev/null && echo prot-writable && exit 1 || true
+echo after > /work/sections/editable.md
+`
+	cmd, err := k.AgentLauncher(work, "")(context.Background(), overlay, []string{"/bin/bash", "-c", script}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("sandbox browser/overlay check failed: %v\n%s", err, string(out))
+	}
+	if got, _ := os.ReadFile(protFile); string(got) != "immutable" {
+		t.Fatalf("protected file mutated: %q", string(got))
+	}
+	if got, _ := os.ReadFile(editFile); strings.TrimSpace(string(got)) != "after" {
+		t.Fatalf("editable file not updated: %q", string(got))
 	}
 }

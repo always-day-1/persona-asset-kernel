@@ -432,3 +432,306 @@ func TestDefaultExecutorPreValidatesGitAndWiresWorktreeAgent(t *testing.T) {
 		t.Fatalf("source repo mutated despite code_publish=false: %q", string(raw))
 	}
 }
+
+func TestWorkerHTTPDocUsesPoolMaxTokensNotHardcoded8192(t *testing.T) {
+	cfg := config.Default()
+	cfg.Domains.ControlledDocs = []string{"sandbox-doc-1"}
+	cfg.Domains.DocRefs = map[string]string{"target_doc": "sandbox-doc-1"}
+	cfg.InnerLLM.DefaultPool = "http_doc"
+	cfg.InnerLLM.Pools = map[string]config.LLMPoolConfig{
+		"http_doc": {
+			Mode:      "http",
+			Kind:      "anthropic_messages",
+			Endpoint:  "http://127.0.0.1:8080/v1/messages",
+			Model:     "model-a",
+			MaxTokens: 16384,
+		},
+	}
+
+	prov := &memoryDocProvider{
+		docID:    "sandbox-doc-1",
+		title:    "受控副本",
+		revision: 1,
+		sections: []dockernel.WorkspaceSection{
+			{SectionID: "blk_001", Heading: "决策", Level: 1, Protected: false, Content: "待撰写"},
+		},
+	}
+	docK := dockernel.New(cfg, prov, nil)
+	httpClient := &stubLLM{
+		fn: func(req llm.CompletionRequest) (llm.CompletionResponse, error) {
+			if req.MaxTokens != 16384 {
+				t.Fatalf("expected pool MaxTokens=16384, got %d", req.MaxTokens)
+			}
+			body := "# 核心结论与待决策项\n\n结论：通过，下一步推进。\n<svg viewBox=\"0 0 100 50\"></svg><svg viewBox=\"0 0 100 50\"></svg>"
+			respJSON, _ := json.Marshal(map[string]any{
+				"status":      "OK",
+				"summary":     "已完成文档更新。",
+				"doc_updates": map[string]string{"blk_001": body},
+			})
+			return llm.CompletionResponse{Content: string(respJSON)}, nil
+		},
+	}
+
+	worker := NewWorker(cfg, docK, nil, httpClient, nil)
+	res, err := worker.Run(context.Background(), mcp.SidecarWorkerRequest{
+		Mode: "doc", AssetRef: "target_doc", AssetType: "doc", DocID: "sandbox-doc-1", Pool: "http_doc", TaskBrief: "撰写",
+	})
+	if err != nil {
+		t.Fatalf("http doc run failed: %v", err)
+	}
+	ver := res.Payload["verification"].(map[string]any)["doc_gate"].(map[string]any)
+	if ver["passed"] != true {
+		t.Fatalf("expected doc_gate passed, got %+v", ver)
+	}
+}
+
+func TestWorkerDocAgentMultiTurnSandboxAndRecovery(t *testing.T) {
+	cfg := config.Default()
+	cfg.Domains.ControlledDocs = []string{"sandbox-doc-2"}
+	cfg.Domains.DocRefs = map[string]string{"target_doc": "sandbox-doc-2"}
+	cfg.Sidecar.MinDocCards = 2
+	refDir := t.TempDir()
+	refFile := filepath.Join(refDir, "ab_table.json")
+	_ = os.WriteFile(refFile, []byte(`{"metric":91.6}`), 0o644)
+	cfg.Sidecar.DocReferenceFiles = map[string][]string{"target_doc": {refFile}}
+	cfg.InnerLLM.DefaultPool = "agent_pool"
+	cfg.InnerLLM.Pools = map[string]config.LLMPoolConfig{
+		"agent_pool": {Mode: "worktree_agent", MaxTokens: 16384, AgentMaxTurns: 45},
+	}
+
+	prov := &memoryDocProvider{
+		docID:    "sandbox-doc-2",
+		title:    "受控副本",
+		revision: 1,
+		sections: []dockernel.WorkspaceSection{
+			{SectionID: "blk_001", Heading: "决策", Level: 1, Protected: false, Content: "待撰写"},
+			{SectionID: "audit_anchor", Heading: "归档保护区", Level: 1, Protected: true, Content: "不可修改保护内容"},
+		},
+	}
+	docK := dockernel.New(cfg, prov, nil)
+	repoK := repokernel.New(cfg, nil)
+
+	agentClient := &stubAgentLLM{
+		agentPool: true,
+		fn: func(req llm.CompletionRequest) (llm.CompletionResponse, error) {
+			if req.Agent != nil {
+				if req.Agent.MaxTurns != defaultDocMaxTurns {
+					t.Fatalf("expected doc agent MaxTurns=%d, got %d", defaultDocMaxTurns, req.Agent.MaxTurns)
+				}
+				// Verify protected section and fixtures are passed as read-only ExtraMounts.
+				var foundProt, foundFix bool
+				var workDir string
+				for _, m := range req.Agent.ExtraMounts {
+					if m.Target == "/work/sections/audit_anchor.md" && !m.Writable {
+						foundProt = true
+						workDir = filepath.Dir(filepath.Dir(m.Source))
+					}
+					if m.Target == "/work/fixtures" && !m.Writable {
+						foundFix = true
+					}
+				}
+				if !foundProt || !foundFix || workDir == "" {
+					t.Fatalf("missing protected/fixtures ro mounts: %+v", req.Agent.ExtraMounts)
+				}
+				newSec := "# 核心结论与待决策项\n\n结论：净压缩 91.6%，建议立项推进下一步。\n\n" +
+					`<svg viewBox="0 0 600 200"><text>A</text></svg>` + "\n" +
+					`<svg viewBox="0 0 600 200"><text>B</text></svg>`
+				_ = os.WriteFile(filepath.Join(workDir, "sections", "blk_001.md"), []byte(newSec), 0o600)
+				// Simulate error_max_turns with empty final result but rich AgentNotes!
+				return llm.CompletionResponse{
+					FinishReason: "error_max_turns",
+					Agent:        &llm.AgentRun{Turns: 18, ModelRequests: 18, Subtype: "error_max_turns"},
+					AgentNotes:   []string{"已读取 ab_table.json 并改写 blk_001，插入 2 张 SVG 图卡。"},
+				}, nil
+			}
+			// Trajectory synthesis call (HTTP, no Agent).
+			if !strings.HasPrefix(req.TraceTag, "sidecar-synth-doc-") {
+				t.Fatalf("unexpected non-agent trace tag: %s", req.TraceTag)
+			}
+			return llm.CompletionResponse{
+				Content: `{"status":"OK","summary":"已完成 blk_001 撰写并插入 2 张自包含图卡，保护节完好。","metrics":{"compression":"91.6%"}}`,
+			}, nil
+		},
+	}
+
+	worker := NewWorker(cfg, docK, repoK, agentClient, nil)
+	res, err := worker.Run(context.Background(), mcp.SidecarWorkerRequest{
+		Mode: "doc", AssetRef: "target_doc", AssetType: "doc", DocID: "sandbox-doc-2", Pool: "agent_pool", TaskBrief: "重写文档",
+	})
+	if err != nil {
+		t.Fatalf("doc agent run failed: %v", err)
+	}
+	ver := res.Payload["verification"].(map[string]any)
+	dg := ver["doc_gate"].(map[string]any)
+	if dg["passed"] != true || dg["revision"] != "2" || dg["card_count"] != 2 || ver["synthesized"] != true {
+		t.Fatalf("unexpected doc agent verification: %+v", ver)
+	}
+	if len(agentClient.reqs) != 2 {
+		t.Fatalf("expected 1 agent run + 1 synthesis HTTP call, got %d", len(agentClient.reqs))
+	}
+}
+
+func TestWorkerResearchTrajectorySynthesisAndPolicyFailClosed(t *testing.T) {
+	parentDir := t.TempDir()
+	repoDir := filepath.Join(parentDir, "repo")
+	_ = os.MkdirAll(repoDir, 0o755)
+	runGit := func(args ...string) {
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, string(out))
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "t@example.com")
+	runGit("config", "user.name", "t")
+	_ = os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# demo\n"), 0o644)
+	runGit("add", "-A")
+	runGit("commit", "-m", "init")
+
+	cfg := config.Default()
+	cfg.Domains.ControlledPaths = []string{parentDir}
+	cfg.InnerLLM.DefaultPool = "agent_pool"
+	cfg.InnerLLM.Pools = map[string]config.LLMPoolConfig{
+		"agent_pool": {Mode: "worktree_agent", MaxTokens: 16384, AgentMaxTurns: 45},
+	}
+	repoK := repokernel.New(cfg, nil)
+
+	// 1. error_max_turns with AgentNotes -> synthesizes clean JSON.
+	client := &stubAgentLLM{
+		agentPool: true,
+		fn: func(req llm.CompletionRequest) (llm.CompletionResponse, error) {
+			if req.Agent != nil {
+				return llm.CompletionResponse{
+					FinishReason: "error_max_turns",
+					Agent:        &llm.AgentRun{Turns: 22, ModelRequests: 22, Subtype: "error_max_turns"},
+					AgentNotes:   []string{"Checked README.md L1-L1: confirms repository demo entry."},
+				}, nil
+			}
+			if !strings.HasPrefix(req.TraceTag, "sidecar-synth-research-") {
+				t.Fatalf("expected synthesis trace tag, got %s", req.TraceTag)
+			}
+			return llm.CompletionResponse{
+				Content: `{"status":"OK","summary":"已核实 README.md 入口说明。","findings":[{"path":"README.md","lines":"L1-L1","symbol":"demo","claim":"仓库说明入口","verified":true}]}`,
+			}, nil
+		},
+	}
+	worker := NewWorker(cfg, nil, repoK, client, nil)
+	res, err := worker.Run(context.Background(), mcp.SidecarWorkerRequest{
+		Mode: "research", AssetRef: "repo_main", AssetType: "repo", TargetPath: repoDir, Pool: "agent_pool", TaskBrief: "inspect",
+	})
+	if err != nil {
+		t.Fatalf("research synthesis failed: %v", err)
+	}
+	ver := res.Payload["verification"].(map[string]any)
+	if ver["synthesized"] != true || ver["agent_turns"] != 22 {
+		t.Fatalf("expected synthesized=true agent_turns=22, got %+v", ver)
+	}
+
+	// 2. POLICY_DENIED must NEVER synthesize.
+	policyClient := &stubAgentLLM{
+		agentPool: true,
+		fn: func(req llm.CompletionRequest) (llm.CompletionResponse, error) {
+			return llm.CompletionResponse{AgentNotes: []string{"should not synthesize"}}, errors.New("POLICY_DENIED: unexpected inner agent model")
+		},
+	}
+	pWorker := NewWorker(cfg, nil, repoK, policyClient, nil)
+	if _, err := pWorker.Run(context.Background(), mcp.SidecarWorkerRequest{
+		Mode: "research", AssetRef: "repo_main", AssetType: "repo", TargetPath: repoDir, Pool: "agent_pool", TaskBrief: "inspect",
+	}); err == nil || !strings.Contains(err.Error(), "POLICY_DENIED") {
+		t.Fatalf("expected POLICY_DENIED, got %v", err)
+	}
+	if len(policyClient.reqs) != 1 {
+		t.Fatalf("expected no synthesis call after POLICY_DENIED, got %d calls", len(policyClient.reqs))
+	}
+}
+
+func TestWorkerCodeTimeoutHarvestsCopyBeforeCleanupAndStrictLegacySlash(t *testing.T) {
+	parentDir := t.TempDir()
+	repoDir := filepath.Join(parentDir, "repo")
+	_ = os.MkdirAll(filepath.Join(repoDir, "scripts"), 0o755)
+	runGit := func(args ...string) {
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, string(out))
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "t@example.com")
+	runGit("config", "user.name", "t")
+	_ = os.WriteFile(filepath.Join(repoDir, "scripts", "shot.mjs"), []byte("export const wait = false;\n"), 0o644)
+	runGit("add", "-A")
+	runGit("commit", "-m", "init")
+
+	publishTrue := true
+	cfg := config.Default()
+	cfg.Domains.ControlledPaths = []string{parentDir}
+	cfg.Sidecar.CodePublish = &publishTrue
+	cfg.Sidecar.StrictLegacySlash = true
+	cfg.InnerLLM.DefaultPool = "agent_pool"
+	cfg.InnerLLM.Pools = map[string]config.LLMPoolConfig{
+		"agent_pool": {Mode: "worktree_agent", MaxTokens: 16384, AgentMaxTurns: 45},
+	}
+	repoK := repokernel.New(cfg, nil)
+
+	agentClient := &stubAgentLLM{
+		agentPool: true,
+		fn: func(req llm.CompletionRequest) (llm.CompletionResponse, error) {
+			if req.Agent != nil {
+				cmd, err := req.Agent.Launch(context.Background(), nil, []string{"/bin/true"}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var copyPath string
+				for i := 0; i+2 < len(cmd.Args); i++ {
+					if cmd.Args[i] == "--bind" && cmd.Args[i+2] == "/work" {
+						copyPath = cmd.Args[i+1]
+						break
+					}
+				}
+				// Edit in-scope file inside isolated copy, then hit DeadlineExceeded!
+				_ = os.WriteFile(filepath.Join(copyPath, "scripts", "shot.mjs"), []byte("export const wait = true;\n"), 0o644)
+				return llm.CompletionResponse{
+					Agent:      &llm.AgentRun{Turns: 30, ModelRequests: 30},
+					AgentNotes: []string{"Updated scripts/shot.mjs to wait for visible images before capture."},
+				}, context.DeadlineExceeded
+			}
+			if strings.HasPrefix(req.TraceTag, "sidecar-synth-code-") {
+				// Emit a CJK+slash phrase to also verify StrictLegacySlash triggers rewrite!
+				return llm.CompletionResponse{
+					Content: `{"status":"OK","summary":"已完成策略/capture/fail修复。","findings":[{"path":"scripts/shot.mjs","lines":"L1-L1","symbol":"wait","claim":"启用了等待收敛","verified":true}]}`,
+				}, nil
+			}
+			if strings.HasPrefix(req.TraceTag, "sidecar-redaction-rewrite-") {
+				return llm.CompletionResponse{
+					Content: `{"status":"OK","summary":"已完成策略 capture 与 fail 修复。","findings":[{"path":"scripts/shot.mjs","lines":"L1-L1","symbol":"wait","claim":"启用了等待收敛","verified":true}]}`,
+				}, nil
+			}
+			return llm.CompletionResponse{}, errors.New("unexpected call")
+		},
+	}
+
+	worker := NewWorker(cfg, nil, repoK, agentClient, nil)
+	if !worker.StrictLegacySlash {
+		t.Fatal("expected NewWorker to inherit cfg.Sidecar.StrictLegacySlash=true")
+	}
+	res, err := worker.Run(context.Background(), mcp.SidecarWorkerRequest{
+		Mode: "code", AssetRef: "repo_main", AssetType: "repo", TargetPath: repoDir,
+		Pool: "agent_pool", TaskBrief: "fix wait", AllowedPaths: []string{"scripts/"},
+	})
+	if err != nil {
+		t.Fatalf("code timeout recovery failed: %v", err)
+	}
+	ver := res.Payload["verification"].(map[string]any)
+	if !slices.Equal(ver["modified_files"].([]string), []string{"scripts/shot.mjs"}) || ver["timed_out"] != true || ver["synthesized"] != true {
+		t.Fatalf("expected harvested modified_files + timed_out + synthesized, got %+v", ver)
+	}
+	rg := res.Payload["redaction_gate"].(map[string]any)
+	if rg["rewrites"] != 1 {
+		t.Fatalf("expected StrictLegacySlash to trigger 1 self-healing rewrite, got %+v", rg)
+	}
+	// Verify in-scope edit was actually published to repoDir BEFORE cleanup()!
+	got, _ := os.ReadFile(filepath.Join(repoDir, "scripts", "shot.mjs"))
+	if string(got) != "export const wait = true;\n" {
+		t.Fatalf("expected published edit in repoDir, got %q", string(got))
+	}
+}

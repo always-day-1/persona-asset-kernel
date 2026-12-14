@@ -61,8 +61,12 @@ type CompletionResponse struct {
 	Attempts       int `json:"-"`
 	FailedAttempts int `json:"-"`
 	// Agent summarises a worktree session; nil for single calls.
-	Agent  *AgentRun `json:"-"`
-	proofs []attemptProof
+	Agent *AgentRun `json:"-"`
+	// AgentNotes holds the last assistant text blocks from a worktree_agent
+	// session for in-domain synthesis on turn-limit or deadline termination.
+	// Never written to trace logs or returned to L1.
+	AgentNotes []string `json:"-"`
+	proofs     []attemptProof
 }
 
 // AttemptTally accumulates the attempts (HTTP retries included) made by the
@@ -170,6 +174,12 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 			return CompletionResponse{}, errors.New("POLICY_DENIED: pool does not run worktree agents")
 		}
 		timeout = time.Duration(pool.AgentTimeoutSeconds) * time.Second
+		if req.Agent.TimeoutSeconds > 0 {
+			capTimeout := time.Duration(req.Agent.TimeoutSeconds) * time.Second
+			if timeout <= 0 || capTimeout < timeout {
+				timeout = capTimeout
+			}
+		}
 	}
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
