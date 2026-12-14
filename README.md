@@ -217,3 +217,8 @@ persona-asset-kernel mcp-serve --l1-socket /run/ak/l1.sock --l2-socket /run/ak/l
 - Sandbox profile declaration: [`sandbox/profile.json`](sandbox/profile.json)
 - Assistant instructions & skill: [`prompts/instructions.md`](prompts/instructions.md), [`skills/asset-kernel/SKILL.md`](skills/asset-kernel/SKILL.md)
 - BotMux runtime isolation plugin: [`integrations/botmux/`](integrations/botmux/README.md) (`BOTMUX_RUNTIME_PLUGIN` hook applying `L1 ⊂ L2` precision control: the CLI keeps network, `HOME`, hooks and arguments while configured controlled paths, credentials, env keys and `l2.sock` are masked and `l1.sock` is the only kernel entry; synced to the 10-tool L1 contract via `TestBotMuxPluginMatchesServerL1Tools`)
+
+## Contributing
+
+- Configure a GitHub noreply email (`users.noreply.github.com`) for all commits and keep code, messages, and metadata free of internal identifiers or secrets.
+- Pull requests targeting `main` must pass `privacy-check` (`bash scripts/privacy-check.sh`), `go-test`, and `botmux-test` before merge.
