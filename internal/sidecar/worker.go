@@ -292,6 +292,11 @@ func (w *Worker) rewriteBlockedPayload(ctx context.Context, pool string, rw reda
 		"Output ONLY ONE valid JSON object (no markdown fences). " +
 		"ZERO fenced code blocks, ZERO diff hunks, ZERO verbatim code/doc excerpts, ZERO host/sandbox absolute paths, " +
 		"ZERO URLs, ZERO internal hostnames, ZERO IPv4, ZERO emails, ZERO credentials, ZERO long raw hex IDs."
+	if rw.Round > 1 {
+		system += " RETRY ESCALATION: Your previous rewrite attempt STILL triggered the listed violation(s). " +
+			"For every listed field_path, aggressively simplify and paraphrase the field value into short, plain, " +
+			"abstract prose with NO code syntax, NO slashes/hostnames, and NO literal source phrasing, while leaving all non-violating fields untouched."
+	}
 
 	userBytes, err := json.Marshal(map[string]any{
 		"rewrite_round":       rw.Round,

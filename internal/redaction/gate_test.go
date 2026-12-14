@@ -248,6 +248,88 @@ func TestEnforceWithRewriteFieldFeedback8192AndFailClosed(t *testing.T) {
 	}
 }
 
+func TestPackageProseAllowedWhileRealPackageCodeBlocked(t *testing.T) {
+	gate := newTestGate(false)
+
+	allowed := []string{
+		"package structure（目录职责文档）",
+		"package structure documentation section",
+		"package structure",
+		"package layout overview for core module",
+		"The package manager resolves workspace dependencies",
+	}
+	for _, txt := range allowed {
+		v := gate.InspectJSON(map[string]any{
+			"status": "OK",
+			"findings": []any{
+				map[string]any{"path": "README.md", "symbol": txt, "claim": "Module directory guide."},
+			},
+		})
+		if !v.Passed {
+			t.Fatalf("expected package prose %q to pass, got violations: %+v", txt, v.Violations)
+		}
+	}
+
+	blocked := []struct {
+		label string
+		text  string
+	}{
+		{"go_multiline_import", "package main\nimport \"fmt\""},
+		{"go_multiline_blank_func", "package core_pkg // core\n\nfunc Init() {}"},
+		{"go_multiline_type", "package core_pkg\ntype Service struct{}"},
+		{"java_dotted_semicolon", "package com.example.core;"},
+		{"kotlin_dotted", "package com.example.core"},
+		{"single_semicolon", "package core_pkg;"},
+	}
+	for _, tc := range blocked {
+		v := gate.InspectJSON(map[string]any{
+			"status": "OK",
+			"findings": []any{
+				map[string]any{"claim": tc.text},
+			},
+		})
+		if v.Passed {
+			t.Fatalf("case %s (%q): expected INLINE_CODE_EXCERPT_DENIED, got pass", tc.label, tc.text)
+		}
+		assertHasViolation(t, v, "findings[0].claim", "INLINE_CODE_EXCERPT_DENIED")
+	}
+}
+
+func TestCredentialPatternsStrictWithoutSubstringFalsePositives(t *testing.T) {
+	gate := newTestGate(false)
+
+	allowed := []string{
+		"Registered skills include workflow-task-pack and precheck-runner.",
+		"disk-usage-report and risk-score-card are safe identifiers.",
+		"Uses standard Bearer auth header semantics without exposing token values.",
+	}
+	for _, txt := range allowed {
+		v := gate.InspectJSON(map[string]any{"status": "OK", "summary": txt})
+		if !v.Passed {
+			t.Fatalf("expected benign text %q to pass, got violations: %+v", txt, v.Violations)
+		}
+	}
+
+	blocked := []struct {
+		label string
+		text  string
+		rule  string
+	}{
+		{"fine_grained_gh_pat", "token " + "github_pat_" + strings.Repeat("aB1_", 6), "CRED_GITHUB_PAT"},
+		{"classic_gh_pat", "token " + "ghp_" + strings.Repeat("X9", 12), "CRED_GITHUB_PAT"},
+		{"sk_proj", "key " + "sk-proj-" + strings.Repeat("a1B2", 6), "CRED_SK_KEY"},
+		{"sk_ant", "key " + "sk-ant-" + strings.Repeat("c3D4", 6), "CRED_SK_KEY"},
+		{"bearer_lower_base64", "header: bearer " + strings.Repeat("Ab1+/=", 4), "CRED_BEARER"},
+	}
+	for _, tc := range blocked {
+		v := gate.InspectJSON(map[string]any{"status": "OK", "summary": tc.text})
+		if v.Passed {
+			t.Fatalf("case %s: expected %s block, got pass", tc.label, tc.rule)
+		}
+		assertHasViolation(t, v, "summary", tc.rule)
+	}
+}
+
 func assertHasViolation(t *testing.T, v Verdict, fieldPath, ruleID string) {
 	t.Helper()
 	for _, item := range v.Violations {

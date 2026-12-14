@@ -124,7 +124,7 @@ var (
 	diffHunkRX   = regexp.MustCompile(`(?m)(?:^diff --git a/\S+ b/\S+|^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@|^--- a/\S+\r?\n\+\+\+ b/\S+)`)
 
 	inlineCodeStmtRX = regexp.MustCompile(
-		`(?m)(?:\b(?:const|let|var)\s+[A-Za-z_$]\w*\s*=|\b(?:export\s+(?:default\s+)?(?:async\s+)?)?function\s+[A-Za-z_$]\w*\s*\(|\bimport\s+\{[^}]+\}\s+from\b|\bpackage\s+[A-Za-z_]\w*\b|\bfunc\s+(?:\([^)]*\)\s*)?[A-Za-z_]\w*\s*\(|\bdef\s+[A-Za-z_]\w*\s*\([^)]*\)\s*:|\b[A-Za-z_]\w*\s*:=\s*[^=\s]|\breturn\s+[A-Za-z_]\w*\.[A-Za-z_]\w*\(|\s=>\s*\{)`,
+		`(?m)(?:\b(?:const|let|var)\s+[A-Za-z_$]\w*\s*=|\b(?:export\s+(?:default\s+)?(?:async\s+)?)?function\s+[A-Za-z_$]\w*\s*\(|\bimport\s+\{[^}]+\}\s+from\b|\bpackage\s+[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)+(?:\s*;|\b)|^\s*package\s+[A-Za-z_]\w*\s*;|^\s*package\s+[a-z_][a-z0-9_]*[ \t]*(?://[^\n]*)?\r?\n(?:[ \t]*\r?\n)*[ \t]*(?:(?:import|func|type|const|var|class|interface|package)\b|//|/\*)|\bfunc\s+(?:\([^)]*\)\s*)?[A-Za-z_]\w*\s*\(|\bdef\s+[A-Za-z_]\w*\s*\([^)]*\)\s*:|\b[A-Za-z_]\w*\s*:=\s*[^=\s]|\breturn\s+[A-Za-z_]\w*\.[A-Za-z_]\w*\(|\s=>\s*\{)`,
 	)
 	codePunctRX = regexp.MustCompile(`(?:=|:=|=>|\(\)|\{|\}|;|\.\w+\()`)
 
@@ -134,10 +134,10 @@ var (
 		rx *regexp.Regexp
 	}{
 		{"CRED_PRIVATE_KEY", regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*` + `PRIVATE` + `\s+KEY-----`)},
-		{"CRED_GITHUB_PAT", regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b`)},
+		{"CRED_GITHUB_PAT", regexp.MustCompile(`\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b`)},
 		{"CRED_AWS_KEY", regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)},
 		{"CRED_SK_KEY", regexp.MustCompile(`\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b`)},
-		{"CRED_BEARER", regexp.MustCompile(`Bearer\s+[A-Za-z0-9._-]{24,}`)},
+		{"CRED_BEARER", regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._+/=-]{20,}`)},
 		{"CRED_TENANT_TOKEN", regexp.MustCompile(`\b(?:t|u)-[a-z0-9]{20,}\b`)},
 		{"CRED_SECRET_ASSIGN", regexp.MustCompile(`(?i)\b(?:api_key|api_secret|access_token|app_secret|client_secret|private_key|password)\s*[:=]\s*['"][^'"\s]{12,}['"]`)},
 	}
@@ -548,7 +548,7 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 		}
 		if inlineCodeStmtRX.MatchString(s) {
 			add(fp, "INLINE_CODE_EXCERPT_DENIED", "raw_source",
-				"Remove raw code statements (const/let/func/def/import/return/assignments) in this field; cite relative path, symbol name, line range, and prose summary only.")
+				"Remove raw code statements (const/let/var assignments, func/function/def signatures, import/package declarations, return calls, or arrow blocks) in this field; cite relative path, symbol name, line range, and plain prose summary only.")
 		}
 		if HasHostAbsolutePath(s) {
 			add(fp, "HOST_ABS_PATH_DENIED", "plan_a_boundary",

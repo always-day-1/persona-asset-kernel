@@ -273,7 +273,7 @@ func TestWorkerCodeModeHarvestsAllowedScopeAndRewritesRedactionWith8192(t *testi
 		t.Fatal("node_modules should be stripped from worktree")
 	}
 
-	// Verify fail-closed when rewriter keeps leaking.
+	// Verify fail-closed when rewriter keeps leaking, and verify round 2 includes retry escalation guidance.
 	badRewriter := &stubLLM{
 		fn: func(_ llm.CompletionRequest) (llm.CompletionResponse, error) {
 			return llm.CompletionResponse{Content: `{"status":"OK","summary":"still /data00/leak/a.go"}`}, nil
@@ -289,6 +289,15 @@ func TestWorkerCodeModeHarvestsAllowedScopeAndRewritesRedactionWith8192(t *testi
 		Pool: "primary_agent", TaskBrief: "inspect",
 	}); err == nil || err.Error() != redaction.CodeBlocked {
 		t.Fatalf("expected fail-closed %s, got %v", redaction.CodeBlocked, err)
+	}
+	if len(badRewriter.reqs) != 2 {
+		t.Fatalf("expected 2 rewrite rounds, got %d", len(badRewriter.reqs))
+	}
+	if strings.Contains(badRewriter.reqs[0].SystemPrompt, "RETRY ESCALATION") {
+		t.Fatal("round 1 rewrite prompt should not contain retry escalation")
+	}
+	if !strings.Contains(badRewriter.reqs[1].SystemPrompt, "RETRY ESCALATION") {
+		t.Fatal("round 2 rewrite prompt should contain retry escalation guidance")
 	}
 }
 
