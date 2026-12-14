@@ -784,3 +784,115 @@ func TestWorkerDocCommitAllowsEditableLevel1BeforeProtectedLevel2(t *testing.T) 
 		t.Fatalf("protected level-2 section mutated: %q", prov.sections[2].Content)
 	}
 }
+
+func TestWorkerSynthesizesFromToolTrajectoryWhenAssistantNotesEmpty(t *testing.T) {
+	parentDir := t.TempDir()
+	repoDir := filepath.Join(parentDir, "repo")
+	_ = os.MkdirAll(filepath.Join(repoDir, "scripts"), 0o755)
+	runGit := func(args ...string) {
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, string(out))
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "t@example.com")
+	runGit("config", "user.name", "t")
+	_ = os.WriteFile(filepath.Join(repoDir, "scripts", "entry.mjs"), []byte("export const ready = false;\n"), 0o644)
+	runGit("add", "-A")
+	runGit("commit", "-m", "init")
+
+	publishTrue := true
+	cfg := config.Default()
+	cfg.Domains.ControlledPaths = []string{parentDir}
+	cfg.Sidecar.CodePublish = &publishTrue
+	cfg.InnerLLM.DefaultPool = "agent_pool"
+	cfg.InnerLLM.Pools = map[string]config.LLMPoolConfig{
+		"agent_pool": {Mode: "worktree_agent", MaxTokens: 16384, AgentMaxTurns: 45},
+	}
+	repoK := repokernel.New(cfg, nil)
+
+	// 1. Research hits error_max_turns with zero assistant text, only tool trajectory notes.
+	var capturedResearchSynthPrompt string
+	resClient := &stubAgentLLM{
+		agentPool: true,
+		fn: func(req llm.CompletionRequest) (llm.CompletionResponse, error) {
+			if req.Agent != nil {
+				if req.Agent.MaxTurns != defaultResearchMaxTurns {
+					t.Fatalf("expected research MaxTurns=%d, got %d", defaultResearchMaxTurns, req.Agent.MaxTurns)
+				}
+				return llm.CompletionResponse{
+					FinishReason: "error_max_turns",
+					Agent:        &llm.AgentRun{Turns: 30, ModelRequests: 30, Subtype: "error_max_turns"},
+					AgentToolNotes: []string{
+						"[Read scripts/entry.mjs]: line 1 defines ready flag",
+					},
+				}, nil
+			}
+			capturedResearchSynthPrompt = req.UserPrompt
+			return llm.CompletionResponse{
+				Content: `{"status":"OK","summary":"已核实脚本入口状态标识。","findings":[{"path":"scripts/entry.mjs","lines":"L1-L1","symbol":"ready","claim":"默认就绪标识为假","verified":true}]}`,
+			}, nil
+		},
+	}
+	resWorker := NewWorker(cfg, nil, repoK, resClient, nil)
+	rOut, err := resWorker.Run(context.Background(), mcp.SidecarWorkerRequest{
+		Mode: "research", AssetRef: "repo_main", AssetType: "repo", TargetPath: repoDir, Pool: "agent_pool", TaskBrief: "inspect entry",
+	})
+	if err != nil {
+		t.Fatalf("research tool-trajectory synthesis failed: %v", err)
+	}
+	if !strings.Contains(capturedResearchSynthPrompt, "scripts/entry.mjs") || !strings.Contains(capturedResearchSynthPrompt, "defines ready flag") {
+		t.Fatalf("synthesis prompt did not include AgentToolNotes: %s", capturedResearchSynthPrompt)
+	}
+	if rOut.Payload["status"] != "OK" {
+		t.Fatalf("expected OK synthesized payload, got %+v", rOut.Payload)
+	}
+
+	// 2. Code hits error_max_turns after tests pass with zero assistant text; tool trajectory feeds synthesizer.
+	var capturedCodeSynthPrompt string
+	codeClient := &stubAgentLLM{
+		agentPool: true,
+		fn: func(req llm.CompletionRequest) (llm.CompletionResponse, error) {
+			if req.Agent != nil {
+				cmd, err := req.Agent.Launch(context.Background(), nil, []string{"/bin/true"}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var copyPath string
+				for i := 0; i+2 < len(cmd.Args); i++ {
+					if cmd.Args[i] == "--bind" && cmd.Args[i+2] == "/work" {
+						copyPath = cmd.Args[i+1]
+						break
+					}
+				}
+				_ = os.WriteFile(filepath.Join(copyPath, "scripts", "entry.mjs"), []byte("export const ready = true;\n"), 0o644)
+				return llm.CompletionResponse{
+					FinishReason: "error_max_turns",
+					Agent:        &llm.AgentRun{Turns: 36, ModelRequests: 36, Subtype: "error_max_turns"},
+					AgentToolNotes: []string{
+						"[Bash node --test scripts/entry.test.mjs]: tests 30, pass 30, fail 0, skipped 0",
+					},
+				}, nil
+			}
+			capturedCodeSynthPrompt = req.UserPrompt
+			return llm.CompletionResponse{
+				Content: `{"status":"OK","summary":"已更新入口标识并通过全部 30 项测试。","findings":[{"path":"scripts/entry.mjs","lines":"L1-L1","symbol":"ready","claim":"已设为真","verified":true}],"test_results":{"passed":30,"failed":0,"skipped":0}}`,
+			}, nil
+		},
+	}
+	codeWorker := NewWorker(cfg, nil, repoK, codeClient, nil)
+	cOut, err := codeWorker.Run(context.Background(), mcp.SidecarWorkerRequest{
+		Mode: "code", AssetRef: "repo_main", AssetType: "repo", TargetPath: repoDir,
+		Pool: "agent_pool", TaskBrief: "enable ready", AllowedPaths: []string{"scripts/"},
+	})
+	if err != nil {
+		t.Fatalf("code tool-trajectory synthesis failed: %v", err)
+	}
+	if !strings.Contains(capturedCodeSynthPrompt, "pass 30, fail 0, skipped 0") {
+		t.Fatalf("code synthesis prompt missing Bash test summary: %s", capturedCodeSynthPrompt)
+	}
+	if cOut.Payload["status"] != "OK" {
+		t.Fatalf("expected OK synthesized code payload, got %+v", cOut.Payload)
+	}
+}

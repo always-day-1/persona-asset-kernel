@@ -7,25 +7,29 @@ description: Operate the 2-tool lightweight Sidecar Asset Kernel MCP server (`li
 
 Scope: only controlled repositories and documents declared in kernel config route through `mcp__asset_kernel__*` (`L1 ⊂ L2`); undeclared open-domain assets stay with normal tools.
 
-1. **Discover assets (`list_assets`)**:
+1. **Discover assets and decompose the request (`list_assets`)**:
    - Call `list_assets {}` once at the start of work to obtain registered `asset_ref` handles, `asset_type` (`repo` | `doc`), `allowed_modes`, `allowed_paths`, masked document section outlines, and `max_worker_calls`.
    - Never invent or guess an `asset_ref`; pass registered handles verbatim.
+   - Before dispatching workers, extract three checklists from the user's request: (a) all required deliverables and sub-questions (including operational routing and handoff context checklists when requested), (b) concrete edge states or acceptance conditions, and (c) explicit negative constraints (such as "diagnosis only, no fix proposals" or "do not fabricate contacts").
 
-2. **Dispatch consolidated tasks (`l2_worker_run`)**:
-   - Consolidate all questions or implementation goals for a target asset into 1–2 `l2_worker_run` calls to stay well inside the hard session `max_worker_calls` budget (default `5`).
+2. **Dispatch consolidated tasks with lossless cross-hop handoff (`l2_worker_run`)**:
+   - Consolidate related questions or implementation goals for one asset into 1–2 `l2_worker_run` calls to stay well inside the hard session `max_worker_calls` budget (default `5`), covering every relevant registered asset on multi-asset tasks.
    - Arguments:
-     - `mode`: `"research"` (read-only repo analysis), `"doc"` (sandboxed document rewrite committed through `dockernel` optimistic lock + protected-section + readback + `doc-craft` gate), or `"code"` (isolated worktree edit harvested through `harvestAgent` scope & dependency-directory stripping).
+     - `mode`: `"research"` (read-only repo analysis), `"doc"` (sandboxed document rewrite committed through `dockernel` optimistic lock, protected-section check, readback, and `doc-craft` gate), or `"code"` (isolated worktree edit harvested through `harvestAgent` scope and dependency-directory stripping).
      - `asset_ref`: exact registered handle from `list_assets`.
      - `task_brief`: clear natural-language engineering brief describing goals, constraints, and expected outputs.
-     - `focus_questions` (optional): list of concrete sub-questions, edge cases, or verification checks.
+     - `focus_questions` (optional): concrete sub-questions, edge cases, caller entry points, or verification checks.
      - `pool` (optional): authorized inner LLM pool override; omit to use the server's configured mode routing.
+   - **Lossless cross-hop handoff**: whenever `research` uncovers concrete edge states, state-machine or readiness conditions, multiple caller entry points, dependency constraints, or unresolved checks, carry every relevant constraint explicitly into the next `code`, `doc`, or follow-up `research` call's `task_brief` and `focus_questions` without dropping details.
 
-3. **Keep the L1 boundary clean (zero raw identifiers)**:
-   - Before every call, ensure `task_brief` and `focus_questions` contain zero host absolute paths, `~/` paths, URLs, Git remotes, internal hostnames, emails, or tokens/credentials. Use plain repository-relative paths (e.g. `scripts/shot.mjs`, `internal/mcp/sidecar.go`).
+3. **Keep the L1 boundary clean (zero raw identifiers and slash hygiene)**:
+   - Before every call, ensure `task_brief` and `focus_questions` contain zero host absolute paths, `~/` paths, URLs, Git remotes, internal hostnames, IPv4 addresses, emails, or tokens and credentials.
+   - Use `/` only inside plain repository-relative file paths (for example, `scripts/shot.mjs`, `internal/mcp/sidecar.go`). Do not use leading slashes for route names or join ordinary prose concepts with `/` (use commas, `、`, or `and`).
    - On `ASSET_RAW_IDENTIFIER_DENIED` (`recoverable=true`), strip the raw identifier and retry with the registered `asset_ref` and relative file paths without quoting the rejected string.
 
-4. **Verify worker outputs and respect fail-closed gates**:
-   - `research` returns redacted `summary`, `findings[]`, `recommendations[]`, and `gaps[]` (no raw source snippets or diff hunks).
-   - `doc` returns `verification.doc_gate` (`passed`, `revision`, `changed_sections`, `protected_intact`, `readback_ok`, `craft_passed`, `card_count`, `sections`). Only treat the document update as complete when `doc_gate.passed` is `true`.
-   - `code` returns `verification` (`modified_files`, `reverted_count`, `stripped_count`, `harvest_applied`). Out-of-scope edits and dependency directories (`node_modules`, `.pnpm-store`, `__pycache__`, etc.) are stripped deterministically by `harvestAgent`.
-   - Every response passes `OutboundRedactionGate` (field-level violation attribution + up to `max_redaction_retries` 8192-token compliance rewrites, fail-closed with `OUTBOUND_REDACTION_BLOCKED` if still non-compliant).
+4. **Close the verification loop and reconcile before final delivery**:
+   - `research`: verify relative paths, line numbers, symbols, branches, and counterexamples. If the worker returns `status=PARTIAL` or `verification.synthesized=true` with core gaps and `worker_budget.remaining > 0`, dispatch one targeted follow-up call narrowed to the missing checks.
+   - `doc`: require `verification.doc_gate.passed == true` (`revision`, `changed_sections`, `protected_intact`, `readback_ok`, `craft_passed`, `card_count`). Follow up if metrics or gates remain incomplete and budget allows.
+   - `code`: require both targeted edge-case tests and any available repository full or end-to-end test scripts to run with exact commands, exit codes, and pass, fail, and skip counts, verifying all affected entry points instead of inferring end-to-end safety from one local test. Reconcile your summary against deterministic `verification` fields (`modified_files`, `reverted_count`, `stripped_count`, `harvest_applied`).
+   - **Pre-delivery gate**: check every user deliverable (including escalation routing and required handoff context such as scenario, region, and redacted request identifiers where applicable), enforce every explicit negative constraint above default templates (deleting any out-of-scope suggestions), and keep verified facts, inferences, and unverified gaps strictly separated.
+   - Every response passes `OutboundRedactionGate` (field-level violation attribution plus up to `max_redaction_retries` 8192-token compliance rewrites, fail-closed with `OUTBOUND_REDACTION_BLOCKED` if still non-compliant).
