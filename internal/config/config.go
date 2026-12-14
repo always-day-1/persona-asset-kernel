@@ -50,6 +50,19 @@ type SidecarConfig struct {
 	AllowedPools            []string            `json:"allowed_pools,omitempty"`
 	RepoAllowedPaths        map[string][]string `json:"repo_allowed_paths,omitempty"`
 	DependencyByproductDirs []string            `json:"dependency_byproduct_dirs,omitempty"`
+	// CodePublish controls whether mode=code publishes harvested in-scope edits
+	// back to the target writable worktree (default true). Set false to run in
+	// zero-mutation isolated-copy mode where the target worktree is never modified.
+	CodePublish *bool `json:"code_publish,omitempty"`
+}
+
+// ShouldPublishCode reports whether mode=code should publish harvested edits
+// back to the target writable worktree (defaults to true when unset).
+func (s SidecarConfig) ShouldPublishCode() bool {
+	if s.CodePublish == nil {
+		return true
+	}
+	return *s.CodePublish
 }
 
 type DomainsConfig struct {

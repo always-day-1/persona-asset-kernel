@@ -36,6 +36,32 @@ func (k *Kernel) SnapshotWorktree(ctx context.Context, worktree string) (*wtSnap
 	return snap, root, nil
 }
 
+// ValidateGitRepo verifies that targetPath is an authorized directory backed
+// by a valid git repository root within the configured controlled_paths.
+func (k *Kernel) ValidateGitRepo(ctx context.Context, targetPath string) (string, error) {
+	return k.authorizedRepo(ctx, targetPath)
+}
+
+// MaterializeIsolatedCopy captures a baseline snapshot of targetPath and
+// materializes an isolated temporary working copy (without host .git metadata)
+// for a sandboxed L2 code worker session. Callers must invoke cleanup.
+func (k *Kernel) MaterializeIsolatedCopy(ctx context.Context, targetPath string) (*wtSnapshot, string, func(), error) {
+	snap, _, err := k.SnapshotWorktree(ctx, targetPath)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	copyDir, err := os.MkdirTemp("", "asset-kernel-code-copy-")
+	if err != nil {
+		return nil, "", nil, err
+	}
+	cleanup := func() { _ = forceRemoveAll(copyDir) }
+	if err := snap.materialize(copyDir); err != nil {
+		cleanup()
+		return nil, "", nil, err
+	}
+	return snap, copyDir, cleanup, nil
+}
+
 // HarvestWorktreeFromCopy runs harvestAgentWithDeps on editedCopy against base,
 // enforces allowedPaths and strips dependency/cache byproducts, and atomically
 // publishes ONLY the in-scope delta to the target worktree root.
@@ -45,6 +71,21 @@ func (k *Kernel) HarvestWorktreeFromCopy(
 	editedCopy string,
 	allowedPaths []string,
 	depDirs []string,
+) (HarvestScopeResult, error) {
+	return k.HarvestCopyResult(ctx, base, editedCopy, allowedPaths, depDirs, true)
+}
+
+// HarvestCopyResult runs harvestAgentWithDeps on editedCopy against base,
+// enforces allowedPaths and strips dependency/cache byproducts. When publish is
+// true, ONLY the in-scope delta is atomically published to base.root; when
+// publish is false, base.root stays untouched (zero-mutation isolated mode).
+func (k *Kernel) HarvestCopyResult(
+	ctx context.Context,
+	base *wtSnapshot,
+	editedCopy string,
+	allowedPaths []string,
+	depDirs []string,
+	publish bool,
 ) (HarvestScopeResult, error) {
 	if base == nil {
 		return HarvestScopeResult{}, errors.New("INVALID_BASE_SNAPSHOT")
@@ -59,7 +100,7 @@ func (k *Kernel) HarvestWorktreeFromCopy(
 	}
 	view := repoSnapshotView{before: base, after: turn.next}
 	changes := view.changes()
-	if len(changes) > 0 {
+	if publish && len(changes) > 0 {
 		unlock := k.lockWorktree(base.root)
 		defer unlock()
 		if err := view.publish(ctx, changes, func() error { return nil }); err != nil {

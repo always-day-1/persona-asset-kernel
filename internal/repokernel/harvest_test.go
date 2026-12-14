@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
@@ -159,5 +160,58 @@ func TestHarvestWorktreeFromCopyStripsNodeModulesEvenWithoutExplicitAllowedPaths
 	}
 	if _, err := os.Lstat(filepath.Join(dir, "node_modules")); !os.IsNotExist(err) {
 		t.Fatalf("node_modules must never be published into target worktree")
+	}
+}
+
+func TestValidateGitRepoAndZeroMutationIsolatedCopy(t *testing.T) {
+	dir, _ := initHarvestGitRepo(t)
+	parentDir := filepath.Dir(dir)
+	cfg := config.Default()
+	cfg.Domains.ControlledPaths = []string{parentDir}
+	k := New(cfg, nil)
+
+	// Non-git parent directory must be rejected deterministically.
+	if _, err := k.ValidateGitRepo(context.Background(), parentDir); err == nil || !strings.Contains(err.Error(), "INVALID_GIT_WORKTREE") {
+		t.Fatalf("expected INVALID_GIT_WORKTREE on parent dir, got %v", err)
+	}
+	if root, err := k.ValidateGitRepo(context.Background(), dir); err != nil || root == "" {
+		t.Fatalf("expected valid git repo, got root=%q err=%v", root, err)
+	}
+
+	// MaterializeIsolatedCopy + HarvestCopyResult(publish=false) filters scope and leaves source untouched.
+	base, copyDir, cleanup, err := k.MaterializeIsolatedCopy(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("MaterializeIsolatedCopy: %v", err)
+	}
+	defer cleanup()
+
+	if err := os.WriteFile(filepath.Join(copyDir, "scripts", "shot.mjs"), []byte("export const v = 42;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(copyDir, "README.md"), []byte("# out of scope\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nm := filepath.Join(copyDir, "node_modules", "dep", "index.js")
+	if err := os.MkdirAll(filepath.Dir(nm), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nm, []byte("module.exports = 1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := k.HarvestCopyResult(context.Background(), base, copyDir, []string{"scripts/"}, nil, false)
+	if err != nil {
+		t.Fatalf("HarvestCopyResult(publish=false): %v", err)
+	}
+	if !slices.Equal(res.ModifiedFiles, []string{"scripts/shot.mjs"}) {
+		t.Fatalf("expected only scripts/shot.mjs, got %+v", res)
+	}
+	if res.RevertedCount != 1 || res.StrippedCount == 0 {
+		t.Fatalf("expected reverted=1 and stripped>0, got %+v", res)
+	}
+	// Target repo must remain 100% untouched when publish=false.
+	orig, err := os.ReadFile(filepath.Join(dir, "scripts", "shot.mjs"))
+	if err != nil || string(orig) != "export const v = 1;\n" {
+		t.Fatalf("target repo was modified in publish=false mode: %q err=%v", string(orig), err)
 	}
 }
