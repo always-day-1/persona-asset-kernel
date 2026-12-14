@@ -31,7 +31,7 @@ flowchart LR
 关键约束：
 1. **传输层绑定权限**：调用层由 Unix Socket（`l1.sock` / `l2.sock`，模式 `0600`，父目录 `0700`，Linux `SO_PEERCRED` 校验同 UID）决定，请求参数中出现 `caller_tier`/`tier` 直接返回 `-32002`。
 2. **固定 2 工具契约**：服务端、Go `mcp-bridge`、Persona 清单与 BotMux `mcp.mjs` 四处白名单由跨语言单测锁死，仅暴露 `list_assets` 与 `l2_worker_run`。
-3. **会话预算与池白名单**：单会话默认硬上限 `5` 次 `l2_worker_run`（硬顶 `20` 次），引导 L1 合并子问题；模型池由 `sidecar.mode_pools` / `default_pool` / `doc_pool` 路由，仅允许覆盖至 `allowed_pools`。
+3. **会话预算与池白名单**：单会话默认硬上限 `5` 次 `l2_worker_run`（硬顶 `20` 次），引导 L1 合并子问题；模型池由 `sidecar.mode_pools` / `default_pool` / `doc_pool` 路由，仅允许覆盖至 `allowed_pools`；配置 `mode_allowed_pools[mode]` 后该模式只认自身白名单（如 `code` 锁单池）。`mode_fallback_pools[mode]` 在出站脱敏 fail-closed 时换池重跑 1 次，同过脱敏门禁、不额外扣预算，结果带 `pool_routing` 留痕。
 
 ## L1 MCP 工具契约
 
@@ -88,7 +88,7 @@ persona-asset-kernel harvest-scope --worktree /path/to/worktree --allowed script
 
 ### 3. 双宿主接入
 
-- **Persona 扩展**：[persona-extension.json](persona-extension.json)（`v0.3.0`）声明 `mcp-bridge` 入口与 `["list_assets", "l2_worker_run"]` 白名单，配套 [prompts/instructions.md](prompts/instructions.md) 与 [skills/asset-kernel/SKILL.md](skills/asset-kernel/SKILL.md)。
+- **Persona 扩展**：[persona-extension.json](persona-extension.json)（`v0.3.4`）声明 `mcp-bridge` 入口与 `["list_assets", "l2_worker_run"]` 白名单，配套 [prompts/instructions.md](prompts/instructions.md) 与 [skills/asset-kernel/SKILL.md](skills/asset-kernel/SKILL.md)。
 - **BotMux 插件**：[integrations/botmux/index.mjs](integrations/botmux/index.mjs) 通过 `BOTMUX_RUNTIME_PLUGIN` 为 `claude-code`、`codex`、`antigravity`、`pi` 注入 `bwrap` 精确遮罩与 `mcp.mjs` 2 工具桥接，完整兼容 BotMux PR #5143（保护环境变量、内容寻址快照与宿主冲突自检）。
 
 ## 统计口径与复核边界

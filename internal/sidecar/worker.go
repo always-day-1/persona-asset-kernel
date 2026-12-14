@@ -62,6 +62,8 @@ type Worker struct {
 	MinDocCards int
 	// StrictLegacySlash enables dual-check compatibility with legacy non-CJK-aware slash rules.
 	StrictLegacySlash bool
+	// AuditLog receives one sanitized JSON line per pool fallback (default stderr).
+	AuditLog io.Writer
 }
 
 // NewWorker constructs a production Sidecar L2 Worker.
@@ -73,6 +75,7 @@ func NewWorker(cfg *config.Config, docs *dockernel.Kernel, repo *repokernel.Kern
 		llm:        llmClient,
 		executor:   exec,
 		customExec: exec != nil,
+		AuditLog:   os.Stderr,
 	}
 	if cfg != nil {
 		w.StrictLegacySlash = cfg.Sidecar.StrictLegacySlash
@@ -97,9 +100,79 @@ func isPolicyDenied(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "POLICY_DENIED")
 }
 
-// Run executes one L2 worker request end-to-end and enforces the deterministic
-// OutboundRedactionGate with up to MaxRedactionRetries field-level rewrite rounds.
+// Run executes one L2 worker request end-to-end. When the run fails closed with
+// OUTBOUND_REDACTION_BLOCKED and sidecar.mode_fallback_pools names a different
+// pool for the mode, the whole request is re-executed once on that pool, through
+// the same OutboundRedactionGate. The retry is part of the same L1 worker call.
 func (w *Worker) Run(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp.SidecarWorkerResult, error) {
+	res, err := w.runOnce(ctx, req)
+	fallback := ""
+	if w.cfg != nil {
+		fallback = w.cfg.Sidecar.ModeFallbackPools[req.Mode]
+	}
+	if err == nil || err.Error() != redaction.CodeBlocked || fallback == "" || fallback == req.Pool {
+		if err == nil {
+			annotatePool(res.Payload, req.Pool, "")
+		}
+		return res, err
+	}
+	retry := req
+	retry.Pool = fallback
+	res, err = w.runOnce(ctx, retry)
+	w.auditFallback(req, fallback, err)
+	if err != nil {
+		return mcp.SidecarWorkerResult{}, err
+	}
+	annotatePool(res.Payload, fallback, req.Pool)
+	return res, nil
+}
+
+// annotatePool records the executing pool, and the pool it fell back from, in
+// both the top-level pool_routing object and the verification metadata.
+func annotatePool(payload map[string]any, pool, fallbackFrom string) {
+	if payload == nil || pool == "" {
+		return
+	}
+	routing := map[string]any{"pool": pool}
+	if fallbackFrom != "" {
+		routing["fallback_from_pool"] = fallbackFrom
+		routing["fallback_reason"] = redaction.CodeBlocked
+	}
+	payload["pool_routing"] = routing
+	if ver, ok := payload["verification"].(map[string]any); ok {
+		ver["pool"] = pool
+		if fallbackFrom != "" {
+			ver["fallback_from_pool"] = fallbackFrom
+		}
+	}
+}
+
+func (w *Worker) auditFallback(req mcp.SidecarWorkerRequest, to string, err error) {
+	if w.AuditLog == nil {
+		return
+	}
+	entry := map[string]any{
+		"event":     "sidecar_pool_fallback",
+		"mode":      req.Mode,
+		"asset_ref": req.AssetRef,
+		"from_pool": req.Pool,
+		"to_pool":   to,
+		"reason":    redaction.CodeBlocked,
+		"outcome":   "ok",
+	}
+	if err != nil {
+		code, _, _ := strings.Cut(err.Error(), ":")
+		if code == "" || strings.Trim(code, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != "" {
+			code = "WORKER_ERROR"
+		}
+		entry["outcome"] = "error"
+		entry["error_code"] = code
+	}
+	line, _ := json.Marshal(entry)
+	_, _ = fmt.Fprintf(w.AuditLog, "persona-asset-kernel audit: %s\n", line)
+}
+
+func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp.SidecarWorkerResult, error) {
 	var (
 		docSnap           *dockernel.WorkspaceSnapshot
 		docParagraphs     []string

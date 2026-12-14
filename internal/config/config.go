@@ -41,13 +41,20 @@ type Config struct {
 // SidecarConfig configures the 2-tool lightweight Sidecar L1 surface
 // (`list_assets` + `l2_worker_run`) and its L2 native worker guardrails.
 type SidecarConfig struct {
-	MaxWorkerCalls          int                 `json:"max_worker_calls,omitempty"`
-	MaxRedactionRetries     int                 `json:"max_redaction_retries,omitempty"`
-	RewriteMaxTokens        int                 `json:"rewrite_max_tokens,omitempty"`
-	DefaultPool             string              `json:"default_pool,omitempty"`
-	DocPool                 string              `json:"doc_pool,omitempty"`
-	ModePools               map[string]string   `json:"mode_pools,omitempty"`
-	AllowedPools            []string            `json:"allowed_pools,omitempty"`
+	MaxWorkerCalls      int               `json:"max_worker_calls,omitempty"`
+	MaxRedactionRetries int               `json:"max_redaction_retries,omitempty"`
+	RewriteMaxTokens    int               `json:"rewrite_max_tokens,omitempty"`
+	DefaultPool         string            `json:"default_pool,omitempty"`
+	DocPool             string            `json:"doc_pool,omitempty"`
+	ModePools           map[string]string `json:"mode_pools,omitempty"`
+	AllowedPools        []string          `json:"allowed_pools,omitempty"`
+	// ModeAllowedPools narrows explicit pool overrides per mode. When a mode has
+	// a non-empty list, it is the only authority for that mode: allowed_pools,
+	// default_pool and doc_pool no longer allow other pools.
+	ModeAllowedPools map[string][]string `json:"mode_allowed_pools,omitempty"`
+	// ModeFallbackPools names the pool a mode retries on once when a run fails
+	// closed with OUTBOUND_REDACTION_BLOCKED.
+	ModeFallbackPools       map[string]string   `json:"mode_fallback_pools,omitempty"`
 	RepoAllowedPaths        map[string][]string `json:"repo_allowed_paths,omitempty"`
 	DependencyByproductDirs []string            `json:"dependency_byproduct_dirs,omitempty"`
 	// CodePublish controls whether mode=code publishes harvested in-scope edits
@@ -487,6 +494,30 @@ func (c *Config) normalizeAndValidateSidecar() error {
 			return fmt.Errorf("sidecar.allowed_pools entry %q not found in inner_llm.pools", pool)
 		}
 	}
+	for mode, pools := range sc.ModeAllowedPools {
+		if !validModes[mode] {
+			return fmt.Errorf("sidecar.mode_allowed_pools has unsupported mode %q", mode)
+		}
+		for _, pool := range pools {
+			if _, ok := c.InnerLLM.Pools[pool]; !ok {
+				return fmt.Errorf("sidecar.mode_allowed_pools[%q] entry %q not found in inner_llm.pools", mode, pool)
+			}
+		}
+		if def := c.defaultSidecarPool(mode); len(pools) > 0 && def != "" && !slices.Contains(pools, def) {
+			return fmt.Errorf("sidecar.mode_allowed_pools[%q] must include the mode default pool %q", mode, def)
+		}
+	}
+	for mode, pool := range sc.ModeFallbackPools {
+		if !validModes[mode] {
+			return fmt.Errorf("sidecar.mode_fallback_pools has unsupported mode %q", mode)
+		}
+		if _, ok := c.InnerLLM.Pools[pool]; !ok {
+			return fmt.Errorf("sidecar.mode_fallback_pools[%q] %q not found in inner_llm.pools", mode, pool)
+		}
+		if allowed := sc.ModeAllowedPools[mode]; len(allowed) > 0 && !slices.Contains(allowed, pool) {
+			return fmt.Errorf("sidecar.mode_fallback_pools[%q] %q must be listed in sidecar.mode_allowed_pools[%q]", mode, pool, mode)
+		}
+	}
 	if sc.MinDocCards < 0 || sc.MinDocCards > 20 {
 		return fmt.Errorf("sidecar.min_doc_cards must be between 0 and 20")
 	}
@@ -527,33 +558,49 @@ func (c *Config) normalizeAndValidateSidecar() error {
 	return nil
 }
 
+// defaultSidecarPool returns the pool a Sidecar mode uses when L1 names none:
+// mode_pools[mode], then doc_pool for doc, then sidecar.default_pool, then
+// inner_llm.default_pool.
+func (c *Config) defaultSidecarPool(mode string) string {
+	sc := c.Sidecar
+	if pool := sc.ModePools[mode]; pool != "" {
+		return pool
+	}
+	if mode == "doc" && sc.DocPool != "" {
+		return sc.DocPool
+	}
+	if sc.DefaultPool != "" {
+		return sc.DefaultPool
+	}
+	return c.InnerLLM.DefaultPool
+}
+
 // ResolveSidecarPool selects the authorized inner LLM pool for a Sidecar L2 worker call.
-// Explicit pool overrides are accepted only when listed in AllowedPools or matching a
-// configured default/mode pool; otherwise INNER_LLM_POOL_DENIED is returned.
+// When mode_allowed_pools[mode] is non-empty, an explicit override must be in that
+// list. Otherwise overrides are accepted only when listed in AllowedPools or matching
+// a configured default/mode pool. Anything else returns INNER_LLM_POOL_DENIED.
 func (c *Config) ResolveSidecarPool(mode, requested string) (string, error) {
 	sc := c.Sidecar
 	defaultPool := sc.DefaultPool
 	if defaultPool == "" {
 		defaultPool = c.InnerLLM.DefaultPool
 	}
-	modePool := sc.ModePools[mode]
-	if modePool == "" && mode == "doc" && sc.DocPool != "" {
-		modePool = sc.DocPool
-	}
-	if modePool == "" {
-		modePool = defaultPool
-	}
+	modePool := c.defaultSidecarPool(mode)
 	req := strings.TrimSpace(requested)
 	if req == "" {
 		return modePool, nil
 	}
-	if req == defaultPool || req == modePool || (sc.DocPool != "" && req == sc.DocPool) || slices.Contains(sc.AllowedPools, req) {
-		if _, ok := c.InnerLLM.Pools[req]; !ok && len(c.InnerLLM.Pools) > 0 {
-			return "", fmt.Errorf("INNER_LLM_POOL_DENIED: pool %q not configured", req)
-		}
-		return req, nil
+	authorized := req == defaultPool || req == modePool || (sc.DocPool != "" && req == sc.DocPool) || slices.Contains(sc.AllowedPools, req)
+	if allowed := sc.ModeAllowedPools[mode]; len(allowed) > 0 {
+		authorized = slices.Contains(allowed, req)
 	}
-	return "", fmt.Errorf("INNER_LLM_POOL_DENIED: pool %q is not authorized for sidecar mode %q", req, mode)
+	if !authorized {
+		return "", fmt.Errorf("INNER_LLM_POOL_DENIED: pool %q is not authorized for sidecar mode %q", req, mode)
+	}
+	if _, ok := c.InnerLLM.Pools[req]; !ok && len(c.InnerLLM.Pools) > 0 {
+		return "", fmt.Errorf("INNER_LLM_POOL_DENIED: pool %q not configured", req)
+	}
+	return req, nil
 }
 
 func expandHome(p string) string {

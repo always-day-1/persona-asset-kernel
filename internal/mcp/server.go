@@ -26,7 +26,7 @@ import (
 
 const (
 	ServerName                  = "persona-asset-kernel"
-	ServerVersion               = "0.3.3"
+	ServerVersion               = "0.3.4"
 	ProtocolVersion             = "2024-11-05"
 	CodeControlPlaneLeakBlocked = "CONTROL_PLANE_LEAK_BLOCKED"
 )
