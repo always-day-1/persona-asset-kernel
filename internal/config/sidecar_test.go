@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -152,6 +153,143 @@ func TestSidecarStrictLegacySlashAndRuntimeMountsValidation(t *testing.T) {
 	for _, r := range rejects {
 		if _, err := ParseBytes([]byte(r)); err == nil {
 			t.Fatalf("expected config to be rejected:\n%s", r)
+		}
+	}
+}
+
+const modePoolBase = `
+version: 1
+inner_llm:
+  default_pool: "primary_agent"
+  pools:
+    primary_agent:
+      kind: "anthropic_messages"
+      endpoint: "http://127.0.0.1:8080/v1/messages"
+      model: "agent-model-a"
+    doc_fast:
+      kind: "anthropic_messages"
+      endpoint: "http://127.0.0.1:8080/v1/messages"
+      model: "doc-model-b"
+    restricted_pool:
+      kind: "anthropic_messages"
+      endpoint: "http://127.0.0.1:8080/v1/messages"
+      model: "other-model-c"
+`
+
+func TestSidecarModeAllowedPoolsAreStrictPerMode(t *testing.T) {
+	cfg, err := ParseBytes([]byte(modePoolBase + `
+sidecar:
+  default_pool: "primary_agent"
+  mode_pools:
+    doc: "doc_fast"
+    research: "primary_agent"
+    code: "primary_agent"
+  allowed_pools: ["primary_agent", "doc_fast", "restricted_pool"]
+  mode_allowed_pools:
+    code: ["primary_agent"]
+    research: ["primary_agent", "doc_fast"]
+    doc: ["doc_fast", "primary_agent"]
+  mode_fallback_pools:
+    doc: "primary_agent"
+`))
+	if err != nil {
+		t.Fatalf("ParseBytes failed: %v", err)
+	}
+	if cfg.Sidecar.ModeFallbackPools["doc"] != "primary_agent" {
+		t.Fatalf("mode_fallback_pools not decoded: %+v", cfg.Sidecar.ModeFallbackPools)
+	}
+	for _, tc := range []struct {
+		mode, req, want string
+	}{
+		{"code", "", "primary_agent"},
+		{"code", "primary_agent", "primary_agent"},
+		// Global allowed_pools and doc_pool-style matches no longer allow
+		// pools outside the per-mode list.
+		{"code", "doc_fast", ""},
+		{"code", "restricted_pool", ""},
+		{"research", "", "primary_agent"},
+		{"research", "doc_fast", "doc_fast"},
+		{"research", "restricted_pool", ""},
+		{"doc", "", "doc_fast"},
+		{"doc", "primary_agent", "primary_agent"},
+		{"doc", "restricted_pool", ""},
+	} {
+		got, err := cfg.ResolveSidecarPool(tc.mode, tc.req)
+		if tc.want == "" {
+			if err == nil || !strings.HasPrefix(err.Error(), "INNER_LLM_POOL_DENIED") {
+				t.Fatalf("mode=%s req=%s: expected INNER_LLM_POOL_DENIED, got %q (err=%v)", tc.mode, tc.req, got, err)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Fatalf("mode=%s req=%s: want %q, got %q (err=%v)", tc.mode, tc.req, tc.want, got, err)
+		}
+	}
+}
+
+func TestSidecarModeAllowedPoolsOnlyNarrowConfiguredModes(t *testing.T) {
+	cfg, err := ParseBytes([]byte(modePoolBase + `
+sidecar:
+  default_pool: "primary_agent"
+  doc_pool: "doc_fast"
+  allowed_pools: ["primary_agent", "doc_fast"]
+  mode_allowed_pools:
+    code: ["primary_agent"]
+`))
+	if err != nil {
+		t.Fatalf("ParseBytes failed: %v", err)
+	}
+	if _, err := cfg.ResolveSidecarPool("code", "doc_fast"); err == nil {
+		t.Fatal("code must be limited to mode_allowed_pools")
+	}
+	// Modes without a per-mode list keep the legacy allowed_pools behaviour.
+	if got, err := cfg.ResolveSidecarPool("research", "doc_fast"); err != nil || got != "doc_fast" {
+		t.Fatalf("research legacy routing: got %q err=%v", got, err)
+	}
+	if got, err := cfg.ResolveSidecarPool("doc", ""); err != nil || got != "doc_fast" {
+		t.Fatalf("doc legacy doc_pool routing: got %q err=%v", got, err)
+	}
+	if _, err := cfg.ResolveSidecarPool("research", "restricted_pool"); err == nil {
+		t.Fatal("research must still deny pools outside allowed_pools")
+	}
+}
+
+func TestSidecarModePoolPoliciesRejectInvalidSettings(t *testing.T) {
+	for name, sidecar := range map[string]string{
+		"allowed unsupported mode": `
+  mode_allowed_pools:
+    review: ["primary_agent"]`,
+		"allowed unknown pool": `
+  mode_allowed_pools:
+    code: ["missing_pool"]`,
+		"allowed omits mode_pools default": `
+  mode_pools:
+    code: "doc_fast"
+  mode_allowed_pools:
+    code: ["primary_agent"]`,
+		"allowed omits doc_pool default": `
+  doc_pool: "doc_fast"
+  mode_allowed_pools:
+    doc: ["primary_agent"]`,
+		"allowed omits inherited default": `
+  mode_allowed_pools:
+    research: ["doc_fast"]`,
+		"fallback unsupported mode": `
+  mode_fallback_pools:
+    review: "primary_agent"`,
+		"fallback unknown pool": `
+  mode_fallback_pools:
+    doc: "missing_pool"`,
+		"fallback outside mode allowed list": `
+  mode_allowed_pools:
+    doc: ["primary_agent"]
+  mode_fallback_pools:
+    doc: "doc_fast"`,
+	} {
+		if _, err := ParseBytes([]byte(modePoolBase + "sidecar:" + sidecar + "\n")); err == nil {
+			t.Fatalf("%s: expected config validation error", name)
+		} else {
+			t.Logf("%s: %v", name, err)
 		}
 	}
 }

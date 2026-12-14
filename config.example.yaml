@@ -96,6 +96,20 @@ sidecar:
   allowed_pools:
     - "kernel_reasoner"
     - "kernel_worker"
+  # Optional per-mode override whitelist (keys: research | doc | code). A non-empty
+  # list is the only authority for that mode: allowed_pools no longer applies to it,
+  # and it must include the mode's default pool. Here code may never be steered to
+  # kernel_worker, while research and doc may use either pool.
+  mode_allowed_pools:
+    code: ["kernel_reasoner"]
+    research: ["kernel_reasoner", "kernel_worker"]
+    doc: ["kernel_worker", "kernel_reasoner"]
+  # Optional per-mode fallback pool. When a run still fails closed with
+  # OUTBOUND_REDACTION_BLOCKED after field-level rewrites, the whole request is
+  # re-executed once on this pool through the same OutboundRedactionGate, without
+  # consuming another max_worker_calls slot. Must be listed in mode_allowed_pools.
+  mode_fallback_pools:
+    doc: "kernel_reasoner"
   # Optional per-repo relative path prefixes enforced by harvestAgent in mode=code.
   # Out-of-scope edits and untracked files are reverted deterministically.
   repo_allowed_paths:

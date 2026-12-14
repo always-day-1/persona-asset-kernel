@@ -210,3 +210,47 @@ func assertToolErrorCode(t *testing.T, resp *rpcResponse, want string) {
 		t.Fatalf("want error code %s, got %s (full: %+v)", want, got, res)
 	}
 }
+
+func TestSidecarModeAllowedPoolsDenyCodeOverrideOutsideModeList(t *testing.T) {
+	cfg := newSidecarTestConfig()
+	cfg.Sidecar.ModeAllowedPools = map[string][]string{
+		"code":     {"primary_agent"},
+		"research": {"primary_agent", "doc_fast"},
+		"doc":      {"doc_fast", "primary_agent"},
+	}
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		t.Fatalf("config: %v", err)
+	}
+	worker := &stubSidecarWorker{}
+	srv := NewServer(cfg, (*dockernel.Kernel)(nil), nil, worker)
+	ctx := withSession(context.Background())
+	call := func(args map[string]any) *rpcResponse {
+		raw, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+			"params": map[string]any{"name": "l2_worker_run", "arguments": args},
+		})
+		return srv.HandleMessage(ctx, tier.L1, raw)
+	}
+
+	// doc_fast is in the global allowed_pools, but code's per-mode list wins.
+	denied := call(map[string]any{"mode": "code", "asset_ref": "repo_main", "task_brief": "edit", "pool": "doc_fast"})
+	assertToolErrorCode(t, denied, "INNER_LLM_POOL_DENIED")
+	if len(worker.calls) != 0 {
+		t.Fatalf("denied override must not reach the worker: %+v", worker.calls)
+	}
+
+	for _, args := range []map[string]any{
+		{"mode": "code", "asset_ref": "repo_main", "task_brief": "edit"},
+		{"mode": "research", "asset_ref": "repo_main", "task_brief": "inspect", "pool": "doc_fast"},
+		{"mode": "doc", "asset_ref": "target_doc", "task_brief": "write"},
+	} {
+		resp := call(args)
+		if resp == nil || resp.Error != nil || resp.Result.(map[string]any)["isError"] == true {
+			t.Fatalf("args %v: unexpected error %+v", args, resp)
+		}
+	}
+	got := []string{worker.calls[0].Pool, worker.calls[1].Pool, worker.calls[2].Pool}
+	if !slices.Equal(got, []string{"primary_agent", "doc_fast", "doc_fast"}) {
+		t.Fatalf("unexpected routed pools %v", got)
+	}
+}

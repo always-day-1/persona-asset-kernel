@@ -68,9 +68,9 @@ flowchart TB
 | 工具 / 模式 | 允许资产类型 | 权限与路由校验 | 权威校验字段 |
 |---|---|---|---|
 | `list_assets` | 全部已注册资产 | 只读；自动脱敏文档标题数字/路径/链接 | `assets[]`, `max_worker_calls` |
-| `l2_worker_run` (`research`) | `repo`（含只读仓） | 路由 `mode_pools.research` 或 `default_pool` | `findings[]`, `redaction_gate` |
-| `l2_worker_run` (`doc`) | `doc`（`controlled_docs` 内） | 路由 `mode_pools.doc` 或 `doc_pool` | `verification.doc_gate`（`passed`, `revision`, `protected_intact`, `readback_ok`, `craft_passed`, `card_count`） |
-| `l2_worker_run` (`code`) | 可写 `repo`（排除 `read_only_refs`） | 路由 `mode_pools.code` 或 `default_pool`；注入 `repo_allowed_paths` | `verification`（`modified_files`, `reverted_count`, `stripped_count`, `harvest_applied`） |
+| `l2_worker_run` (`research`) | `repo`（含只读仓） | 路由 `mode_pools.research` 或 `default_pool`；`pool` 覆写受 `mode_allowed_pools.research` 约束 | `findings[]`, `redaction_gate` |
+| `l2_worker_run` (`doc`) | `doc`（`controlled_docs` 内） | 路由 `mode_pools.doc` 或 `doc_pool`；脱敏拦截时按 `mode_fallback_pools.doc` 换池重跑 1 次 | `verification.doc_gate`（`passed`, `revision`, `protected_intact`, `readback_ok`, `craft_passed`, `card_count`） |
+| `l2_worker_run` (`code`) | 可写 `repo`（排除 `read_only_refs`） | 路由 `mode_pools.code` 或 `default_pool`；`mode_allowed_pools.code` 锁定可选池；注入 `repo_allowed_paths` | `verification`（`modified_files`, `reverted_count`, `stripped_count`, `harvest_applied`） |
 
 ### 外部配置结构（`config.yaml`）
 
@@ -79,7 +79,9 @@ flowchart TB
 - `domains`：`controlled_paths`、`controlled_hosts`、`controlled_docs`、`allowed_folders`、`document_hosts`、`repo_refs`、`doc_refs`（两者句柄不可同名碰撞）、`read_only_refs`。
 - `providers.doc`：外部 JSON CLI 文档适配器（或本地沙箱存储实现），支持 `doc_meta`、`doc_outline`、`doc_read_section`、`doc_read_snapshot`、`doc_patch`。
 - `inner_llm`：`require_audit`（强审计下未配置 `ASSET_KERNEL_LLM_TRACE_FILE` 与 `ASSET_KERNEL_AUDIT_WITNESS_DIR` 启动即拒）、`default_pool`、`reasoning_pool`、`pools`（支持 `http` 与 `worktree_agent`）。
-- `sidecar`：`max_worker_calls`（默认 `5`，上限 `20`）、`max_redaction_retries`（默认 `2`，上限 `3`）、`rewrite_max_tokens`（默认 `8192`）、`default_pool`、`doc_pool`、`mode_pools`、`allowed_pools`、`repo_allowed_paths`、`dependency_byproduct_dirs`。
+- `sidecar`：`max_worker_calls`（默认 `5`，上限 `20`）、`max_redaction_retries`（默认 `2`，上限 `3`）、`rewrite_max_tokens`（默认 `8192`）、`default_pool`、`doc_pool`、`mode_pools`、`allowed_pools`、`mode_allowed_pools`、`mode_fallback_pools`、`repo_allowed_paths`、`dependency_byproduct_dirs`。
+  - `mode_allowed_pools[mode]` 非空时是该模式覆写的唯一依据：全局 `allowed_pools` 不再放行其他池，且必须包含该模式默认池（`mode_pools` → `doc_pool` → `default_pool`），越权返回 `INNER_LLM_POOL_DENIED`；未配置的模式沿用旧逻辑。
+  - `mode_fallback_pools[mode]` 仅在 `OUTBOUND_REDACTION_BLOCKED`（字段级重写后仍 fail-closed）且回退池不同于当前池时触发，整单在回退池重跑 1 次并再过同一 `OutboundRedactionGate`；不额外扣 `max_worker_calls`，结果以 `pool_routing`（`pool`、`fallback_from_pool`）与 `verification.pool` 留痕，宿主 stderr 写一行 `sidecar_pool_fallback` 审计事件。回退池须在 `mode_allowed_pools[mode]` 内。重跑基于资产当前状态：`doc` 首轮提交已落盘，`code` 首轮已发布的改动保留在目标工作树。
 - `gates`：供 `bwrap` 沙箱与 `harvestAgent` 复用的受信任工具路径（`tool_paths`）、离线缓存（`modcache_dir`、`go_toolchains`）与 `byproduct_globs`。
 
 ## 双宿主集成（对宿主本体零改动）
@@ -105,7 +107,7 @@ sequenceDiagram
 
 *图 2：Persona 与 BotMux 复用同一常驻 `l1.sock` 协议面，宿主本体无需改动代码。*
 
-- **Persona 扩展**：[persona-extension.json](persona-extension.json)（`0.3.0`）直接声明 `persona-asset-kernel mcp-bridge --socket-env ASSET_KERNEL_L1_SOCKET` 与 `allow: ["list_assets", "l2_worker_run"]`，通过 [prompts/instructions.md](prompts/instructions.md) 与 [skills/asset-kernel/SKILL.md](skills/asset-kernel/SKILL.md) 约束调用习惯。
+- **Persona 扩展**：[persona-extension.json](persona-extension.json)（`0.3.4`）直接声明 `persona-asset-kernel mcp-bridge --socket-env ASSET_KERNEL_L1_SOCKET` 与 `allow: ["list_assets", "l2_worker_run"]`，通过 [prompts/instructions.md](prompts/instructions.md) 与 [skills/asset-kernel/SKILL.md](skills/asset-kernel/SKILL.md) 约束调用习惯。
 - **BotMux 插件**：[integrations/botmux/index.mjs](integrations/botmux/index.mjs) 在 `beforeAgentSpawn` 中为 `claude-code`、`codex`、`antigravity`、`pi` 构造 `bwrap --dev-bind / / --unshare-pid --proc /proc --die-with-parent` 精确遮罩（隐藏受控路径、受控凭据、受控环境变量、插件配置与 `l2.sock`，仅挂载 `l1.sock`），并保留全部 BotMux PR #5143 护栏（`PROTECTED_BOTMUX_ENV_KEYS`、内容寻址快照校验与宿主冲突 fail-closed 自检）。
 
 ## 统计口径与复核边界
