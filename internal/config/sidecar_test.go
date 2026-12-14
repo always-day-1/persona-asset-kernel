@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -92,6 +94,64 @@ sidecar:
 	for _, raw := range badConfigs {
 		if _, err := ParseBytes([]byte(raw)); err == nil {
 			t.Fatalf("expected invalid sidecar config to fail:\n%s", raw)
+		}
+	}
+}
+
+func TestSidecarStrictLegacySlashAndRuntimeMountsValidation(t *testing.T) {
+	// Create a private trusted browser binary and read-only font dir in temp dir.
+	base := t.TempDir()
+	browserDir := filepath.Join(base, "browser")
+	fontDir := filepath.Join(base, "fonts")
+	wsDir := filepath.Join(base, "ws")
+	for _, d := range []string{browserDir, fontDir, wsDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	browserBin := filepath.Join(browserDir, "chrome-headless-shell")
+	if err := os.WriteFile(browserBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	refFile := filepath.Join(base, "metrics.json")
+	if err := os.WriteFile(refFile, []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	raw := []byte("version: 1\n" +
+		"domains:\n" +
+		"  controlled_paths: [\"" + wsDir + "\"]\n" +
+		"sidecar:\n" +
+		"  strict_legacy_slash: true\n" +
+		"  min_doc_cards: 2\n" +
+		"  doc_reference_files:\n" +
+		"    target_doc: [\"" + refFile + "\"]\n" +
+		"gates:\n" +
+		"  browser_binary: \"" + browserBin + "\"\n" +
+		"  extra_ro_mounts:\n" +
+		"    \"/opt/fonts\": \"" + fontDir + "\"\n")
+
+	cfg, err := ParseBytes(raw)
+	if err != nil {
+		t.Fatalf("expected valid config with strict_legacy_slash & browser mounts, got %v", err)
+	}
+	if !cfg.Sidecar.StrictLegacySlash || cfg.Sidecar.MinDocCards != 2 {
+		t.Fatalf("unexpected sidecar flags: %+v", cfg.Sidecar)
+	}
+	if cfg.Gates.BrowserBinary != browserBin || len(cfg.Gates.ExtraROMounts) != 1 {
+		t.Fatalf("unexpected gate mounts: %+v", cfg.Gates)
+	}
+
+	// Reject sensitive host paths and unsafe mount targets.
+	rejects := []string{
+		"version: 1\nsidecar:\n  doc_reference_files:\n    target_doc: [\"/tmp/.ssh/id_rsa\"]\n",
+		"version: 1\nsidecar:\n  min_doc_cards: -1\n",
+		"version: 1\ngates:\n  extra_ro_mounts:\n    \"/work/escape\": \"" + fontDir + "\"\n",
+		"version: 1\ngates:\n  browser_binary: \"" + filepath.Join(wsDir, "bad") + "\"\n",
+	}
+	for _, r := range rejects {
+		if _, err := ParseBytes([]byte(r)); err == nil {
+			t.Fatalf("expected config to be rejected:\n%s", r)
 		}
 	}
 }

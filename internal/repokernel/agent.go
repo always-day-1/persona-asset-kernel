@@ -30,6 +30,16 @@ func (k *Kernel) agentLauncher(work, workdir string) func(context.Context, []llm
 	return k.agentLauncherWithMode(work, workdir, false)
 }
 
+// HasBrowserConfigured reports whether a trusted host headless browser binary
+// is configured for read-only mounting inside L2 bwrap sandboxes.
+func (k *Kernel) HasBrowserConfigured() bool {
+	if k == nil || k.cfg == nil || strings.TrimSpace(k.cfg.Gates.BrowserBinary) == "" {
+		return false
+	}
+	_, err := config.TrustedBrowserBinary(k.cfg.Gates.BrowserBinary, k.cfg.Domains.ControlledPaths)
+	return err == nil
+}
+
 func (k *Kernel) agentLauncherWithMode(work, workdir string, readOnly bool) func(context.Context, []llm.AgentMount, []string, []string) (*exec.Cmd, error) {
 	return func(ctx context.Context, mounts []llm.AgentMount, argv, env []string) (*exec.Cmd, error) {
 		launcher, err := k.executable("bwrap")
@@ -61,14 +71,19 @@ func (k *Kernel) agentLauncherWithMode(work, workdir string, readOnly bool) func
 				args = append(args, "--ro-bind", file, file)
 			}
 		}
+		var workOverlayMounts []llm.AgentMount
 		for _, mount := range mounts {
+			if strings.HasPrefix(mount.Target, "/work/") {
+				workOverlayMounts = append(workOverlayMounts, mount)
+				continue
+			}
 			bind := "--ro-bind"
 			if mount.Writable {
 				bind = "--bind"
 			}
 			args = append(args, bind, mount.Source, mount.Target)
 		}
-		env = append(env, "PATH=/sdk/bin:/usr/local/bin:/usr/bin:/bin")
+		env = append(env, "PATH=/sdk/bin:/opt/node/bin:/usr/local/bin:/usr/bin:/bin")
 		if sdk, err := k.goSDK(work, workdir); err == nil && k.runtimeDir(sdk) == nil {
 			args = append(args, "--ro-bind", sdk, "/sdk")
 			env = append(env, "GOROOT=/sdk", "GOCACHE=/tmp/gocache", "GOPATH=/tmp/gopath", "GOTOOLCHAIN=local",
@@ -82,11 +97,39 @@ func (k *Kernel) agentLauncherWithMode(work, workdir string, readOnly bool) func
 				}
 			}
 		}
+		if nodeBin, err := k.cfg.Gates.ConfiguredTool("node", k.cfg.Domains.ControlledPaths); err == nil && nodeBin != "" {
+			args = append(args, "--ro-bind", nodeBin, "/opt/node/bin/node")
+		}
+		if !readOnly {
+			if strings.TrimSpace(k.cfg.Gates.BrowserBinary) != "" {
+				if realBrowser, err := config.TrustedBrowserBinary(k.cfg.Gates.BrowserBinary, k.cfg.Domains.ControlledPaths); err == nil {
+					args = append(args, "--ro-bind", filepath.Dir(realBrowser), "/browser")
+					if _, err := os.Stat("/etc/fonts"); err == nil {
+						args = append(args, "--ro-bind", "/etc/fonts", "/etc/fonts")
+					}
+					args = append(args, "--dir", "/dev/shm")
+					env = append(env, "CHROME=/browser/"+filepath.Base(realBrowser))
+				}
+			}
+			for target, src := range k.cfg.Gates.ExtraROMounts {
+				if realSrc, err := config.TrustedExtraROMount(src, target, k.cfg.Domains.ControlledPaths); err == nil {
+					args = append(args, "--ro-bind", realSrc, target)
+				}
+			}
+		}
 		workBind := "--bind"
 		if readOnly {
 			workBind = "--ro-bind"
 		}
-		args = append(args, workBind, work, "/work", "--chdir", "/work", "--")
+		args = append(args, workBind, work, "/work")
+		for _, mount := range workOverlayMounts {
+			bind := "--ro-bind"
+			if mount.Writable {
+				bind = "--bind"
+			}
+			args = append(args, bind, mount.Source, mount.Target)
+		}
+		args = append(args, "--chdir", "/work", "--")
 		cmd := exec.CommandContext(ctx, limiter, append(args, argv...)...)
 		cmd.Dir, cmd.Env = "/", env
 		return cmd, nil

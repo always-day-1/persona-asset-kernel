@@ -68,8 +68,12 @@ type AgentMount struct {
 // Launch wraps the in-sandbox argv and environment into the sandbox command;
 // it owns the work copy mount and the toolchain mounts.
 type AgentSpec struct {
-	Launch   func(ctx context.Context, mounts []AgentMount, argv, env []string) (*exec.Cmd, error)
-	ReadOnly bool
+	Launch         func(ctx context.Context, mounts []AgentMount, argv, env []string) (*exec.Cmd, error)
+	ReadOnly       bool
+	MaxTurns       int
+	TimeoutSeconds int
+	ExtraMounts    []AgentMount
+	ExtraEnv       []string
 }
 
 // AgentRun summarises one session for the kernel; it never carries model text.
@@ -84,13 +88,14 @@ type AgentRun struct {
 // token and model values are what the session had produced by then, so a
 // session the deadline terminated is accounted instead of recorded as no work.
 type agentStream struct {
-	Subtype   string
-	Result    string
-	IsError   bool
-	Turns     int
-	Usage     TokenUsage
-	Models    []string
-	Completed bool
+	Subtype        string
+	Result         string
+	IsError        bool
+	Turns          int
+	Usage          TokenUsage
+	Models         []string
+	Completed      bool
+	AssistantTexts []string
 }
 
 func (stream *agentStream) note(model string) {
@@ -120,8 +125,12 @@ func parseAgentStream(raw []byte) agentStream {
 			Type    string `json:"type"`
 			Subtype string `json:"subtype"`
 			Message struct {
-				Model string         `json:"model"`
-				Usage anthropicUsage `json:"usage"`
+				Model   string         `json:"model"`
+				Usage   anthropicUsage `json:"usage"`
+				Content []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
 			} `json:"message"`
 			Result     string                     `json:"result"`
 			IsError    bool                       `json:"is_error"`
@@ -148,6 +157,16 @@ func parseAgentStream(raw []byte) agentStream {
 			stream.Usage.CacheCreationTokens += used.CacheCreationTokens
 			stream.Usage.TotalTokens += used.TotalTokens
 			stream.note(event.Message.Model)
+			for _, blk := range event.Message.Content {
+				if blk.Type == "text" {
+					if trimmed := strings.TrimSpace(blk.Text); trimmed != "" {
+						stream.AssistantTexts = append(stream.AssistantTexts, trimmed)
+						if len(stream.AssistantTexts) > 12 {
+							stream.AssistantTexts = stream.AssistantTexts[len(stream.AssistantTexts)-12:]
+						}
+					}
+				}
+			}
 		case "result":
 			stream.Completed = true
 			stream.Subtype, stream.Result, stream.IsError = event.Subtype, event.Result, event.IsError
@@ -300,7 +319,18 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func agentArgs(pool config.LLMPoolConfig, readOnly bool) []string {
+func effectiveAgentMaxTurns(pool config.LLMPoolConfig, spec *AgentSpec) int {
+	turns := pool.AgentMaxTurns
+	if spec != nil && spec.MaxTurns > 0 && (turns <= 0 || spec.MaxTurns < turns) {
+		turns = spec.MaxTurns
+	}
+	if turns <= 0 {
+		turns = 60
+	}
+	return turns
+}
+
+func agentArgs(pool config.LLMPoolConfig, readOnly bool, maxTurns int) []string {
 	// stream-json emits one event per turn as it happens, so a session the
 	// deadline cuts short still leaves its turns, token usage and model names
 	// on stdout. --verbose is mandatory for this format under --print.
@@ -312,7 +342,7 @@ func agentArgs(pool config.LLMPoolConfig, readOnly bool) []string {
 	}
 	args := []string{agentKernel, AgentRelayCommand, "--listen", agentListen, "--socket", agentRunDir + "/llm.sock", "--",
 		agentCLI, "-p", "--output-format", "stream-json", "--verbose",
-		"--model", pool.Model, "--max-turns", strconv.Itoa(pool.AgentMaxTurns),
+		"--model", pool.Model, "--max-turns", strconv.Itoa(maxTurns),
 		"--setting-sources", "", "--strict-mcp-config", "--mcp-config", `{"mcpServers":{}}`,
 		"--no-session-persistence", "--permission-mode", "bypassPermissions",
 		"--allowedTools", allowedTools,
@@ -389,7 +419,15 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 	if pool.AgentSettings != "" {
 		mounts = append(mounts, AgentMount{Source: pool.AgentSettings, Target: agentSettings})
 	}
-	cmd, err := req.Agent.Launch(ctx, mounts, agentArgs(pool, req.Agent.ReadOnly), agentEnv(pool, maxTokens))
+	if len(req.Agent.ExtraMounts) > 0 {
+		mounts = append(mounts, req.Agent.ExtraMounts...)
+	}
+	env := agentEnv(pool, maxTokens)
+	if len(req.Agent.ExtraEnv) > 0 {
+		env = append(env, req.Agent.ExtraEnv...)
+	}
+	maxTurns := effectiveAgentMaxTurns(pool, req.Agent)
+	cmd, err := req.Agent.Launch(ctx, mounts, agentArgs(pool, req.Agent.ReadOnly, maxTurns), env)
 	if err != nil {
 		return resp, fmt.Errorf("POLICY_DENIED: agent sandbox unavailable")
 	}
@@ -419,10 +457,12 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 	requests, violations := relay.requests, relay.violations
 	relay.mu.Unlock()
 	stream := parseAgentStream(raw)
-	// Partial counters are attached before any failure path returns, so a
-	// terminated session reports the turns and tokens it really used.
+	// Partial counters and in-domain assistant notes are attached before any
+	// failure path returns, so a terminated session reports the turns/tokens it
+	// really used and enables trajectory synthesis when permitted.
 	resp.Usage = stream.Usage
 	resp.Agent = &AgentRun{Turns: stream.Turns, ModelRequests: requests, Subtype: stream.Subtype}
+	resp.AgentNotes = stream.AssistantTexts
 	if violations > 0 {
 		return resp, errors.New("POLICY_DENIED: agent model request outside whitelist")
 	}

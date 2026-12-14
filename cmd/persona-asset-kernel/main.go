@@ -44,6 +44,11 @@ func main() {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(1)
 		}
+	case "doc-check":
+		if err := runDocCheck(os.Args[2:], os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
 	case "mcp-serve":
 		if err := runMCPServe(os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -80,6 +85,7 @@ Usage:
   persona-asset-kernel mcp-serve [--config <path>] --dual-socket         # $RUNTIME_DIR/l1.sock + l2.sock
   persona-asset-kernel mcp-bridge [--socket <path> | --socket-env <ENV>] [--policy <token>]
   persona-asset-kernel harvest-scope --worktree <dir> [--base-commit <sha>] [--allowed <p1,p2>] [--dep-dirs <d1,d2>]
+  persona-asset-kernel doc-check --dir <doc-workspace-dir> [--min-cards <n>]
   persona-asset-kernel validate-config [--config <path>]
   persona-asset-kernel version
 
@@ -119,8 +125,9 @@ func runValidateConfig(args []string) error {
 		"inner_llm_pools":          len(cfg.InnerLLM.Pools),
 		"require_audit":            cfg.InnerLLM.RequireAudit,
 		"doc_provider_set":         cfg.Providers.Doc.Command != "",
-		"sidecar_max_worker_calls": cfg.Sidecar.MaxWorkerCalls,
-		"sidecar_rewrite_tokens":   cfg.Sidecar.RewriteMaxTokens,
+		"sidecar_max_worker_calls":    cfg.Sidecar.MaxWorkerCalls,
+		"sidecar_rewrite_tokens":      cfg.Sidecar.RewriteMaxTokens,
+		"sidecar_strict_legacy_slash": cfg.Sidecar.StrictLegacySlash,
 	}
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
@@ -366,6 +373,23 @@ func runHarvestScope(args []string, out io.Writer) error {
 	cfg := config.Default()
 	repoK := repokernel.New(cfg, nil)
 	res, err := repoK.HarvestWorktreeInPlace(context.Background(), *worktree, *baseCommit, allowed, depDirs)
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(out)
+	enc.SetIndent("", "  ")
+	return enc.Encode(res)
+}
+
+func runDocCheck(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("doc-check", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	dir := fs.String("dir", ".", "isolated doc workspace directory containing _doc_meta.json and sections/")
+	minCards := fs.Int("min-cards", 0, "optional override for minimum required visual cards")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	res, err := dockernel.CheckWorkspaceDir(*dir, *minCards)
 	if err != nil {
 		return err
 	}

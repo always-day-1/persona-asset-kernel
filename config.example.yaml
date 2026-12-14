@@ -105,6 +105,14 @@ sidecar:
   # Publish harvested in-scope edits back to the target writable worktree (default true).
   # Set false for zero-mutation isolated-copy validation runs.
   code_publish: true
+  # Enable dual-check compatibility with unmodified legacy non-CJK-aware slash auditors.
+  strict_legacy_slash: false
+  # Minimum required self-contained visual cards in doc mode (0 disables card count gate).
+  min_doc_cards: 0
+  # Optional read-only reference files mounted under /work/fixtures/ per doc_ref.
+  # doc_reference_files:
+  #   weekly:
+  #     - "/srv/workspace/fixtures/metrics.json"
   # Dependency and build-cache directories stripped automatically by harvestAgent
   # unless explicitly permitted in repo_allowed_paths.
   dependency_byproduct_dirs:
@@ -120,6 +128,11 @@ sidecar:
 
 # Trusted host tool paths and byproduct globs used by the bwrap L2 sandbox and harvestAgent.
 gates:
+  # Optional host headless browser binary mounted read-only at /browser (with CHROME set).
+  # browser_binary: "/opt/browsers/chromium-headless-shell/chrome-headless-shell"
+  # Optional extra read-only runtime mounts (sandbox_target: host_source).
+  # extra_ro_mounts:
+  #   "/etc/fonts": "/etc/fonts"
   # tool_paths:
   #   bwrap: "/opt/tools/bin/bwrap"
   #   go: "/opt/go/bin/go"

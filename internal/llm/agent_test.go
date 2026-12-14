@@ -280,3 +280,49 @@ func TestAgentReadOnlyToolRestrictionsAndLoopbackKeyless(t *testing.T) {
 		t.Fatal("non-loopback keyless worktree_agent pool must fail closed")
 	}
 }
+
+func TestAgentCollectsNotesOnMaxTurnsAndTimeoutAndCapsTurns(t *testing.T) {
+	gateway, _ := fakeGateway(t)
+	t.Setenv("ASSET_KERNEL_INNER_API_KEY", "fixture")
+	trace := filepath.Join(t.TempDir(), "trace")
+	t.Setenv(TraceFileEnv, trace)
+	pool := agentPool(t, gateway.URL)
+	pool.AgentMaxTurns = 45
+	router := NewRouter(config.InnerLLMConfig{DefaultPool: "worker", Pools: map[string]config.LLMPoolConfig{"worker": pool}})
+
+	var seenArgv []string
+	maxTurnsScript := "set -- route-a\n" + callRelay +
+		`echo '{"type":"assistant","message":{"model":"route-a","content":[{"type":"text","text":"Checked vite.config.ts L12-L40"}],"usage":{"input_tokens":5,"output_tokens":3}}}'` + "\n" +
+		`echo '{"type":"result","subtype":"error_max_turns","result":"","num_turns":18,"modelUsage":{"route-a":{}}}'` + "\n"
+	spec := scriptLauncher(t, maxTurnsScript, &seenArgv)
+	spec.MaxTurns = 18
+	resp, err := router.Complete(context.Background(), CompletionRequest{UserPrompt: "check", Agent: spec})
+	if err != nil {
+		t.Fatalf("error_max_turns session failed unexpectedly: %v", err)
+	}
+	if resp.FinishReason != "error_max_turns" || len(resp.AgentNotes) != 1 || !strings.Contains(resp.AgentNotes[0], "vite.config.ts") {
+		t.Fatalf("expected captured AgentNotes on error_max_turns, got finish=%q notes=%+v", resp.FinishReason, resp.AgentNotes)
+	}
+	joined := strings.Join(seenArgv, " ")
+	if !strings.Contains(joined, "--max-turns 18") {
+		t.Fatalf("expected tightened --max-turns 18, got argv: %s", joined)
+	}
+	// Trace must NEVER contain assistant notes text.
+	if data, _ := os.ReadFile(trace); strings.Contains(string(data), "vite.config.ts") {
+		t.Fatal("trace leaked AgentNotes text")
+	}
+
+	// Deadline termination must still attach partial AgentNotes before returning context.DeadlineExceeded.
+	timeoutScript := "set -- route-a\n" + callRelay +
+		`echo '{"type":"assistant","message":{"model":"route-a","content":[{"type":"text","text":"Partial discovery note"}],"usage":{"input_tokens":4,"output_tokens":2}}}'` + "\n" +
+		"sleep 5\n"
+	tSpec := scriptLauncher(t, timeoutScript, nil)
+	tSpec.TimeoutSeconds = 1
+	tResp, tErr := router.Complete(context.Background(), CompletionRequest{UserPrompt: "slow", Agent: tSpec})
+	if tErr != context.DeadlineExceeded {
+		t.Fatalf("expected DeadlineExceeded, got %v", tErr)
+	}
+	if len(tResp.AgentNotes) != 1 || tResp.AgentNotes[0] != "Partial discovery note" {
+		t.Fatalf("expected partial AgentNotes on timeout, got %+v", tResp.AgentNotes)
+	}
+}

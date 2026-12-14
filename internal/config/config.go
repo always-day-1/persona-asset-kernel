@@ -54,6 +54,14 @@ type SidecarConfig struct {
 	// back to the target writable worktree (default true). Set false to run in
 	// zero-mutation isolated-copy mode where the target worktree is never modified.
 	CodePublish *bool `json:"code_publish,omitempty"`
+	// StrictLegacySlash enables dual-check compatibility with legacy non-CJK-aware
+	// slash rules so outputs also pass unmodified legacy wire auditors.
+	StrictLegacySlash bool `json:"strict_legacy_slash,omitempty"`
+	// MinDocCards sets the minimum self-contained visual cards required by doc mode.
+	MinDocCards int `json:"min_doc_cards,omitempty"`
+	// DocReferenceFiles maps a doc_ref to read-only reference files mounted under
+	// /work/fixtures/ inside the isolated doc worker sandbox.
+	DocReferenceFiles map[string][]string `json:"doc_reference_files,omitempty"`
 }
 
 // ShouldPublishCode reports whether mode=code should publish harvested edits
@@ -149,6 +157,12 @@ type GatesConfig struct {
 	RustToolchain  string            `json:"rust_toolchain,omitempty"`
 	PythonHome     string            `json:"python_home,omitempty"`
 	PytestPackages string            `json:"pytest_packages,omitempty"`
+	// BrowserBinary is an optional host headless browser executable whose parent
+	// directory is mounted read-only at /browser (with CHROME set) inside L2 sandboxes.
+	BrowserBinary string `json:"browser_binary,omitempty"`
+	// ExtraROMounts maps sandbox mount target -> host source path for optional
+	// read-only runtime mounts (strictly validated against workspaces and sensitive paths).
+	ExtraROMounts map[string]string `json:"extra_ro_mounts,omitempty"`
 	// ByproductGlobs are cache/build outputs every gate may create; they are
 	// removed after each run and never count as packet changes.
 	ByproductGlobs []string `json:"byproduct_globs"`
@@ -316,6 +330,16 @@ func (c *Config) NormalizeAndValidate() error {
 	if err := c.Domains.validateRefs(); err != nil {
 		return err
 	}
+	if c.Gates.BrowserBinary != "" {
+		c.Gates.BrowserBinary = filepath.Clean(expandHome(strings.TrimSpace(c.Gates.BrowserBinary)))
+	}
+	if len(c.Gates.ExtraROMounts) > 0 {
+		cleaned := make(map[string]string, len(c.Gates.ExtraROMounts))
+		for target, src := range c.Gates.ExtraROMounts {
+			cleaned[filepath.Clean(strings.TrimSpace(target))] = filepath.Clean(expandHome(strings.TrimSpace(src)))
+		}
+		c.Gates.ExtraROMounts = cleaned
+	}
 	if err := c.Gates.validate(); err != nil {
 		return err
 	}
@@ -462,6 +486,32 @@ func (c *Config) normalizeAndValidateSidecar() error {
 		if _, ok := c.InnerLLM.Pools[pool]; !ok {
 			return fmt.Errorf("sidecar.allowed_pools entry %q not found in inner_llm.pools", pool)
 		}
+	}
+	if sc.MinDocCards < 0 || sc.MinDocCards > 20 {
+		return fmt.Errorf("sidecar.min_doc_cards must be between 0 and 20")
+	}
+	for ref, files := range sc.DocReferenceFiles {
+		if strings.TrimSpace(ref) == "" {
+			return fmt.Errorf("sidecar.doc_reference_files contains empty doc_ref")
+		}
+		seenNames := map[string]bool{}
+		cleaned := make([]string, 0, len(files))
+		for _, rawPath := range files {
+			p := filepath.Clean(expandHome(strings.TrimSpace(rawPath)))
+			if p == "" || !filepath.IsAbs(p) || p == string(filepath.Separator) || strings.ContainsAny(p, "\x00\r\n") {
+				return fmt.Errorf("sidecar.doc_reference_files[%q] contains invalid path %q", ref, rawPath)
+			}
+			if isSensitiveHostPath(p) {
+				return fmt.Errorf("sidecar.doc_reference_files[%q] references sensitive host path", ref)
+			}
+			base := filepath.Base(p)
+			if base == "" || base == "." || base == ".." || seenNames[base] {
+				return fmt.Errorf("sidecar.doc_reference_files[%q] contains duplicate or invalid filename %q", ref, base)
+			}
+			seenNames[base] = true
+			cleaned = append(cleaned, p)
+		}
+		sc.DocReferenceFiles[ref] = cleaned
 	}
 	for ref, paths := range sc.RepoAllowedPaths {
 		if strings.TrimSpace(ref) == "" {

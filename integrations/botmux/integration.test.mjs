@@ -59,7 +59,7 @@ function startKernel(path, { serverName = 'persona-asset-kernel', tools = EXPECT
         const send = message => conn.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, ...message }) + '\n');
         if (req.method === 'initialize') {
           state.initialize.push(req.params);
-          send({ result: { protocolVersion: '2024-11-05', serverInfo: { name: serverName, version: '0.3.0' } } });
+          send({ result: { protocolVersion: '2024-11-05', serverInfo: { name: serverName, version: '0.3.1' } } });
         } else if (req.method === 'tools/list') {
           send({ result: { tools: tools.map(name => ({ name, description: name, inputSchema: { type: 'object' } })) } });
         } else if (req.method === 'tools/call') {
@@ -993,7 +993,7 @@ test('bridge preflight catches unregistered asset_ref and invalid mode locally b
         const req = JSON.parse(line);
         const send = msg => conn.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, ...msg }) + '\n');
         if (req.method === 'initialize') {
-          send({ result: { protocolVersion: '2024-11-05', serverInfo: { name: 'persona-asset-kernel', version: '0.3.0' } } });
+          send({ result: { protocolVersion: '2024-11-05', serverInfo: { name: 'persona-asset-kernel', version: '0.3.1' } } });
         } else if (req.method === 'tools/list') {
           send({
             result: {

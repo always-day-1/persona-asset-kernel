@@ -130,7 +130,104 @@ func (gates GatesConfig) ValidateRuntimes(roots []string) error {
 			}
 		}
 	}
+	if gates.BrowserBinary != "" {
+		if _, err := TrustedBrowserBinary(gates.BrowserBinary, roots); err != nil {
+			return err
+		}
+	}
+	for target, src := range gates.ExtraROMounts {
+		if _, err := TrustedExtraROMount(src, target, roots); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// isSensitiveHostPath blocks mounting sensitive user/system credential locations.
+func isSensitiveHostPath(p string) bool {
+	clean := filepath.Clean(p)
+	if clean == "/" {
+		return true
+	}
+	if home, err := os.UserHomeDir(); err == nil && filepath.Clean(home) == clean {
+		return true
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(clean), "/") {
+		switch seg {
+		case ".ssh", ".aws", ".gnupg", ".kube", ".persona", ".docker", ".netrc":
+			return true
+		}
+	}
+	for _, blocked := range []string{"/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/root"} {
+		if clean == blocked || strings.HasPrefix(clean, blocked+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// TrustedBrowserBinary verifies a configured host headless browser executable
+// (e.g. Playwright/Chromium headless shell) so only its own runtime directory
+// can be mounted read-only at /browser without exposing host home or workspaces.
+func TrustedBrowserBinary(binPath string, roots []string) (string, error) {
+	denied := errors.New("gates.browser_binary: invalid or untrusted browser executable")
+	if !toolPath.MatchString(binPath) || filepath.Clean(binPath) != binPath || !filepath.IsAbs(binPath) || isSensitiveHostPath(binPath) {
+		return "", denied
+	}
+	real, err := filepath.EvalSymlinks(binPath)
+	if err != nil || isSensitiveHostPath(real) {
+		return "", denied
+	}
+	info, err := os.Lstat(real)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 || !trustedOwner(info) {
+		return "", denied
+	}
+	if _, err := TrustedRuntimeDir(filepath.Dir(real), roots); err != nil {
+		return "", denied
+	}
+	return real, nil
+}
+
+// TrustedExtraROMount validates an operator-configured read-only sandbox mount.
+func TrustedExtraROMount(src, target string, roots []string) (string, error) {
+	denied := errors.New("gates.extra_ro_mounts: invalid or untrusted mount")
+	if !toolPath.MatchString(src) || filepath.Clean(src) != src || !filepath.IsAbs(src) || isSensitiveHostPath(src) {
+		return "", denied
+	}
+	if !toolPath.MatchString(target) || filepath.Clean(target) != target || !filepath.IsAbs(target) {
+		return "", denied
+	}
+	allowedTarget := false
+	for _, prefix := range []string{"/opt/", "/browser/", "/etc/fonts", "/usr/local/", "/runtime/"} {
+		if target == strings.TrimSuffix(prefix, "/") || strings.HasPrefix(target, prefix) {
+			allowedTarget = true
+			break
+		}
+	}
+	if !allowedTarget {
+		return "", denied
+	}
+	real, err := filepath.EvalSymlinks(src)
+	if err != nil || isSensitiveHostPath(real) {
+		return "", denied
+	}
+	info, err := os.Lstat(real)
+	if err != nil || !trustedOwner(info) {
+		return "", denied
+	}
+	if info.IsDir() {
+		if _, err := TrustedRuntimeDir(real, roots); err != nil {
+			return "", denied
+		}
+		return real, nil
+	}
+	if !info.Mode().IsRegular() {
+		return "", denied
+	}
+	if _, err := TrustedRuntimeDir(filepath.Dir(real), roots); err != nil {
+		return "", denied
+	}
+	return real, nil
 }
 
 var (
