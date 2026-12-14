@@ -23,25 +23,32 @@ import (
 
 // CompletionRequest is a single stateless bounded call to an inner_llm pool.
 type CompletionRequest struct {
-	Pool         string `json:"pool"`
-	SystemPrompt string `json:"system_prompt"`
-	UserPrompt   string `json:"user_prompt"`
-	MaxTokens    int    `json:"max_tokens,omitempty"`
+	FormatFeedback func(string) string `json:"-"`
+	Pool           string              `json:"pool"`
+	SystemPrompt   string              `json:"system_prompt"`
+	UserPrompt     string              `json:"user_prompt"`
+	MaxTokens      int                 `json:"max_tokens,omitempty"`
 	// TraceTag binds trace records to a packet run (e.g. "task-1/turn-2").
 	TraceTag string `json:"-"`
 	// TraceAudit binds input slice manifest metadata and artifact digest to trace lines.
 	TraceAudit *TraceAudit `json:"-"`
+	// Agent runs the request as an isolated worktree session on a
+	// worktree_agent pool; other pools and modes refuse it.
+	Agent *AgentSpec `json:"-"`
 }
 
-// TokenUsage records token counts returned by an inner_llm provider (internal L3 telemetry only).
+// TokenUsage records token counts returned by an inner_llm provider (in-domain L2 telemetry only).
 type TokenUsage struct {
-	PromptTokens     int `json:"prompt_tokens,omitempty"`
-	CompletionTokens int `json:"completion_tokens,omitempty"`
-	TotalTokens      int `json:"total_tokens,omitempty"`
+	CacheReadTokens     int `json:"cache_read_tokens,omitempty"`
+	CacheCreationTokens int `json:"cache_creation_tokens,omitempty"`
+	PromptTokens        int `json:"prompt_tokens,omitempty"`
+	CompletionTokens    int `json:"completion_tokens,omitempty"`
+	TotalTokens         int `json:"total_tokens,omitempty"`
 }
 
 // CompletionResponse is returned by an inner_llm pool.
 type CompletionResponse struct {
+	ExitCode     int        `json:"-"`
 	Pool         string     `json:"pool"`
 	Model        string     `json:"model"`
 	Content      string     `json:"content"`
@@ -53,7 +60,9 @@ type CompletionResponse struct {
 	// Attempts and FailedAttempts count the attempts made by this call.
 	Attempts       int `json:"-"`
 	FailedAttempts int `json:"-"`
-	proofs         []attemptProof
+	// Agent summarises a worktree session; nil for single calls.
+	Agent  *AgentRun `json:"-"`
+	proofs []attemptProof
 }
 
 // AttemptTally accumulates the attempts (HTTP retries included) made by the
@@ -119,6 +128,19 @@ type Router struct {
 	httpClient *http.Client
 }
 
+// AgentPools reports whether a pool runs code-change packets as worktree
+// agent sessions. Clients that do not implement it never do.
+type AgentPools interface {
+	AgentPool(name string) bool
+}
+
+func (r *Router) AgentPool(name string) bool {
+	if strings.TrimSpace(name) == "" {
+		name = r.cfg.DefaultPool
+	}
+	return r.cfg.Pools[name].Mode == "worktree_agent"
+}
+
 func NewRouter(cfg config.InnerLLMConfig) *Router {
 	return &Router{
 		cfg:        cfg,
@@ -141,7 +163,13 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 
 	timeout := time.Duration(pool.TimeoutSeconds) * time.Second
 	if timeout <= 0 {
-		timeout = 120 * time.Second
+		timeout = 600 * time.Second
+	}
+	if req.Agent != nil {
+		if pool.Mode != "worktree_agent" {
+			return CompletionResponse{}, errors.New("POLICY_DENIED: pool does not run worktree agents")
+		}
+		timeout = time.Duration(pool.AgentTimeoutSeconds) * time.Second
 	}
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -154,10 +182,16 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 		maxTokens = 2048
 	}
 
-	switch pool.Kind {
-	case "openai_compatible", "anthropic_messages", "command":
+	switch pool.Mode {
+	case "", "http", "worktree_agent":
+		// A worktree_agent pool serves single calls over its HTTP endpoint.
+		switch pool.Kind {
+		case "openai_compatible", "anthropic_messages", "command":
+		default:
+			return CompletionResponse{}, fmt.Errorf("unsupported inner_llm pool kind %q", pool.Kind)
+		}
 	default:
-		return CompletionResponse{}, fmt.Errorf("unsupported inner_llm pool kind %q", pool.Kind)
+		return CompletionResponse{}, errors.New("unsupported execution mode")
 	}
 
 	resolvedAudit := ResolveTraceAudit(ctx, req)
@@ -185,7 +219,16 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 		failed   int
 		proofs   []attemptProof
 	)
-	const maxAttempts = 3
+	maxAttempts := 3
+	kind := pool.Kind
+	if req.Agent != nil {
+		// A session already iterates internally; it is never replayed.
+		maxAttempts, kind = 1, "worktree_agent"
+	}
+	// A single repair turned one malformed body into a lost call; round 03 hit
+	// this on roughly a fifth of pool calls on both inner models. Two repairs
+	// stay inside maxAttempts and still bound the spend.
+	repairs, maxRepairs := 0, 2
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		attemptStart := time.Now()
 		attemptID, idErr := newAuditID()
@@ -210,7 +253,7 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 		if witnessDir != "" && witnessErr == nil {
 			audit.WitnessSHA256, witnessErr = writeAttemptWitness(witnessDir, attemptWitnessInput{
 				id: attemptID, tag: req.TraceTag, attempt: attempt, pool: poolName, model: pool.Model,
-				kind: pool.Kind, maxTokens: maxTokens, req: req, audit: resolvedAudit,
+				kind: kind, maxTokens: maxTokens, req: req, audit: resolvedAudit,
 			})
 		}
 		if witnessErr != nil {
@@ -218,13 +261,23 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 			err = fmt.Errorf("AUDIT_WITNESS_WRITE_FAILED: %w", witnessErr)
 		} else {
 			ctxA := withAudit(callCtx, audit)
-			switch pool.Kind {
+			switch kind {
+			case "worktree_agent":
+				resp, err = callAgent(ctxA, poolName, pool, req, maxTokens)
 			case "openai_compatible":
 				resp, err = r.callOpenAICompatible(ctxA, poolName, pool, req, maxTokens)
 			case "anthropic_messages":
 				resp, err = r.callAnthropicMessages(ctxA, poolName, pool, req, maxTokens)
 			case "command":
 				resp, err = r.callCommand(ctxA, poolName, pool, req, maxTokens)
+			}
+		}
+		feedback := ""
+		if err == nil && req.FormatFeedback != nil {
+			feedback = req.FormatFeedback(resp.Content)
+			if feedback != "" {
+				resp.Content = ""
+				err = errors.New("INNER_OUTPUT_INVALID")
 			}
 		}
 		resp.Audit = *audit
@@ -234,7 +287,7 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 			attempt:  attempt,
 			pool:     poolName,
 			model:    pool.Model,
-			kind:     pool.Kind,
+			kind:     kind,
 			duration: time.Since(attemptStart),
 			resp:     resp,
 			err:      err,
@@ -251,7 +304,16 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 		if err != nil {
 			failed++
 		}
-		if witnessErr != nil || err == nil || !isTransientLLMError(err) || attempt == maxAttempts {
+		if feedback != "" && repairs < maxRepairs && attempt < maxAttempts && callCtx.Err() == nil {
+			repairs++
+			req.SystemPrompt += "\nCorrect the previous JSON format error: " + feedback +
+				". Return the complete JSON object only: no prose, no explanation and no code fence around it."
+			if witnessDir != "" {
+				witnessErr = prepareAttemptWitness(witnessDir, req, resolvedAudit)
+			}
+			continue
+		}
+		if witnessErr != nil || err == nil || !isTransientLLMError(err) || attempt == maxAttempts || repairs > 0 {
 			break
 		}
 		backoff := time.Duration(attempt) * 2 * time.Second
@@ -404,6 +466,11 @@ func recordLLMTrace(t traceRecord) error {
 		"pool":                  t.pool,
 		"model":                 t.model,
 		"kind":                  t.kind,
+		"mode":                  "http",
+		"input_tokens":          t.resp.Usage.PromptTokens,
+		"output_tokens":         t.resp.Usage.CompletionTokens,
+		"cache_read_tokens":     t.resp.Usage.CacheReadTokens,
+		"cache_creation_tokens": t.resp.Usage.CacheCreationTokens,
 		"http_status":           a.HTTPStatus,
 		"request_id":            reqID,
 		"upstream_id":           upID,
@@ -428,6 +495,13 @@ func recordLLMTrace(t traceRecord) error {
 		"truncation_reason":               normAudit.TruncationReason,
 		"witness_sha256":                  normalizeSHA256Hex(a.WitnessSHA256),
 		"attempt_status":                  attemptStatus,
+	}
+	if t.kind == "worktree_agent" || t.kind == "command" {
+		rec["mode"] = t.kind
+		rec["exit_code"] = t.resp.ExitCode
+	}
+	if run := t.resp.Agent; run != nil {
+		rec["agent_turns"], rec["agent_model_requests"] = run.Turns, run.ModelRequests
 	}
 	if t.err != nil {
 		rec["error"] = "INNER_LLM_CALL_FAILED"
@@ -668,10 +742,7 @@ func (r *Router) callAnthropicMessages(ctx context.Context, poolName string, poo
 			Type string `json:"type"`
 			Text string `json:"text"`
 		} `json:"content"`
-		Usage struct {
-			InputTokens  int `json:"input_tokens"`
-			OutputTokens int `json:"output_tokens"`
-		} `json:"usage"`
+		Usage anthropicUsage `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return CompletionResponse{}, fmt.Errorf("decode inner_llm anthropic response: %w", err)
@@ -691,11 +762,7 @@ func (r *Router) callAnthropicMessages(ctx context.Context, poolName string, poo
 		Model:        pool.Model,
 		Content:      sb.String(),
 		FinishReason: parsed.StopReason,
-		Usage: TokenUsage{
-			PromptTokens:     parsed.Usage.InputTokens,
-			CompletionTokens: parsed.Usage.OutputTokens,
-			TotalTokens:      parsed.Usage.InputTokens + parsed.Usage.OutputTokens,
-		},
+		Usage:        parsed.Usage.tokens(),
 	}, nil
 }
 
@@ -704,7 +771,7 @@ func parseAnthropicSSE(r io.Reader, poolName, model string, audit *CallAudit) (C
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	var content strings.Builder
 	var stopReason string
-	var inputToks, outputToks int
+	var usage anthropicUsage
 	events := 0
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -722,21 +789,15 @@ func parseAnthropicSSE(r io.Reader, poolName, model string, audit *CallAudit) (C
 				Message string `json:"message"`
 			} `json:"error"`
 			Message *struct {
-				ID    string `json:"id"`
-				Usage *struct {
-					InputTokens  int `json:"input_tokens"`
-					OutputTokens int `json:"output_tokens"`
-				} `json:"usage"`
+				ID    string         `json:"id"`
+				Usage anthropicUsage `json:"usage"`
 			} `json:"message"`
 			Delta *struct {
 				Type       string `json:"type"`
 				Text       string `json:"text"`
 				StopReason string `json:"stop_reason"`
 			} `json:"delta"`
-			Usage *struct {
-				InputTokens  int `json:"input_tokens"`
-				OutputTokens int `json:"output_tokens"`
-			} `json:"usage"`
+			Usage anthropicUsage `json:"usage"`
 		}
 		if err := json.Unmarshal([]byte(data), &ev); err != nil {
 			continue
@@ -752,13 +813,8 @@ func parseAnthropicSSE(r io.Reader, poolName, model string, audit *CallAudit) (C
 			if ev.Message != nil && ev.Message.ID != "" {
 				audit.UpstreamID = ev.Message.ID
 			}
-			if ev.Message != nil && ev.Message.Usage != nil {
-				if ev.Message.Usage.InputTokens > 0 {
-					inputToks = ev.Message.Usage.InputTokens
-				}
-				if ev.Message.Usage.OutputTokens > 0 {
-					outputToks = ev.Message.Usage.OutputTokens
-				}
+			if ev.Message != nil {
+				usage = ev.Message.Usage
 			}
 		case "content_block_delta":
 			if ev.Delta != nil && ev.Delta.Type == "text_delta" {
@@ -768,14 +824,10 @@ func parseAnthropicSSE(r io.Reader, poolName, model string, audit *CallAudit) (C
 			if ev.Delta != nil && ev.Delta.StopReason != "" {
 				stopReason = ev.Delta.StopReason
 			}
-			if ev.Usage != nil {
-				if ev.Usage.InputTokens > 0 {
-					inputToks = ev.Usage.InputTokens
-				}
-				if ev.Usage.OutputTokens > 0 {
-					outputToks = ev.Usage.OutputTokens
-				}
-			}
+			usage.InputTokens = max(usage.InputTokens, ev.Usage.InputTokens)
+			usage.OutputTokens = max(usage.OutputTokens, ev.Usage.OutputTokens)
+			usage.CacheRead = max(usage.CacheRead, ev.Usage.CacheRead)
+			usage.CacheCreation = max(usage.CacheCreation, ev.Usage.CacheCreation)
 		}
 	}
 	if err := sc.Err(); err != nil {
@@ -789,11 +841,7 @@ func parseAnthropicSSE(r io.Reader, poolName, model string, audit *CallAudit) (C
 		Model:        model,
 		Content:      content.String(),
 		FinishReason: stopReason,
-		Usage: TokenUsage{
-			PromptTokens:     inputToks,
-			CompletionTokens: outputToks,
-			TotalTokens:      inputToks + outputToks,
-		},
+		Usage:        usage.tokens(),
 	}, nil
 }
 

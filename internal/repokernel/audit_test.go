@@ -1,7 +1,6 @@
 package repokernel
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -20,26 +19,13 @@ import (
 
 func readRepoTraceLines(t *testing.T, path string) []map[string]any {
 	t.Helper()
-	f, err := os.Open(path)
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
-	var recs []map[string]any
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
-		}
-		var m map[string]any
-		if err := json.Unmarshal([]byte(line), &m); err != nil {
-			t.Fatalf("invalid jsonl %q: %v", line, err)
-		}
-		recs = append(recs, m)
-	}
-	if err := sc.Err(); err != nil {
-		t.Fatal(err)
+	recs, err := llm.ResolveTraceRecords(raw)
+	if err != nil {
+		t.Fatalf("invalid trace: %v", err)
 	}
 	return recs
 }

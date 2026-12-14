@@ -13,16 +13,16 @@ import (
 type Tier string
 
 const (
-	// L1 is the outermost control plane. It only receives structured receipts.
+	// L1 is the external commander. It orchestrates through logical handles
+	// and only receives structured receipts.
 	L1 Tier = "L1"
-	// L2 is the optional in-domain reasoner. It may request raw source slices.
+	// L2 is the single in-domain kernel tier: direct repository and document
+	// reads and writes, slices, gates, repair and acceptance.
 	L2 Tier = "L2"
-	// L3 is the kernel itself (in-process callers such as execution packets).
-	L3 Tier = "L3"
 )
 
 // ParseOperatorFlag parses a tier chosen by the operator on the command line.
-// Only L1 and L2 can be bound to an external transport.
+// L1 and L2 are the only tiers.
 func ParseOperatorFlag(s string) (Tier, error) {
 	switch Tier(strings.ToUpper(strings.TrimSpace(s))) {
 	case L1:
@@ -36,5 +36,5 @@ func ParseOperatorFlag(s string) (Tier, error) {
 
 // MaySliceSource reports whether the tier may read raw source slices.
 func (t Tier) MaySliceSource() bool {
-	return t == L2 || t == L3
+	return t == L2
 }

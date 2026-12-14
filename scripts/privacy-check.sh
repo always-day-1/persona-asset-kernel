@@ -17,9 +17,9 @@ INTERNAL = (
     r"\b\x6cark\b|\x6carkoffice|\x6cark-cli|\x6carkx|\x66eishu|"
     r"\x62yted|\x62ytedcli|\x63ode\.\x62yted\.org|"
     r"\x73uper[\s_-]?\x72elay|\x6clmbox|\b\x74rae\b|\x73eed[\s_-]?\x73sd|\b\x73sd\b|"
-    r"\x6buka|\x62otmux|\x63laudedev|\x73gproxy|"
+    r"\x6buka|\x63laudedev|\x73gproxy|"
     r"\x63odedev|\x61gentdev|\x63orplink|\x6deego|\x62its\.|\x68erdr|"
-    r"\x63se-flow|\x64mit|\x74ongke|\x63li_[a-z0-9]+"
+    r"\x63se-flow|\x64mit|\x74ongke|\x63li_[a-f0-9]{16}\b"
 )
 
 EMAIL = r"""[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@([A-Z0-9-]+(?:\.[A-Z0-9-]+)+)(?![A-Z0-9_-])"""

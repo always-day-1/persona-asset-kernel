@@ -11,6 +11,25 @@ import (
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
 )
 
+func TestHTTPFormatFeedbackLimited(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+		calls.Add(1)
+		writer.Write([]byte(`{"choices":[{"message":{"content":"{}"}}]}`))
+	}))
+	defer server.Close()
+	router := NewRouter(config.InnerLLMConfig{DefaultPool: "worker", Pools: map[string]config.LLMPoolConfig{
+		"worker": {Kind: "openai_compatible", Model: "test", Endpoint: server.URL},
+	}})
+	resp, err := router.Complete(context.Background(), CompletionRequest{FormatFeedback: func(string) string { return "issues required" }})
+	// Two repairs are allowed and then the call stops: a body that keeps
+	// failing the format contract must not spend attempts without bound, and a
+	// single repair was too few to recover the malformed bodies seen in use.
+	if err == nil || calls.Load() != 3 || resp.FailedAttempts != 3 || resp.Content != "" {
+		t.Fatalf("%+v %v", resp, err)
+	}
+}
+
 func TestRouterRejectsRedirectBeforeForwarding(t *testing.T) {
 	var hits atomic.Int32
 	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { hits.Add(1) }))

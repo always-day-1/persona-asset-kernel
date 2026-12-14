@@ -1,7 +1,6 @@
 package dockernel
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -187,7 +186,7 @@ func TestDocExecPacketAcceptanceContract(t *testing.T) {
 		req.MustChange = []packet.MustChange{{ID: "backup", Path: "sec_summary", Pattern: "snapshot"}}
 		req.MustNot = []packet.MustNot{{ID: "zero-creds", Pattern: `(?i)credential|token`}}
 		req.Invariants = []packet.Invariant{
-			{ID: "totals", Paths: []string{"sec_*"}, Literal: "72=35/32/5"},
+			{ID: "totals", Paths: []string{"sec_summary"}, Literal: "72=35/32/5"},
 			{ID: "links", Paths: []string{"sec_summary"}, Pattern: `https://`},
 		}
 	}
@@ -285,19 +284,13 @@ func TestDocExecPacketTraceAuditNotApplicableAndArtifactBinding(t *testing.T) {
 		t.Fatalf("expected POLICY_DENIED, got %+v", r2)
 	}
 
-	f, err := os.Open(tracePath)
+	raw, err := os.ReadFile(tracePath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
-	var recs []map[string]any
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		var m map[string]any
-		if err := json.Unmarshal(sc.Bytes(), &m); err != nil {
-			t.Fatal(err)
-		}
-		recs = append(recs, m)
+	recs, err := llm.ResolveTraceRecords(raw)
+	if err != nil {
+		t.Fatal(err)
 	}
 	if len(recs) != 2 {
 		t.Fatalf("expected 2 trace records, got %d", len(recs))

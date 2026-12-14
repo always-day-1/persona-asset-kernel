@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
@@ -18,6 +19,8 @@ type OutlineNode struct {
 	Level     int    `json:"level"`
 	Heading   string `json:"heading"`
 	Anchor    string `json:"anchor,omitempty"`
+	// Protected marks a provider-locked section the kernel never writes.
+	Protected bool `json:"protected,omitempty"`
 }
 
 type DocMeta struct {
@@ -71,7 +74,8 @@ type DocProvider interface {
 
 // CommandDocProvider bridges to an external executable via stdin/stdout JSON.
 type CommandDocProvider struct {
-	cfg config.CommandProviderConfig
+	cfg     config.CommandProviderConfig
+	noBatch atomic.Bool
 }
 
 func NewCommandDocProvider(cfg config.CommandProviderConfig) *CommandDocProvider {
@@ -243,6 +247,12 @@ func (p *CommandDocProvider) snapshot(ctx context.Context, docID, sectionID, rev
 	}, &out); err != nil {
 		return sectionSnapshot{}, err
 	}
+	return validSnapshot(out, docID, sectionID, revision)
+}
+
+// validSnapshot accepts only a complete, untruncated section whose size,
+// identity and revision match and whose blocks start at the section id.
+func validSnapshot(out sectionSnapshot, docID, sectionID, revision string) (sectionSnapshot, error) {
 	if out.DocID != docID || out.SectionID != sectionID || revision != "" && out.Revision != revision {
 		return sectionSnapshot{}, errBaseChanged
 	}
@@ -261,6 +271,57 @@ func (p *CommandDocProvider) snapshot(ctx context.Context, docID, sectionID, rev
 		seen[block.ID] = true
 	}
 	return out, nil
+}
+
+var errBatchUnsupported = errors.New("DOC_BATCH_READ_UNSUPPORTED")
+
+// snapshotAll reads every section of one pinned revision in a single
+// optional doc_read_snapshot call. Adapters that do not implement it answer
+// UNSUPPORTED_ACTION once; the provider then stays on per-section reads.
+func (p *CommandDocProvider) snapshotAll(ctx context.Context, docID, revision string) (map[string]sectionSnapshot, error) {
+	if revision == "" || p.noBatch.Load() {
+		return nil, errBatchUnsupported
+	}
+	var out struct {
+		DocID    string            `json:"doc_id"`
+		Revision string            `json:"revision"`
+		Complete bool              `json:"complete"`
+		Sections []sectionSnapshot `json:"sections"`
+	}
+	if err := p.call(ctx, "doc_read_snapshot", map[string]any{"doc_id": docID, "expected_revision": revision}, &out); err != nil {
+		if code := err.Error(); strings.HasPrefix(code, "UNSUPPORTED_ACTION") || strings.HasPrefix(code, "UNSUPPORTED_OP") {
+			p.noBatch.Store(true)
+			return nil, errBatchUnsupported
+		}
+		return nil, err
+	}
+	if out.DocID != docID || out.Revision != revision {
+		return nil, errBaseChanged
+	}
+	if !out.Complete {
+		return nil, errIncomplete
+	}
+	all := make(map[string]sectionSnapshot, len(out.Sections))
+	for _, raw := range out.Sections {
+		snap, err := validSnapshot(raw, docID, raw.SectionID, revision)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := all[snap.SectionID]; dup {
+			return nil, errIncomplete
+		}
+		all[snap.SectionID] = snap
+	}
+	return all, nil
+}
+
+func (k *Kernel) snapshotAll(ctx context.Context, docID, revision string) (map[string]sectionSnapshot, error) {
+	if provider, ok := k.provider.(interface {
+		snapshotAll(context.Context, string, string) (map[string]sectionSnapshot, error)
+	}); ok {
+		return provider.snapshotAll(ctx, docID, revision)
+	}
+	return nil, errBatchUnsupported
 }
 
 func (k *Kernel) snapshot(ctx context.Context, docID, sectionID, revision string) (sectionSnapshot, error) {

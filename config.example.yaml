@@ -3,17 +3,17 @@
 # Keep private provider scripts and credentials outside this open-source repository.
 
 version: 1
-control_plane_mode: true
 default_max_turns: 3
 max_slice_bytes: 16384
 # Budget for repo_slice symbol/const/callers modes so complete definitions are
 # returned instead of being cut mid-body (truncation is always explicit).
 max_symbol_slice_bytes: 65536
-max_diff_lines: 300
+max_diff_lines: 3000
 
-# Caller tiers are bound to transports, never to request arguments:
+# Two caller tiers, bound to transports, never to request arguments:
 #   persona-asset-kernel mcp-serve --runtime-dir "$RUNTIME_DIR"
-#     -> $RUNTIME_DIR/l1.sock (L1, no repo_slice) and $RUNTIME_DIR/l2.sock (L2)
+#     -> $RUNTIME_DIR/l1.sock (L1 external commander) and
+#        $RUNTIME_DIR/l2.sock (L2 in-domain kernel)
 
 domains:
   controlled_docs: ["example-doc"]
@@ -25,6 +25,17 @@ domains:
     - "/srv/workspace/worktrees/managed"
   open_hosts:
     - "github.com"
+  # Logical handles. Shared tools take repo_ref ("<ref>" or "<ref>/<relative
+  # path>") and doc_ref; absolute paths, Git URLs, document links and raw
+  # document tokens never cross to L1.
+  repo_refs:
+    managed: "/srv/workspace/worktrees/managed"
+  doc_refs:
+    weekly: "example-doc"
+  # Cloud-document host suffixes whose bare mention never reaches L1. URLs
+  # of any scheme and SCP-style Git remotes are refused regardless.
+  document_hosts:
+    - "docs.internal.example.com"
 
 providers:
   doc:
@@ -40,25 +51,45 @@ providers:
 
 inner_llm:
   require_audit: true
-  # Routine bounded packets run directly L1 -> L3 using default_pool (l3_kernel_worker).
-  # Complex/exploratory tasks may optionally invoke reasoning_pool (l2_domain_reasoner).
-  default_pool: "l3_kernel_worker"
-  reasoning_pool: "l2_domain_reasoner"
+  # Packets run L1 -> L2 on default_pool. reasoning_pool is reachable only
+  # from the in-domain L2 transport.
+  default_pool: "kernel_worker"
+  reasoning_pool: "kernel_reasoner"
   pools:
-    l2_domain_reasoner:
+    kernel_reasoner:
       kind: "openai_compatible"
       endpoint: "http://127.0.0.1:8080/v1/chat/completions"
       model: "domain-reasoner-v1"
-      api_key_env: "ASSET_KERNEL_L2_API_KEY"
+      api_key_env: "ASSET_KERNEL_REASONER_API_KEY"
       max_tokens: 4096
-      timeout_seconds: 120
-    l3_kernel_worker:
+      timeout_seconds: 600
+    kernel_worker:
       kind: "openai_compatible"
       endpoint: "http://127.0.0.1:8080/v1/chat/completions"
       model: "kernel-worker-fast-v1"
-      api_key_env: "ASSET_KERNEL_L3_API_KEY"
+      api_key_env: "ASSET_KERNEL_WORKER_API_KEY"
       max_tokens: 4096
-      timeout_seconds: 120
+      timeout_seconds: 600
+    # A worktree_agent pool answers review, outline and document packets over
+    # its HTTP endpoint and runs repo_exec_packet as a multi-turn Claude Code
+    # session in a bwrap sandbox over a private worktree copy. The sandbox has
+    # no network except a kernel relay to this endpoint, no host home and no
+    # host Claude settings; the kernel re-runs gates, assertions and scope
+    # checks on the harvested delta before publishing.
+    # kernel_agent:
+    #   mode: "worktree_agent"
+    #   kind: "anthropic_messages"
+    #   endpoint: "http://127.0.0.1:8080/v1/messages"
+    #   model: "kernel-agent-v1"
+    #   allowed_models: ["kernel-agent-v1"]
+    #   api_key_env: "ASSET_KERNEL_AGENT_API_KEY"
+    #   cli_binary: "/opt/tools/bin/claude"
+    #   agent_max_turns: 60
+    #   agent_timeout_seconds: 900
+    #   # Optional compliance settings file, mounted read-only:
+    #   # agent_settings: "/etc/persona-asset-kernel/agent-settings.json"
+    #   max_tokens: 16384
+    #   timeout_seconds: 600
 
 gates:
   # Optional absolute paths to trusted tools outside controlled workspaces.
@@ -66,8 +97,27 @@ gates:
   #   bwrap: "/opt/tools/bin/bwrap"
   #   go: "/opt/go/bin/go"
   #   git: "/opt/tools/bin/git"
+  #   python3: "/opt/python/bin/python3"
+  #   node: "/opt/node/bin/node"
+  #   tsc: "/opt/node/lib/node_modules/typescript/bin/tsc"
+  #   openssl: "/usr/bin/openssl"
+  #   curl: "/usr/bin/curl"
+  # The first trusted module cache with cache/download is mounted read-only.
+  # modcache_dir:
+  #   - "/opt/offline/go/pkg/mod"
+  # go_toolchains:
+  #   "1.23": "/opt/sdk/go1.23.12"
+  #   "1.24": "/opt/sdk/go1.24.4"
+  # go_cgo: true
+  # Use a real toolchain directory, including for rustup installations.
+  # rust_toolchain: "/opt/rust/stable-x86_64-unknown-linux-gnu"
+  # cargo_home: "/opt/offline/.cargo"
   allowed_commands:
     - "go"
+    - "cargo"
+    - "python3"
+    - "node"
+    - "tsc"
     - "pytest"
     - "npm"
     - "make"
@@ -78,9 +128,22 @@ gates:
     go_test: "go test ./..."
     go_vet: "go vet ./..."
     go_unit: "go test -count=1 -run TestSelected ./pkg/..."
+    go_race: "go test -race ./..."
+    # go_no_inline: "go test -gcflags=all=-l ./..."
+    cargo_check: "cargo check --offline"
+    cargo_test: "cargo test --offline"
+    python_test: "python3 -m unittest discover"
+    python_pytest: "python3 -m pytest -q"
+    node_test: "node --test"
+    ts_check: "tsc --noEmit"
+    # node_selected: "node --test tests/selected.test.mjs"
+    # ts_project: "tsc --noEmit -p web/tsconfig.build.json"
     pytest_unit: "pytest -q -k test_selected tests/test_sample.py"
     npm_test: "npm test"
     make_test: "make test"
+  # Optional repository subdirectory per preset, e.g. a nested Go module.
+  # preset_dirs:
+  #   go_test: "tools/lint"
   # Cache/build outputs any gate may create. They are removed after each run
   # and never count as packet changes. Packets may add per-gate byproduct_globs.
   byproduct_globs:

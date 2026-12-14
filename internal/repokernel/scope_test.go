@@ -112,7 +112,7 @@ func TestObjectScopeRejectsLinksAndTraversal(t *testing.T) {
 	if err := os.Link(filepath.Join(other, "target.go"), filepath.Join(dir, "hard.go")); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{"linked/target.go", "linked/missing/child", "dangling", "alias/other.md", "hard.go", "../escape", "docs/../go.mod", ".git/config", "/tmp"} {
+	for _, path := range []string{"linked/target.go", "linked/missing/child", "dangling", "alias/other.md", "../escape", "docs/../go.mod", ".git/config", "/tmp"} {
 		if _, err := safeJoin(dir, path); err == nil {
 			t.Errorf("unsafe join %q", path)
 		}
@@ -133,8 +133,22 @@ func TestObjectScopeRejectsLinksAndTraversal(t *testing.T) {
 	if _, err := kernel.Tree(ctx, TreeRequest{Worktree: dir, Subpath: "linked"}); err == nil {
 		t.Fatal("tree followed link")
 	}
-	if _, err := kernel.VerifyGate(ctx, VerifyGateRequest{Worktree: dir, Gate: "go_test"}); err == nil {
-		t.Fatal("gate included linked inputs")
+	if result := kernel.ExecPacket(ctx, RepoExecPacketRequest{Intent: "update", Worktree: dir, AllowedPaths: []string{"hard.go"}, RequiredGates: []string{"go_test"}}); result.Status != receipt.StatusPolicyDenied || model.calls != 0 {
+		t.Fatal("hard link write target reached model")
+	}
+	snap, err := kernel.takeSnapshot(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copyDir := t.TempDir()
+	if err := snap.materialize(copyDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(copyDir, "linked")); !os.IsNotExist(err) {
+		t.Fatal("external symlink reached gate")
+	}
+	if info, err := os.Stat(filepath.Join(copyDir, "hard.go")); err != nil || !regularFile(info) {
+		t.Fatal("gate retained hard link")
 	}
 	if readFile(t, other, "target.go") != "outside" {
 		t.Fatal("outside object changed")
@@ -230,5 +244,32 @@ func TestPublishRefusesChangedBaseline(t *testing.T) {
 	err = view.publish(ctx, view.changes(), func() error { return nil })
 	if !errors.Is(err, errBaseChanged) || readFile(t, dir, "docs/other.md") != "concurrent edit" {
 		t.Fatalf("concurrent edit lost: %v", err)
+	}
+}
+
+func TestSubdirectoryRefCannotClimbToRepository(t *testing.T) {
+	ctx := context.Background()
+	dir := initDocRepo(t)
+	sub := filepath.Join(dir, "docs")
+	cfg := repoTestConfig(dir)
+	cfg.Domains.RepoRefs = map[string]string{"sub": sub}
+	kernel := New(cfg, nil, fixedLLM(`{"issues":[]}`))
+	if _, err := kernel.authorizedRepo(ctx, sub); err == nil {
+		t.Fatal("subdirectory ref widened to its repository")
+	}
+	if r := kernel.ReviewPacket(ctx, ReviewPacketRequest{Worktree: sub, Intent: "review", Paths: []string{"runbook.md"}}); r.Status != receipt.StatusPolicyDenied {
+		t.Fatalf("review through subdirectory ref: %+v", r)
+	}
+	cfg.Domains.RepoRefs["whole"] = dir
+	if root, err := kernel.authorizedRepo(ctx, sub); err != nil || root != dir {
+		t.Fatalf("repository ref refused: %q %v", root, err)
+	}
+	delete(cfg.Domains.RepoRefs, "sub")
+	if root, err := kernel.authorizedRepo(ctx, dir); err != nil || root != dir {
+		t.Fatalf("repository root ref refused: %q %v", root, err)
+	}
+	cfg.Domains.RepoRefs = map[string]string{}
+	if _, err := kernel.authorizedRepo(ctx, sub); err != nil {
+		t.Fatalf("unregistered controlled worktree refused: %v", err)
 	}
 }

@@ -2,36 +2,43 @@ package receipt
 
 import (
 	"regexp"
-	"strings"
-	"unicode/utf8"
+	"slices"
 )
 
-const MaxDiagnosticBytes = 2048
+// GateDiagnostic is the abstract summary of a failed gate that crosses to L1.
+// It carries a category, the preset name, a rule code, counts and an optional
+// repository-relative location. Error text, echoed source lines, document
+// excerpts and absolute paths never cross.
+type GateDiagnostic struct {
+	Category      string `json:"category"`
+	Gate          string `json:"gate"`
+	RuleCode      string `json:"rule_code"`
+	Path          string `json:"path,omitempty"`
+	Line          int    `json:"line,omitempty"`
+	LocationClass string `json:"location_class,omitempty"`
+	Symbol        string `json:"symbol,omitempty"`
+	FailedTests   int    `json:"failed_tests,omitempty"`
+	ErrorCount    int    `json:"error_count,omitempty"`
+}
 
 var (
-	diagnosticBody = regexp.MustCompile("```" + `|(?im)^(?:[ \t]*(?:diff --git |@@ -|--- [ab]/|\+\+\+ [ab]/|</?(?:document(?:_body)?|transcript|source(?:_code)?)\b|(?:def|class)[ \t]+\w+(?:\([^\n]*\))?[ \t]*:[ \t]*$|func[ \t]+[^\n]*\{[ \t]*$)|[ \t]*\d+\s*\|)|\b(?:func|def|class)\s+[^\n{}]*\{[^\n]*\}`)
-	keyBlock       = regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE\s+KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE\s+KEY-----|$)`)
-	authHeader     = regexp.MustCompile(`(?im)\b(?:proxy-authorization|authorization|cookie|set-cookie):[^\r\n]*`)
-	assignedSecret = regexp.MustCompile(`(?i)\b(?:[a-z0-9_-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|signature))["']?[ \t]*[:=][ \t]*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^&\s,;]+)`)
-	opaqueSecret   = regexp.MustCompile(`(?i)\b(?:bearer[ \t]+\S+|(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[a-z0-9_./+-]{6,}|eyJ[a-z0-9_-]+\.[a-z0-9._-]+|(?:ssh-rsa|ssh-ed25519)[ \t]+\S+)`)
-	userInfo       = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@`)
+	DiagnosticCategories = []string{"COMPILE", "VET", "TEST", "BUILD", "SCRIPT_MISSING", "TARGET_MISSING", "EXIT"}
+	LocationClasses      = []string{"SOURCE", "TEST", "BUILD_FILE"}
+
+	diagGate   = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.-]{0,63}$`)
+	diagRule   = regexp.MustCompile(`^[A-Z][A-Z0-9_]{1,47}$`)
+	diagPath   = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.@+-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.@+-]*)*$`)
+	diagSymbol = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
 )
 
-func CleanDiagnostic(text string) string {
-	text = keyBlock.ReplaceAllString(text, "[redacted]")
-	text = authHeader.ReplaceAllString(text, "[redacted]")
-	text = userInfo.ReplaceAllString(text, "${1}[redacted]@")
-	text = assignedSecret.ReplaceAllString(text, "[redacted]")
-	text = opaqueSecret.ReplaceAllString(text, "[redacted]")
-	if diagnosticBody.MatchString(text) || strings.ContainsRune(text, 0) {
-		return ""
+// ValidDiagnostic reports whether every field stays inside its grammar.
+func ValidDiagnostic(d *GateDiagnostic) bool {
+	if d == nil {
+		return true
 	}
-	text = strings.ToValidUTF8(text, "�")
-	if len(text) > MaxDiagnosticBytes {
-		text = text[:MaxDiagnosticBytes]
-		for !utf8.ValidString(text) {
-			text = text[:len(text)-1]
-		}
-	}
-	return text
+	return slices.Contains(DiagnosticCategories, d.Category) && diagGate.MatchString(d.Gate) && diagRule.MatchString(d.RuleCode) &&
+		(d.Path == "" || len(d.Path) <= 512 && diagPath.MatchString(d.Path)) && d.Line >= 0 && d.Line < 10_000_000 && (d.Line == 0 || d.Path != "") &&
+		(d.LocationClass == "" || d.Path != "" && slices.Contains(LocationClasses, d.LocationClass)) &&
+		(d.Symbol == "" || diagSymbol.MatchString(d.Symbol)) && d.FailedTests >= 0 && d.FailedTests <= 1_000_000 &&
+		d.ErrorCount >= 0 && d.ErrorCount <= 1_000_000
 }

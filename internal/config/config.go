@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -14,13 +15,16 @@ const (
 	EnvConfigPath    = "ASSET_KERNEL_CONFIG"
 	DefaultRelConfig = ".config/persona-asset-kernel/config.yaml"
 	HardMaxTurns     = 3
+	// TransportBudgetSeconds is the wall clock one packet may take before a
+	// caller is entitled to stop reading. Session counts are derived from it,
+	// so a longer session timeout costs sessions rather than the receipt.
+	TransportBudgetSeconds = 2400
 )
 
 type Config struct {
-	Version          int  `json:"version"`
-	ControlPlaneMode bool `json:"control_plane_mode"`
-	DefaultMaxTurns  int  `json:"default_max_turns"`
-	MaxSliceBytes    int  `json:"max_slice_bytes"`
+	Version         int `json:"version"`
+	DefaultMaxTurns int `json:"default_max_turns"`
+	MaxSliceBytes   int `json:"max_slice_bytes"`
 	// MaxSymbolSliceBytes is the budget for symbol/const/callers slices so a
 	// complete definition is returned instead of being cut mid-body.
 	MaxSymbolSliceBytes int             `json:"max_symbol_slice_bytes"`
@@ -43,6 +47,14 @@ type DomainsConfig struct {
 	ControlledHosts []string `json:"controlled_hosts"`
 	ControlledPaths []string `json:"controlled_paths"`
 	OpenHosts       []string `json:"open_hosts"`
+	// RepoRefs and DocRefs register the logical handles L1 uses instead of
+	// absolute paths and raw document tokens.
+	RepoRefs     map[string]string `json:"repo_refs,omitempty"`
+	DocRefs      map[string]string `json:"doc_refs,omitempty"`
+	ReadOnlyRefs []string          `json:"read_only_refs,omitempty"`
+	// DocumentHosts are cloud-document host suffixes whose bare mention never
+	// crosses to L1; URLs of any scheme are refused regardless.
+	DocumentHosts []string `json:"document_hosts,omitempty"`
 }
 
 type ProvidersConfig struct {
@@ -65,7 +77,13 @@ type InnerLLMConfig struct {
 }
 
 type LLMPoolConfig struct {
-	Kind           string   `json:"kind"` // openai_compatible | command | mock
+	ControlledPaths []string `json:"-"`
+	// Mode is "http" (default) or "worktree_agent". A worktree_agent pool
+	// serves single calls over HTTP and runs code-change packets as a
+	// multi-turn Claude Code session inside an isolated worktree copy.
+	Mode           string   `json:"mode,omitempty"`
+	CLIBinary      string   `json:"cli_binary,omitempty"`
+	Kind           string   `json:"kind"` // openai_compatible | anthropic_messages | command
 	Endpoint       string   `json:"endpoint"`
 	Model          string   `json:"model"`
 	APIKeyEnv      string   `json:"api_key_env"`
@@ -73,14 +91,41 @@ type LLMPoolConfig struct {
 	Args           []string `json:"args"`
 	MaxTokens      int      `json:"max_tokens"`
 	TimeoutSeconds int      `json:"timeout_seconds"`
+	// AllowedModels is the agent model whitelist; empty means only Model.
+	AllowedModels []string `json:"allowed_models,omitempty"`
+	// AgentMaxTurns and AgentTimeoutSeconds bound one agent session.
+	AgentMaxTurns       int `json:"agent_max_turns,omitempty"`
+	AgentTimeoutSeconds int `json:"agent_timeout_seconds,omitempty"`
+	// AgentSettings is an optional compliance settings file mounted read-only
+	// into the agent sandbox; host settings are never inherited.
+	AgentSettings string `json:"agent_settings,omitempty"`
+}
+
+// AgentModels returns the model whitelist of a worktree_agent pool.
+func (pool LLMPoolConfig) AgentModels() []string {
+	if len(pool.AllowedModels) > 0 {
+		return pool.AllowedModels
+	}
+	if pool.Model == "" {
+		return nil
+	}
+	return []string{pool.Model}
 }
 
 type GatesConfig struct {
 	AllowedCommands []string          `json:"allowed_commands"`
 	Presets         map[string]string `json:"presets"`
-	ToolPaths       map[string]string `json:"tool_paths,omitempty"`
-	PythonHome      string            `json:"python_home,omitempty"`
-	PytestPackages  string            `json:"pytest_packages,omitempty"`
+	// PresetDirs runs a preset in a repository subdirectory, e.g. a nested
+	// Go module. Directories are server configuration, never caller input.
+	PresetDirs     map[string]string `json:"preset_dirs,omitempty"`
+	ToolPaths      map[string]string `json:"tool_paths,omitempty"`
+	ModCacheDir    []string          `json:"modcache_dir,omitempty"`
+	GoToolchains   map[string]string `json:"go_toolchains,omitempty"`
+	GoCGO          bool              `json:"go_cgo,omitempty"`
+	CargoHome      string            `json:"cargo_home,omitempty"`
+	RustToolchain  string            `json:"rust_toolchain,omitempty"`
+	PythonHome     string            `json:"python_home,omitempty"`
+	PytestPackages string            `json:"pytest_packages,omitempty"`
 	// ByproductGlobs are cache/build outputs every gate may create; they are
 	// removed after each run and never count as packet changes.
 	ByproductGlobs []string `json:"byproduct_globs"`
@@ -96,11 +141,10 @@ var DefaultByproductGlobs = []string{
 func Default() *Config {
 	return &Config{
 		Version:             1,
-		ControlPlaneMode:    true,
 		DefaultMaxTurns:     HardMaxTurns,
 		MaxSliceBytes:       16384,
 		MaxSymbolSliceBytes: 65536,
-		MaxDiffLines:        300,
+		MaxDiffLines:        3000,
 		Domains: DomainsConfig{
 			OpenHosts: []string{"github.com"},
 		},
@@ -155,6 +199,8 @@ func ParseBytes(data []byte) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	// control_plane_mode never had an effect; old files stay loadable.
+	delete(rawMap, "control_plane_mode")
 	if err := checkConfigKeys(rawMap, reflect.TypeOf(Config{}), "config"); err != nil {
 		return nil, err
 	}
@@ -237,7 +283,7 @@ func (c *Config) NormalizeAndValidate() error {
 		c.Receipt.AllowedArtifactHosts[i] = strings.ToLower(strings.TrimSpace(h))
 	}
 	if c.MaxDiffLines <= 0 {
-		c.MaxDiffLines = 300
+		c.MaxDiffLines = 3000
 	}
 	for i, h := range c.Domains.ControlledHosts {
 		c.Domains.ControlledHosts[i] = strings.ToLower(strings.TrimSpace(h))
@@ -259,7 +305,13 @@ func (c *Config) NormalizeAndValidate() error {
 			}
 		}
 	}
+	if err := c.Domains.validateRefs(); err != nil {
+		return err
+	}
 	if err := c.Gates.validate(); err != nil {
+		return err
+	}
+	if err := c.Gates.ValidateRuntimes(c.Domains.ControlledPaths); err != nil {
 		return err
 	}
 	for name := range c.Gates.ToolPaths {
@@ -284,7 +336,46 @@ func (c *Config) NormalizeAndValidate() error {
 	}
 	for name, pool := range c.InnerLLM.Pools {
 		if pool.TimeoutSeconds <= 0 {
-			pool.TimeoutSeconds = 120
+			pool.TimeoutSeconds = 600
+		}
+		switch pool.Mode {
+		case "", "http":
+		case "worktree_agent":
+			if strings.TrimSpace(pool.Model) == "" || pool.Kind != "anthropic_messages" || pool.Endpoint == "" {
+				return fmt.Errorf("pool %q: worktree_agent requires model, endpoint and kind anthropic_messages", name)
+			}
+			pool.CLIBinary = expandHome(pool.CLIBinary)
+			pool.ControlledPaths = c.Domains.ControlledPaths
+			if !filepath.IsAbs(pool.CLIBinary) {
+				return fmt.Errorf("pool %q requires an absolute cli_binary", name)
+			}
+			for _, model := range pool.AgentModels() {
+				if strings.TrimSpace(model) == "" || strings.ContainsAny(model, " \t\r\n\"") {
+					return fmt.Errorf("pool %q: invalid allowed_models entry", name)
+				}
+			}
+			if pool.AllowedModels != nil && !slices.Contains(pool.AllowedModels, pool.Model) {
+				return fmt.Errorf("pool %q: model must be in allowed_models", name)
+			}
+			if pool.AgentMaxTurns <= 0 {
+				pool.AgentMaxTurns = 60
+			}
+			if pool.AgentTimeoutSeconds <= 0 {
+				// Sessions that completed in round 03 reached a p90 of 425 s
+				// and a maximum of 479.4 s against a 480 s limit, so the old
+				// default truncated ordinary work.
+				pool.AgentTimeoutSeconds = 900
+			}
+			if pool.AgentSettings != "" {
+				pool.AgentSettings = expandHome(pool.AgentSettings)
+				if !filepath.IsAbs(pool.AgentSettings) {
+					return fmt.Errorf("pool %q: agent_settings must be absolute", name)
+				}
+			}
+		case "claude_cli":
+			return fmt.Errorf("pool %q: mode claude_cli was removed; use http or worktree_agent", name)
+		default:
+			return fmt.Errorf("unsupported pool mode %q", pool.Mode)
 		}
 		if pool.MaxTokens <= 0 {
 			pool.MaxTokens = 4096

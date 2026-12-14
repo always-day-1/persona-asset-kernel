@@ -38,6 +38,9 @@ type wtSnapshot struct {
 	root   string
 	info   os.FileInfo
 	files  map[string]fileState
+	// links records tracked symbolic links by target. They are never
+	// followed or edited; a link inside a packet scope is refused.
+	links map[string]string
 }
 
 func readState(root, rel string) (fileState, error) {
@@ -49,24 +52,46 @@ func readState(root, rel string) (fileState, error) {
 }
 
 func (k *Kernel) takeSnapshot(ctx context.Context, root string) (*wtSnapshot, error) {
+	return k.snapshotPaths(ctx, root, nil)
+}
+
+func (k *Kernel) snapshotPaths(ctx context.Context, root string, targets []string) (*wtSnapshot, error) {
 	info, err := os.Lstat(root)
 	if err != nil || !info.IsDir() {
 		return nil, errScope
 	}
-	out, err := k.gitCommand(ctx, root, "ls-files", "-z", "--cached", "--others", "--exclude-standard").Output()
+	args := []string{"--literal-pathspecs", "ls-files", "-z", "--stage", "--cached", "--others", "--exclude-standard", "--"}
+	requested := map[string]bool{}
+	for _, rel := range targets {
+		if _, err := safeJoin(root, rel); err != nil || filepath.Clean(rel) != rel || rel == "." {
+			return nil, errScope
+		}
+		requested[rel] = true
+		args = append(args, rel)
+	}
+	out, err := k.gitCommand(ctx, root, args...).Output()
 	if err != nil {
 		return nil, err
 	}
-	snap := &wtSnapshot{kernel: k, root: root, info: info, files: make(map[string]fileState)}
+	snap := &wtSnapshot{kernel: k, root: root, info: info, files: make(map[string]fileState), links: map[string]string{}}
 	remaining := int64(maxTreeBytes)
 	for _, rel := range strings.Split(string(out), "\x00") {
+		if header, name, ok := strings.Cut(rel, "\t"); ok && (len(header) == 49 || len(header) == 73) && header[6] == ' ' && header[len(header)-2] == ' ' {
+			if strings.HasPrefix(header, "160000 ") {
+				continue
+			}
+			rel = name
+		}
 		if rel == "" {
+			continue
+		}
+		if targets != nil && !requested[rel] {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if len(snap.files) >= maxTreeFiles {
+		if len(snap.files)+len(snap.links) >= maxTreeFiles {
 			return nil, errors.New("REPO_SNAPSHOT_TOO_LARGE")
 		}
 		state, err := readObject(root, rel, remaining)
@@ -74,7 +99,12 @@ func (k *Kernel) takeSnapshot(ctx context.Context, root string) (*wtSnapshot, er
 			continue
 		}
 		if err != nil {
-			return nil, err
+			target, linkErr := readLinkObject(root, rel)
+			if linkErr != nil {
+				return nil, err
+			}
+			snap.links[rel] = target
+			continue
 		}
 		remaining -= int64(len(state.data))
 		snap.files[rel] = state
@@ -83,12 +113,31 @@ func (k *Kernel) takeSnapshot(ctx context.Context, root string) (*wtSnapshot, er
 }
 
 func (snap *wtSnapshot) edit() *wtSnapshot {
-	return &wtSnapshot{kernel: snap.kernel, root: snap.root, info: snap.info, files: maps.Clone(snap.files)}
+	return &wtSnapshot{kernel: snap.kernel, root: snap.root, info: snap.info, files: maps.Clone(snap.files), links: maps.Clone(snap.links)}
 }
 
 func (snap *wtSnapshot) matches(ctx context.Context) bool {
 	current, err := snap.kernel.takeSnapshot(ctx, snap.root)
-	return err == nil && os.SameFile(snap.info, current.info) && maps.EqualFunc(snap.files, current.files, fileState.equal)
+	return err == nil && os.SameFile(snap.info, current.info) && maps.EqualFunc(snap.files, current.files, fileState.equal) &&
+		maps.Equal(snap.links, current.links)
+}
+
+// linkInScope reports whether a tracked link lies in, or contains, an allowed
+// path. Such a packet is refused: its edits could not be published safely.
+func (snap *wtSnapshot) linkInScope(allowed []string) bool {
+	for link := range snap.links {
+		for _, a := range allowed {
+			if pathAllowed(link, []string{a}) || pathAllowed(a, []string{link}) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// inTreeLink reports whether a relative link target stays inside the tree.
+func inTreeLink(rel, target string) bool {
+	return !filepath.IsAbs(target) && filepath.IsLocal(filepath.Join(filepath.Dir(rel), target))
 }
 
 type repoSnapshotView struct {
@@ -154,6 +203,12 @@ func replaceObject(snap *wtSnapshot, rel string, expected, target fileState, cre
 	state, err := readState(snap.root, rel)
 	if err != nil || !state.equal(expected) {
 		return errBaseChanged
+	}
+	if state.exists {
+		info, err := os.Lstat(full)
+		if err != nil || !regularFile(info) {
+			return errScope
+		}
 	}
 	if !target.exists {
 		return os.Remove(full)

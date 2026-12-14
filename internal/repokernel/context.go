@@ -1,6 +1,7 @@
 package repokernel
 
 import (
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -144,6 +145,10 @@ func loadAllowedFileContextWithAudit(worktree string, allowed []string, hint str
 }
 
 func (snap *wtSnapshot) fileContext(allowed []string, hint string, perFileCap, totalCap int) (map[string]string, llm.TraceAudit) {
+	return snap.inputContext(allowed, hint, perFileCap, totalCap, false)
+}
+
+func (snap *wtSnapshot) inputContext(allowed []string, hint string, perFileCap, totalCap int, numbered bool) (map[string]string, llm.TraceAudit) {
 	ctxMap := map[string]string{}
 	used := 0
 	keywords := extractHintKeywords(hint)
@@ -194,11 +199,21 @@ func (snap *wtSnapshot) fileContext(allowed []string, hint string, perFileCap, t
 			truncated = true
 			reasons = append(reasons, llm.TruncationWindow)
 		}
+		if numbered {
+			for index, segment := range segs {
+				if segment.line > 0 {
+					segs[index].text = strconv.Itoa(segment.line) + " " + segment.text
+				}
+			}
+		}
 		rawText := joinSegments(segs)
 		text := rawText
 		budgetTrimmed := false
 		if used+len(text) > totalCap {
 			text = trimToRuneBoundary(text, totalCap-used)
+			if numbered {
+				text = text[:strings.LastIndexByte(text, '\n')+1]
+			}
 			if mode == "full" {
 				mode = "budget_truncated"
 			}

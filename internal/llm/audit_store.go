@@ -104,6 +104,11 @@ func appendTrace(path string, line []byte) error {
 		return fmt.Errorf("%w: %w", ErrTraceWrite, err)
 	}
 	defer lock.Close()
+	return appendTraceLocked(path, line)
+}
+
+// appendTraceLocked appends one complete line; the caller holds the trace lock.
+func appendTraceLocked(path string, line []byte) error {
 	file, err := openPrivate(path, os.O_CREATE|os.O_RDWR|os.O_APPEND)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrTraceWrite, err)

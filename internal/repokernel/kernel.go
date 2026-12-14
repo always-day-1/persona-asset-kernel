@@ -16,6 +16,7 @@ import (
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
 	"github.com/always-day-1/persona-asset-kernel/internal/llm"
 	"github.com/always-day-1/persona-asset-kernel/internal/packet"
+	"github.com/always-day-1/persona-asset-kernel/internal/receipt"
 )
 
 type Kernel struct {
@@ -82,7 +83,7 @@ type ClassifyResult struct {
 	MatchedPath            string `json:"matched_path,omitempty"`
 	RepoSlug               string `json:"repo_slug,omitempty"`
 	WorktreeRoot           string `json:"worktree_root,omitempty"`
-	RecommendedChannelTier string `json:"recommended_channel_tier"` // L3_ASSET_KERNEL | L1_OPEN
+	RecommendedChannelTier string `json:"recommended_channel_tier"` // L2_ASSET_KERNEL | L1_OPEN
 }
 
 // Classify is a 0-LLM primitive inspecting git remotes and resolved paths against
@@ -123,7 +124,7 @@ func (k *Kernel) Classify(ctx context.Context, path string) (ClassifyResult, err
 			res.Controlled = true
 			res.Domain = "controlled"
 			res.MatchedPath = normPrefix
-			res.RecommendedChannelTier = "L3_ASSET_KERNEL"
+			res.RecommendedChannelTier = "L2_ASSET_KERNEL"
 			break
 		}
 	}
@@ -139,7 +140,7 @@ func (k *Kernel) Classify(ctx context.Context, path string) (ClassifyResult, err
 			res.Controlled = true
 			res.Domain = "controlled"
 			res.MatchedHost = lh
-			res.RecommendedChannelTier = "L3_ASSET_KERNEL"
+			res.RecommendedChannelTier = "L2_ASSET_KERNEL"
 			return res, nil
 		}
 	}
@@ -191,8 +192,11 @@ func (k *Kernel) Tree(ctx context.Context, req TreeRequest) (TreeResult, error) 
 		return TreeResult{}, err
 	}
 	target := base
-	if strings.TrimSpace(req.Subpath) != "" {
-		joined, err := safeJoin(base, req.Subpath)
+	// The emptiness test and the join must see the same value, or a padded
+	// subpath is joined verbatim and misses. "." and "./" resolve to the root
+	// on their own, so every spelling of the root lands here as the root.
+	if subpath := strings.TrimSpace(req.Subpath); subpath != "" {
+		joined, err := safeJoin(base, subpath)
 		if err != nil {
 			return TreeResult{}, err
 		}
@@ -253,14 +257,14 @@ type VerifyGateRequest struct {
 }
 
 type VerifyGateResult struct {
-	DiagnosticExcerpt   string   `json:"diagnostic_excerpt,omitempty"`
-	Gate                string   `json:"gate"`
-	Passed              bool     `json:"passed"`
-	ExitCode            int      `json:"exit_code"`
-	RuleCodes           []string `json:"rule_codes"`
-	DurationMs          int64    `json:"duration_ms"`
-	ByproductsCleaned   int      `json:"byproducts_cleaned"`
-	SideEffectsReverted int      `json:"side_effects_reverted,omitempty"`
+	Diagnostic          *receipt.GateDiagnostic `json:"diagnostic,omitempty"`
+	Gate                string                  `json:"gate"`
+	Passed              bool                    `json:"passed"`
+	ExitCode            int                     `json:"exit_code"`
+	RuleCodes           []string                `json:"rule_codes"`
+	DurationMs          int64                   `json:"duration_ms"`
+	ByproductsCleaned   int                     `json:"byproducts_cleaned"`
+	SideEffectsReverted int                     `json:"side_effects_reverted,omitempty"`
 }
 
 // VerifyGate executes a deterministic verification command directly (0-LLM),
@@ -298,6 +302,7 @@ type gateRun struct {
 	timeoutSeconds int
 	byproducts     []string
 	snapshot       *wtSnapshot
+	batch          *gateBatch
 }
 
 func matchesAnyGlob(globs []string, rel string) bool {
@@ -347,6 +352,8 @@ func classifyGateFailureCodes(bin string, exitCode int, output string) []string 
 	codes := []string{fmt.Sprintf("GATE_EXIT_%d", exitCode)}
 	upper := strings.ToUpper(output)
 	switch {
+	case bin == "go" && strings.Contains(upper, "[BUILD FAILED]"):
+		codes = append(codes, "GO_CHECK_FAIL")
 	case strings.Contains(upper, "FAIL\t") || strings.Contains(upper, "--- FAIL:"):
 		codes = append(codes, "UT_FAIL")
 	case strings.Contains(upper, "LINT") || strings.Contains(upper, "VET"):

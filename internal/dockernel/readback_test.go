@@ -265,10 +265,11 @@ func TestDocReadbackDigestUsesCommittedBytesAndWitness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var rec map[string]any
-	if err := json.Unmarshal([]byte(strings.TrimSpace(string(data))), &rec); err != nil {
-		t.Fatal(err)
+	recs, err := llm.ResolveTraceRecords(data)
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("trace: %v %v", recs, err)
 	}
+	rec := recs[0]
 	if rec["artifact_sha256"] != wantArt || rec["attempt_status"] != llm.AttemptStatusOK || !llm.ValidSHA256Hex(rec["witness_sha256"].(string)) {
 		t.Fatalf("trace must bind the committed digest: %v (want %s)", rec, wantArt)
 	}
@@ -315,4 +316,63 @@ func TestDocReadbackDigestUsesCommittedBytesAndWitness(t *testing.T) {
 			t.Fatalf("blob %s mismatch: %q err=%v", sum, blob, err)
 		}
 	}
+}
+
+// countingDoc counts provider reads; with batch it also answers
+// doc_read_snapshot for the current revision in one call.
+type countingDoc struct {
+	*adapterDoc
+	batch            bool
+	sectionReads     int
+	snapshotRequests int
+}
+
+func (d *countingDoc) ReadSection(ctx context.Context, docID, sectionID string) (string, error) {
+	d.sectionReads++
+	return d.adapterDoc.ReadSection(ctx, docID, sectionID)
+}
+
+func (d *countingDoc) snapshotAll(ctx context.Context, docID, revision string) (map[string]sectionSnapshot, error) {
+	if !d.batch {
+		return nil, errBatchUnsupported
+	}
+	d.snapshotRequests++
+	meta, _ := d.adapterDoc.Meta(ctx, docID)
+	if meta.Revision != revision {
+		return nil, errBaseChanged
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	all := map[string]sectionSnapshot{}
+	for _, node := range d.outline {
+		text := d.sections[node.SectionID]
+		all[node.SectionID] = sectionSnapshot{DocID: docID, SectionID: node.SectionID, Content: text, Revision: revision, Complete: true}
+	}
+	return all, nil
+}
+
+func TestDocReadbackBatchesProviderReads(t *testing.T) {
+	plan := &mockLLM{fn: func(req llm.CompletionRequest) (llm.CompletionResponse, error) {
+		return llm.CompletionResponse{Content: `{"patches":[{"section_id":"sec_01","content":"first"},{"section_id":"sec_13","content":"second"},{"section_id":"sec_14","content":"third"}]}`}, nil
+	}}
+	request := DocExecPacketRequest{TaskID: "batch", DocID: "doc", Intent: "edit", ExpectedRevision: "1",
+		AllowedSections: []string{"sec_01", "sec_13", "sec_14"}, MaxTurns: 1}
+	run := func(batch bool) *countingDoc {
+		testJournal(t)
+		t.Setenv(llm.WitnessDirEnv, "")
+		provider := &countingDoc{adapterDoc: newAdapterDoc(), batch: batch}
+		result := New(config.Default(), provider, plan).ExecPacket(context.Background(), request)
+		if result.Status != receipt.StatusOK || result.Metrics.DiffFilesCount != 3 {
+			t.Fatalf("batch=%v: %+v", batch, result)
+		}
+		return provider
+	}
+	single, batched := run(false), run(true)
+	// Planning, the pre-write base check and three read-backs (after the
+	// first two writes and at the end) each pin one revision; a batching
+	// adapter answers each of them in one call instead of one per section.
+	if batched.snapshotRequests != 5 || batched.sectionReads != 0 || single.sectionReads != 15 {
+		t.Fatalf("read-back not batched: single=%d batched=%d+%d", single.sectionReads, batched.sectionReads, batched.snapshotRequests)
+	}
+	t.Logf("provider calls per packet: per-section %d, batched %d", single.sectionReads, batched.sectionReads+batched.snapshotRequests)
 }

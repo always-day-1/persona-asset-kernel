@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -15,20 +16,60 @@ func TestParseExampleConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseBytes failed: %v", err)
 	}
-	if !cfg.ControlPlaneMode {
-		t.Fatalf("expected control_plane_mode=true")
-	}
 	if cfg.DefaultMaxTurns != 3 {
 		t.Fatalf("expected default_max_turns=3, got %d", cfg.DefaultMaxTurns)
 	}
 	if len(cfg.Domains.ControlledHosts) != 1 || cfg.Domains.ControlledHosts[0] != "git.internal.example.com" {
 		t.Fatalf("unexpected controlled_hosts: %+v", cfg.Domains.ControlledHosts)
 	}
-	if cfg.InnerLLM.DefaultPool != "l3_kernel_worker" || cfg.InnerLLM.ReasoningPool != "l2_domain_reasoner" {
+	if cfg.InnerLLM.DefaultPool != "kernel_worker" || cfg.InnerLLM.ReasoningPool != "kernel_reasoner" {
 		t.Fatalf("unexpected inner_llm pools: %+v", cfg.InnerLLM)
 	}
 	if cfg.Gates.Presets["go_test"] != "go test ./..." {
 		t.Fatalf("unexpected gates presets: %+v", cfg.Gates.Presets)
+	}
+}
+
+func TestInnerExecutionMode(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cfg, err := ParseBytes([]byte(`
+version: 1
+control_plane_mode: true
+inner_llm:
+  pools:
+    worker:
+      mode: worktree_agent
+      kind: anthropic_messages
+      endpoint: http://127.0.0.1:9/v1/messages
+      model: route-a
+      cli_binary: ~/bin/claude
+    other:
+      mode: http
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker := cfg.InnerLLM.Pools["worker"]
+	if worker.CLIBinary != filepath.Join(os.Getenv("HOME"), "bin/claude") || worker.AgentMaxTurns != 60 ||
+		worker.AgentTimeoutSeconds != 900 || !slices.Equal(worker.AgentModels(), []string{"route-a"}) ||
+		worker.TimeoutSeconds != 600 || cfg.InnerLLM.Pools["other"].TimeoutSeconds != 600 {
+		t.Fatal("unexpected pool defaults")
+	}
+	for _, mutate := range []func(*LLMPoolConfig){
+		func(p *LLMPoolConfig) { p.Mode = "unknown" },
+		func(p *LLMPoolConfig) { p.Mode = "claude_cli" },
+		func(p *LLMPoolConfig) { p.Kind = "openai_compatible" },
+		func(p *LLMPoolConfig) { p.Endpoint = "" },
+		func(p *LLMPoolConfig) { p.CLIBinary = "claude" },
+		func(p *LLMPoolConfig) { p.AllowedModels = []string{"route-b"} },
+		func(p *LLMPoolConfig) { p.AgentSettings = "settings.json" },
+	} {
+		pool := worker
+		mutate(&pool)
+		cfg.InnerLLM.Pools["worker"] = pool
+		if err := cfg.NormalizeAndValidate(); err == nil {
+			t.Fatalf("accepted invalid pool %+v", pool)
+		}
 	}
 }
 
@@ -83,7 +124,49 @@ func TestExampleConfigContractDefaults(t *testing.T) {
 	if cfg.MaxSymbolSliceBytes != 65536 || len(cfg.Gates.ByproductGlobs) != 6 || len(cfg.Receipt.AllowedArtifactHosts) != 2 {
 		t.Fatalf("unexpected contract defaults: %+v %+v %+v", cfg.MaxSymbolSliceBytes, cfg.Gates.ByproductGlobs, cfg.Receipt)
 	}
-	if def := Default(); len(def.Gates.ByproductGlobs) == 0 || def.MaxSymbolSliceBytes < def.MaxSliceBytes {
-		t.Fatalf("defaults must include byproduct globs and a symbol budget")
+	if def := Default(); len(def.Gates.ByproductGlobs) == 0 || def.MaxSymbolSliceBytes < def.MaxSliceBytes || def.MaxDiffLines != 3000 {
+		t.Fatalf("defaults must include byproduct globs, a symbol budget and max_diff_lines=3000: %+v", def)
+	}
+	if cfg.MaxDiffLines != 3000 {
+		t.Fatalf("expected example max_diff_lines=3000, got %d", cfg.MaxDiffLines)
+	}
+}
+
+func TestLogicalHandlesStayInsideControlledScope(t *testing.T) {
+	base := "version: 1\ndomains:\n  controlled_docs: [\"doc-a\"]\n  controlled_paths: [\"/srv/ws\"]\n"
+	cfg, err := ParseBytes([]byte(base + "  repo_refs:\n    main: \"/srv/ws/main\"\n  doc_refs:\n    weekly: \"doc-a\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for ref, want := range map[string]string{
+		"main": "/srv/ws/main", "main/tools/lint": "/srv/ws/main/tools/lint",
+		"main/.github/workflows": "/srv/ws/main/.github/workflows",
+		"main/.github/":          "/srv/ws/main/.github",
+		"main/tools/.eslintrc":   "/srv/ws/main/tools/.eslintrc",
+		"main/.golangci.yml":     "/srv/ws/main/.golangci.yml",
+	} {
+		if got, ok := cfg.Domains.RepoPath(ref); !ok || got != want {
+			t.Fatalf("%s -> %q %v", ref, got, ok)
+		}
+	}
+	for _, ref := range []string{"", "other", "main/../x", "main/.git", "main//x", "/srv/ws/main", "Main",
+		"main/.", "main/..", "main/.git/config", "main/work/.GiT/config", "main/./a", "main/.ci/../a",
+		"main/~/x", "main/C:/temp", `main/a\..\x`, "main/.ci//", "main//"} {
+		if _, ok := cfg.Domains.RepoPath(ref); ok {
+			t.Fatalf("%q resolved", ref)
+		}
+	}
+	if id, ok := cfg.Domains.DocID("weekly"); !ok || id != "doc-a" {
+		t.Fatal("doc_ref")
+	}
+	for _, bad := range []string{
+		"  repo_refs:\n    main: \"/etc\"\n",
+		"  repo_refs:\n    Main: \"/srv/ws/main\"\n",
+		"  doc_refs:\n    weekly: \"doc-b\"\n",
+		"  doc_refs:\n    a: \"doc-a\"\n    b: \"doc-a\"\n",
+	} {
+		if _, err := ParseBytes([]byte(base + bad)); err == nil {
+			t.Fatalf("accepted %q", bad)
+		}
 	}
 }

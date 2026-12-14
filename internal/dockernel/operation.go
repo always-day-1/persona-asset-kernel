@@ -23,18 +23,25 @@ const (
 	CodeJournalFailed  = "DOC_JOURNAL_FAILED"
 )
 
+// errProtected refuses any write that covers a provider-marked protected
+// section, without the draft fallback of other pre-write refusals.
+var errProtected = errors.New("DOC_SECTION_PROTECTED")
+
 func validateTargets(outline []OutlineNode, allowed map[string]bool) error {
 	if len(allowed) == 0 {
 		return errors.New("DOC_SCOPE_REQUIRED")
 	}
 	seen := map[string]bool{}
-	inside, _ := outlineScopes(outline, allowed)
+	inside, ancestor := outlineScopes(outline, allowed)
 	for index, node := range outline {
 		if strings.TrimSpace(node.SectionID) == "" || seen[node.SectionID] || node.Level < 1 {
 			return errors.New("DOC_BLOCK_IDENTITY_INVALID")
 		}
 		if inside[index] && allowed[node.SectionID] {
 			return errors.New("DOC_TARGETS_OVERLAP")
+		}
+		if node.Protected && (inside[index] || ancestor[index] || allowed[node.SectionID]) {
+			return errProtected
 		}
 		seen[node.SectionID] = true
 	}

@@ -8,11 +8,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/always-day-1/persona-asset-kernel/internal/assertion"
 	"github.com/always-day-1/persona-asset-kernel/internal/packet"
 	"github.com/always-day-1/persona-asset-kernel/internal/receipt"
 )
 
 var bundleIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`)
+
+// maxOpenBundles bounds the full-tree baselines a daemon keeps in memory.
+const maxOpenBundles = 16
 
 // bundleState is the ledger of one cross-packet change set. The baseline is
 // captured when the first packet of the bundle starts.
@@ -25,6 +29,7 @@ type bundleState struct {
 
 // packetLedger is the last receipt status and artifact binding of a packet.
 type packetLedger struct {
+	allowed    []string
 	checkpoint string
 	status     string
 	binding    string
@@ -39,15 +44,24 @@ func (k *Kernel) openBundle(bundleID string, snap *wtSnapshot) error {
 		}
 		return nil
 	}
+	open := 0
+	for _, b := range k.bundles {
+		if !b.closed {
+			open++
+		}
+	}
+	if open >= maxOpenBundles {
+		return errors.New("too many open bundles")
+	}
 	k.bundles[bundleID] = &bundleState{root: snap.root, baseline: snap, packets: map[string]packetLedger{}}
 	return nil
 }
 
-func (k *Kernel) recordBundlePacket(bundleID, root, taskID string, result receipt.ControlPlaneReceipt) {
+func (k *Kernel) recordBundlePacket(bundleID, root, taskID string, result receipt.ControlPlaneReceipt, allowed []string) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if b, ok := k.bundles[bundleID]; ok && !b.closed && b.root == root {
-		b.packets[taskID] = packetLedger{status: result.Status, binding: result.Audit.ArtifactBinding, checkpoint: result.CheckpointSHA256}
+		b.packets[taskID] = packetLedger{allowed: allowed, status: result.Status, binding: result.Audit.ArtifactBinding, checkpoint: result.CheckpointSHA256}
 	}
 }
 
@@ -56,6 +70,7 @@ type BundleCloseRequest struct {
 	Checkpoints map[string]string `json:"checkpoints,omitempty"`
 	Worktree    string            `json:"worktree"`
 	packet.JointContract
+	PlanBinding
 }
 
 // CloseBundle verifies every required packet of a bundle passed, then runs the
@@ -66,12 +81,16 @@ func (k *Kernel) CloseBundle(ctx context.Context, req BundleCloseRequest) receip
 	// Bundle audit counts packets by their own final state, so a failed
 	// bundle still shows which packets completed and carry bound digests.
 	audit := &receipt.AuditStatus{Level: receipt.AuditLevelBundle, ArtifactBinding: receipt.BindingNone}
+	var bound *assertion.Binding
 	finalize := func(r receipt.ControlPlaneReceipt) receipt.ControlPlaneReceipt {
 		r.SchemaVersion = receipt.SchemaVersion
 		r.TaskID = taskID
 		r.Domain = "repo"
 		r.Metrics.DurationMs = time.Since(start).Milliseconds()
 		r.Audit = audit
+		if bound != nil {
+			r.PlanID, r.AssertionsSHA256 = bound.PlanID, bound.Fingerprint
+		}
 		clean, _ := receipt.RedactWithPolicy(r, k.receiptPolicy())
 		return clean
 	}
@@ -103,11 +122,21 @@ func (k *Kernel) CloseBundle(ctx context.Context, req BundleCloseRequest) receip
 	if k.uncertain(root) {
 		return finalize(repoFailure(errUncertain.Error()))
 	}
+	var allowed []string
 
 	k.mu.Lock()
 	b, ok := k.bundles[req.BundleID]
+	if ok && b.closed {
+		k.mu.Unlock()
+		return finalize(receipt.ControlPlaneReceipt{
+			Status: receipt.StatusPolicyDenied, GateSummary: "BUNDLE_CLOSED",
+			ErrorCodes: []string{"BUNDLE_CLOSED"}, NextActionType: receipt.NextActionConfirmPolicy,
+		})
+	}
+	var baseline *wtSnapshot
 	var missing, failed, disabled int
 	if ok && b.root == root {
+		baseline = b.baseline
 		if req.Checkpoints != nil {
 			valid := len(req.Checkpoints) == len(req.RequiredPackets)
 			for _, id := range req.RequiredPackets {
@@ -128,6 +157,7 @@ func (k *Kernel) CloseBundle(ctx context.Context, req BundleCloseRequest) receip
 				failed++
 			default:
 				audit.PacketsOK++
+				allowed = append(allowed, led.allowed...)
 			}
 			if seen && led.status == receipt.StatusOK {
 				switch led.binding {
@@ -184,6 +214,10 @@ func (k *Kernel) CloseBundle(ctx context.Context, req BundleCloseRequest) receip
 		})
 	}
 
+	var denied *receipt.ControlPlaneReceipt
+	if bound, denied = k.bindPlan(req.PlanBinding, root, allowed, joint.Invariants); denied != nil {
+		return finalize(*denied)
+	}
 	current, err := k.takeSnapshot(ctx, root)
 	if err != nil {
 		return finalize(repoFailure("GIT_DIFF_FAILED"))
@@ -191,16 +225,13 @@ func (k *Kernel) CloseBundle(ctx context.Context, req BundleCloseRequest) receip
 
 	passed := 0
 	var codes []string
-	var diagnostic string
+	var diagnostic *receipt.GateDiagnostic
+	cache := gateCache{}
+	batch := &gateBatch{}
+	defer batch.close()
 	for _, g := range joint.ExecutableGates {
 		// Joint gates must not edit the tree: only byproducts are tolerated.
-		res, _, runErr := k.runGate(ctx, gateRun{
-			worktree:       root,
-			gate:           g.Command,
-			timeoutSeconds: g.TimeoutSeconds,
-			byproducts:     g.ByproductGlobs,
-			snapshot:       current,
-		})
+		res, runErr := k.contractGate(ctx, batch, cache, current, g)
 		if runErr != nil {
 			return finalize(repoFailure(res.RuleCodes[0]))
 		}
@@ -208,8 +239,8 @@ func (k *Kernel) CloseBundle(ctx context.Context, req BundleCloseRequest) receip
 			passed++
 			continue
 		}
-		if diagnostic == "" {
-			diagnostic = res.DiagnosticExcerpt
+		if diagnostic == nil {
+			diagnostic = res.Diagnostic
 		}
 		codes = append(codes, "JOINT_GATE_FAILED:"+packet.CodeID(g.ID))
 		codes = append(codes, res.RuleCodes...)
@@ -217,29 +248,51 @@ func (k *Kernel) CloseBundle(ctx context.Context, req BundleCloseRequest) receip
 	if !current.matches(ctx) {
 		return finalize(repoFailure(errBaseChanged.Error()))
 	}
-	view := repoSnapshotView{before: b.baseline, after: current}
+	view := repoSnapshotView{before: baseline, after: current}
 	delta := view.changes()
-	vs := joint.CheckInvariants(view)
+	content := scopedContent{view, allowed}
+	vs := joint.CheckInvariants(content)
 	codes = append(codes, violationCodes(vs)...)
+	// A plan registered for the whole change set is judged on the bundle
+	// delta against the bundle baseline.
+	var matrix []receipt.AssertionRow
+	var blocking []string
+	summary := ""
+	if bound != nil {
+		var evalErr error
+		if matrix, evalErr = k.evaluatePlan(ctx, taskID, batch, bound, content, delta, cache); evalErr != nil {
+			return finalize(planFailure(evalErr))
+		}
+		blocking = bound.Blocking(matrix)
+		if diagnostic == nil {
+			diagnostic = cache.requiredDiagnostic(bound)
+		}
+		codes = append(codes, blocking...)
+		summary = "," + assertion.Summary(matrix)
+	}
 
-	if passed == len(joint.ExecutableGates) && len(vs) == 0 {
+	if passed == len(joint.ExecutableGates) && len(vs) == 0 && len(blocking) == 0 {
+		// A closed bundle accepts no packets, so its full-tree baseline is
+		// released at once instead of pinning memory for the daemon's life.
 		k.mu.Lock()
-		b.closed = true
+		b.closed, b.baseline = true, nil
 		k.mu.Unlock()
 		return finalize(receipt.ControlPlaneReceipt{
-			Status:         receipt.StatusOK,
-			GateSummary:    fmt.Sprintf("BUNDLE_PASS(packets=%d,joint_gates=%d/%d)", len(req.RequiredPackets), passed, len(joint.ExecutableGates)),
-			ErrorCodes:     []string{},
-			Metrics:        receipt.Metrics{DiffFilesCount: len(delta)},
-			NextActionType: receipt.NextActionReviewDraftPR,
+			Status:          receipt.StatusOK,
+			GateSummary:     fmt.Sprintf("BUNDLE_PASS(packets=%d,joint_gates=%d/%d%s)", len(req.RequiredPackets), passed, len(joint.ExecutableGates), summary),
+			ErrorCodes:      []string{},
+			AssertionMatrix: matrix,
+			Metrics:         receipt.Metrics{DiffFilesCount: len(delta)},
+			NextActionType:  receipt.NextActionReviewDraftPR,
 		})
 	}
 	return finalize(receipt.ControlPlaneReceipt{
-		Status:            receipt.StatusGateFailed,
-		GateSummary:       fmt.Sprintf("BUNDLE_FAIL(joint_gates=%d/%d,invariants_broken=%d)", passed, len(joint.ExecutableGates), len(vs)),
-		DiagnosticExcerpt: diagnostic,
-		ErrorCodes:        codes,
-		Metrics:           receipt.Metrics{DiffFilesCount: len(delta)},
-		NextActionType:    receipt.NextActionFixGate,
+		Status:          receipt.StatusGateFailed,
+		GateSummary:     fmt.Sprintf("BUNDLE_FAIL(joint_gates=%d/%d,invariants_broken=%d%s)", passed, len(joint.ExecutableGates), len(vs), summary),
+		Diagnostic:      diagnostic,
+		AssertionMatrix: matrix,
+		ErrorCodes:      codes,
+		Metrics:         receipt.Metrics{DiffFilesCount: len(delta)},
+		NextActionType:  receipt.NextActionFixGate,
 	})
 }

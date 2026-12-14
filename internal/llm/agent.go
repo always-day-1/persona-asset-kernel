@@ -1,0 +1,477 @@
+package llm
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/always-day-1/persona-asset-kernel/internal/config"
+)
+
+// Agent sandbox layout. The kernel binary relays model traffic from a
+// loopback port inside the sandbox network namespace to a kernel-owned Unix
+// socket; nothing else inside the sandbox can reach a network.
+const (
+	AgentRelayCommand = "agent-relay"
+	agentWorkDir      = "/work"
+	agentHome         = "/home/agent"
+	agentRunDir       = "/run/agent"
+	agentKernel       = "/opt/kernel/persona-asset-kernel"
+	agentCLI          = "/opt/claude/claude"
+	agentSettings     = "/etc/agent/settings.json"
+	agentListen       = "127.0.0.1:17080"
+	// Streaming output carries every turn, not just a final result, so the
+	// stdout cap is sized for a full session rather than one JSON object.
+	agentMaxStdout = 64 << 20
+	agentMaxStderr = 64 << 10
+	agentMaxBody   = 32 << 20
+)
+
+type anthropicUsage struct {
+	InputTokens   int `json:"input_tokens"`
+	OutputTokens  int `json:"output_tokens"`
+	CacheRead     int `json:"cache_read_input_tokens"`
+	CacheCreation int `json:"cache_creation_input_tokens"`
+}
+
+func (usage anthropicUsage) tokens() TokenUsage {
+	return TokenUsage{
+		PromptTokens: usage.InputTokens, CompletionTokens: usage.OutputTokens,
+		CacheReadTokens: usage.CacheRead, CacheCreationTokens: usage.CacheCreation,
+		TotalTokens: usage.InputTokens + usage.OutputTokens + usage.CacheRead + usage.CacheCreation,
+	}
+}
+
+// AgentMount is one host path the sandbox launcher binds.
+type AgentMount struct {
+	Source, Target string
+	Writable       bool
+}
+
+// AgentSpec turns a completion request into an isolated multi-turn session.
+// Launch wraps the in-sandbox argv and environment into the sandbox command;
+// it owns the work copy mount and the toolchain mounts.
+type AgentSpec struct {
+	Launch func(ctx context.Context, mounts []AgentMount, argv, env []string) (*exec.Cmd, error)
+}
+
+// AgentRun summarises one session for the kernel; it never carries model text.
+type AgentRun struct {
+	Turns         int
+	ModelRequests int
+	Subtype       string
+}
+
+// agentStream is one session's NDJSON stdout reduced to counters. Completed
+// reports whether the final result event arrived; when it did not, the turn,
+// token and model values are what the session had produced by then, so a
+// session the deadline terminated is accounted instead of recorded as no work.
+type agentStream struct {
+	Subtype   string
+	Result    string
+	IsError   bool
+	Turns     int
+	Usage     TokenUsage
+	Models    []string
+	Completed bool
+}
+
+func (stream *agentStream) note(model string) {
+	if model == "" || model == "<synthetic>" || slices.Contains(stream.Models, model) {
+		return
+	}
+	stream.Models = append(stream.Models, model)
+}
+
+// parseAgentStream reads the event stream without retaining any model text
+// beyond the final result payload the caller is allowed to return.
+func parseAgentStream(raw []byte) agentStream {
+	var stream agentStream
+	lines := bytes.Split(raw, []byte("\n"))
+	// A pretty-printed single object spans several lines, so a multi-line
+	// buffer is also offered whole. Valid NDJSON fails that parse and is then
+	// read line by line; a single-line buffer is already covered below.
+	if bytes.Contains(bytes.TrimSpace(raw), []byte("\n")) {
+		lines = append([][]byte{raw}, lines...)
+	}
+	for _, line := range lines {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			continue
+		}
+		var event struct {
+			Type    string `json:"type"`
+			Subtype string `json:"subtype"`
+			Message struct {
+				Model string         `json:"model"`
+				Usage anthropicUsage `json:"usage"`
+			} `json:"message"`
+			Result     string                     `json:"result"`
+			IsError    bool                       `json:"is_error"`
+			NumTurns   int                        `json:"num_turns"`
+			Usage      anthropicUsage             `json:"usage"`
+			ModelUsage map[string]json.RawMessage `json:"modelUsage"`
+		}
+		if json.Unmarshal(line, &event) != nil {
+			continue
+		}
+		// A single result object with no type is the non-streaming shape; it is
+		// still accepted so the parser does not depend on one output format.
+		kind := event.Type
+		if kind == "" && (event.NumTurns > 0 || event.Result != "" || event.ModelUsage != nil) {
+			kind = "result"
+		}
+		switch kind {
+		case "assistant":
+			stream.Turns++
+			used := event.Message.Usage.tokens()
+			stream.Usage.PromptTokens += used.PromptTokens
+			stream.Usage.CompletionTokens += used.CompletionTokens
+			stream.Usage.CacheReadTokens += used.CacheReadTokens
+			stream.Usage.CacheCreationTokens += used.CacheCreationTokens
+			stream.Usage.TotalTokens += used.TotalTokens
+			stream.note(event.Message.Model)
+		case "result":
+			stream.Completed = true
+			stream.Subtype, stream.Result, stream.IsError = event.Subtype, event.Result, event.IsError
+			if event.NumTurns > 0 {
+				stream.Turns = event.NumTurns
+			}
+			if final := event.Usage.tokens(); final.TotalTokens > 0 {
+				stream.Usage = final
+			}
+			for model := range event.ModelUsage {
+				stream.note(model)
+			}
+		}
+	}
+	return stream
+}
+
+// cappedBuffer keeps at most limit bytes and reports overflow.
+type cappedBuffer struct {
+	bytes.Buffer
+	limit    int
+	overflow bool
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	if room := b.limit - b.Len(); room < len(p) {
+		b.overflow = true
+		if room > 0 {
+			b.Buffer.Write(p[:room])
+		}
+		return len(p), nil
+	}
+	return b.Buffer.Write(p)
+}
+
+// modelRelay forwards sandbox model calls to the configured gateway. Only the
+// Messages API paths and whitelisted models pass; the credential is added
+// here and never enters the sandbox.
+type modelRelay struct {
+	upstream *url.URL
+	key      string
+	models   []string
+	client   *http.Client
+
+	mu         sync.Mutex
+	requests   int
+	violations int
+}
+
+func (relay *modelRelay) deny(w http.ResponseWriter, status int) {
+	relay.mu.Lock()
+	relay.violations++
+	relay.mu.Unlock()
+	http.Error(w, http.StatusText(status), status)
+}
+
+func (relay *modelRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || r.URL.Path != "/v1/messages" && r.URL.Path != "/v1/messages/count_tokens" {
+		relay.deny(w, http.StatusForbidden)
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, agentMaxBody+1))
+	if err != nil {
+		http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+		return
+	}
+	if len(body) > agentMaxBody {
+		http.Error(w, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
+		return
+	}
+	var head struct {
+		Model string `json:"model"`
+	}
+	if json.Unmarshal(body, &head) != nil || !slices.Contains(relay.models, head.Model) {
+		relay.deny(w, http.StatusForbidden)
+		return
+	}
+	target := *relay.upstream
+	target.Path = strings.TrimSuffix(target.Path, "/") + r.URL.Path
+	target.RawQuery = r.URL.RawQuery
+	out, err := http.NewRequestWithContext(r.Context(), http.MethodPost, target.String(), bytes.NewReader(body))
+	if err != nil {
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+		return
+	}
+	for _, name := range []string{"Content-Type", "Accept", "Anthropic-Version", "Anthropic-Beta"} {
+		if value := r.Header.Get(name); value != "" {
+			out.Header.Set(name, value)
+		}
+	}
+	out.Header.Set("X-Api-Key", relay.key)
+	out.Header.Set("Authorization", "Bearer "+relay.key)
+	relay.mu.Lock()
+	relay.requests++
+	relay.mu.Unlock()
+	resp, err := relay.client.Do(out)
+	if err != nil {
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	for _, name := range []string{"Content-Type", "Request-Id", "Retry-After"} {
+		if value := resp.Header.Get(name); value != "" {
+			w.Header().Set(name, value)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	flusher, _ := w.(http.Flusher)
+	buf := make([]byte, 32<<10)
+	for {
+		n, readErr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, err := w.Write(buf[:n]); err != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		if readErr != nil {
+			return
+		}
+	}
+}
+
+func agentEnv(pool config.LLMPoolConfig, maxTokens int) []string {
+	env := []string{
+		"HOME=" + agentHome, "TMPDIR=/tmp", "USER=agent", "LANG=C.UTF-8", "LC_ALL=C.UTF-8", "SHELL=/bin/bash",
+		"ANTHROPIC_BASE_URL=http://" + agentListen, "ANTHROPIC_API_KEY=sandbox", "ANTHROPIC_AUTH_TOKEN=sandbox",
+		"API_TIMEOUT_MS=" + strconv.Itoa(pool.TimeoutSeconds*1000),
+		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "DISABLE_AUTOUPDATER=1", "DISABLE_TELEMETRY=1",
+		"DISABLE_ERROR_REPORTING=1", "DISABLE_BUG_COMMAND=1", "CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1",
+		"CLAUDE_CODE_MAX_OUTPUT_TOKENS=" + strconv.Itoa(maxTokens),
+	}
+	for _, name := range []string{"ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+		"ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"} {
+		env = append(env, name+"="+pool.Model)
+	}
+	return env
+}
+
+func agentArgs(pool config.LLMPoolConfig) []string {
+	// stream-json emits one event per turn as it happens, so a session the
+	// deadline cuts short still leaves its turns, token usage and model names
+	// on stdout. --verbose is mandatory for this format under --print.
+	args := []string{agentKernel, AgentRelayCommand, "--listen", agentListen, "--socket", agentRunDir + "/llm.sock", "--",
+		agentCLI, "-p", "--output-format", "stream-json", "--verbose",
+		"--model", pool.Model, "--max-turns", strconv.Itoa(pool.AgentMaxTurns),
+		"--setting-sources", "", "--strict-mcp-config", "--mcp-config", `{"mcpServers":{}}`,
+		"--no-session-persistence", "--permission-mode", "bypassPermissions",
+		"--allowedTools", "Read,Edit,MultiEdit,Write,Glob,Grep,LS,Bash,TodoWrite",
+		"--disallowedTools", "WebFetch,WebSearch,Task,NotebookEdit"}
+	if pool.AgentSettings != "" {
+		args = append(args, "--settings", agentSettings)
+	}
+	return args
+}
+
+// callAgent runs one bounded Claude Code session in the sandbox the spec
+// launches. The process group is killed on return, stdout is capped and the
+// session fails closed unless every model it used is whitelisted.
+func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req CompletionRequest, maxTokens int) (CompletionResponse, error) {
+	resp := CompletionResponse{Pool: name, Model: pool.Model, ExitCode: -1}
+	denied := errors.New("POLICY_DENIED: incomplete worktree agent configuration")
+	models := pool.AgentModels()
+	tools := config.GatesConfig{ToolPaths: map[string]string{"claude": pool.CLIBinary}}
+	binary, err := tools.ConfiguredTool("claude", pool.ControlledPaths)
+	if req.Agent == nil || req.Agent.Launch == nil || err != nil || binary == "" || len(models) == 0 ||
+		!slices.Contains(models, pool.Model) {
+		return resp, denied
+	}
+	keyEnv := pool.APIKeyEnv
+	if keyEnv == "" {
+		keyEnv = "ASSET_KERNEL_INNER_API_KEY"
+	}
+	key := os.Getenv(keyEnv)
+	upstream, err := url.Parse(strings.TrimSuffix(strings.TrimRight(pool.Endpoint, "/"), "/v1/messages"))
+	if key == "" || err != nil || upstream.Scheme != "http" && upstream.Scheme != "https" || upstream.Host == "" {
+		return resp, denied
+	}
+	self, err := os.Executable()
+	if err == nil {
+		self, err = filepath.EvalSymlinks(self)
+	}
+	if err != nil {
+		return resp, denied
+	}
+	if pool.AgentSettings != "" {
+		if info, err := os.Stat(pool.AgentSettings); err != nil || !info.Mode().IsRegular() {
+			return resp, denied
+		}
+	}
+	scratch, err := os.MkdirTemp("", "asset-kernel-agent-")
+	if err != nil {
+		return resp, err
+	}
+	defer os.RemoveAll(scratch)
+	run, home := filepath.Join(scratch, "run"), filepath.Join(scratch, "home")
+	for _, dir := range []string{run, home} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			return resp, err
+		}
+	}
+	listener, err := net.Listen("unix", filepath.Join(run, "llm.sock"))
+	if err != nil {
+		return resp, err
+	}
+	relay := &modelRelay{upstream: upstream, key: key, models: models, client: &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}
+	server := &http.Server{Handler: relay, ReadHeaderTimeout: 30 * time.Second}
+	go server.Serve(listener)
+	defer server.Close()
+
+	mounts := []AgentMount{
+		{Source: self, Target: agentKernel}, {Source: binary, Target: agentCLI},
+		{Source: run, Target: agentRunDir, Writable: true}, {Source: home, Target: agentHome, Writable: true},
+	}
+	if pool.AgentSettings != "" {
+		mounts = append(mounts, AgentMount{Source: pool.AgentSettings, Target: agentSettings})
+	}
+	cmd, err := req.Agent.Launch(ctx, mounts, agentArgs(pool), agentEnv(pool, maxTokens))
+	if err != nil {
+		return resp, fmt.Errorf("POLICY_DENIED: agent sandbox unavailable")
+	}
+	prompt := req.SystemPrompt + "\n\n" + req.UserPrompt
+	audit := auditFrom(ctx)
+	audit.RequestSHA256 = sha256Hex([]byte(prompt))
+	stdout, stderr := &cappedBuffer{limit: agentMaxStdout}, &cappedBuffer{limit: agentMaxStderr}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = strings.NewReader(prompt), stdout, stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// The group is killed outright on the deadline: a background process in a
+	// non-interactive shell ignores SIGINT, so a graceful signal would let it
+	// outlive the session. Nothing is lost by this now, because the streaming
+	// output has already written each turn as it happened.
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 2 * time.Second
+	runErr := cmd.Run()
+	if cmd.Process != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	raw := stdout.Bytes()
+	audit.ResponseSHA256 = sha256Hex(raw)
+	audit.ResponseBytes = int64(len(raw))
+	if cmd.ProcessState != nil {
+		resp.ExitCode = cmd.ProcessState.ExitCode()
+	}
+	relay.mu.Lock()
+	requests, violations := relay.requests, relay.violations
+	relay.mu.Unlock()
+	stream := parseAgentStream(raw)
+	// Partial counters are attached before any failure path returns, so a
+	// terminated session reports the turns and tokens it really used.
+	resp.Usage = stream.Usage
+	resp.Agent = &AgentRun{Turns: stream.Turns, ModelRequests: requests, Subtype: stream.Subtype}
+	if violations > 0 {
+		return resp, errors.New("POLICY_DENIED: agent model request outside whitelist")
+	}
+	// Every model named anywhere in the stream is checked, not just the ones a
+	// completed result summarises, so a terminated session cannot smuggle one.
+	for _, model := range stream.Models {
+		if !slices.Contains(models, model) {
+			return resp, errors.New("POLICY_DENIED: unexpected inner agent model")
+		}
+	}
+	if stdout.overflow || !stream.Completed || runErr != nil && stream.Subtype == "" {
+		// The deadline is reported as itself so it stops being indistinguishable
+		// from a crash; the caller decides whether to spend another session.
+		if ctx.Err() != nil {
+			return resp, ctx.Err()
+		}
+		return resp, errors.New("inner agent execution failed")
+	}
+	if len(stream.Models) == 0 || requests == 0 {
+		return resp, errors.New("POLICY_DENIED: agent reported no whitelisted model")
+	}
+	audit.HTTPStatus = http.StatusOK
+	resp.Content, resp.FinishReason = stream.Result, stream.Subtype
+	return resp, nil
+}
+
+// RelayMain runs inside the sandbox: it forwards loopback TCP connections to
+// the kernel relay socket, runs the agent command and returns its exit code.
+func RelayMain(args []string) int {
+	fs := flag.NewFlagSet(AgentRelayCommand, flag.ContinueOnError)
+	listen := fs.String("listen", agentListen, "loopback address")
+	socket := fs.String("socket", agentRunDir+"/llm.sock", "relay socket")
+	if fs.Parse(args) != nil || fs.NArg() == 0 {
+		return 2
+	}
+	host, _, err := net.SplitHostPort(*listen)
+	if err != nil || host != "127.0.0.1" {
+		return 2
+	}
+	ln, err := net.Listen("tcp", *listen)
+	if err != nil {
+		return 2
+	}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				upstream, err := net.Dial("unix", *socket)
+				if err != nil {
+					return
+				}
+				defer upstream.Close()
+				done := make(chan struct{}, 2)
+				go func() { _, _ = io.Copy(upstream, conn); done <- struct{}{} }()
+				go func() { _, _ = io.Copy(conn, upstream); done <- struct{}{} }()
+				<-done
+			}(conn)
+		}
+	}()
+	cmd := exec.Command(fs.Arg(0), fs.Args()[1:]...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		if exit, ok := err.(*exec.ExitError); ok {
+			return exit.ExitCode()
+		}
+		return 127
+	}
+	return 0
+}

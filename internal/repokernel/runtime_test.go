@@ -106,7 +106,7 @@ func TestGateRuntimeRejectsUntrustedTools(t *testing.T) {
 	if _, err := trustedExecutable("bwrap"); err == nil {
 		t.Fatal("untrusted launcher accepted")
 	}
-	if _, err := kernel.gateCommand(ctx, dir, []string{"go", "test", "./..."}); err == nil {
+	if _, err := kernel.gateCommand(ctx, dir, "", []string{"go", "test", "./..."}); err == nil {
 		t.Fatal("missing bwrap must fail closed")
 	}
 	if err := kernel.gitCommand(ctx, dir, "status").Run(); err == nil {
@@ -230,31 +230,40 @@ func TestExplicitToolPathsRevalidated(t *testing.T) {
 	}
 }
 
-func TestGateDiagnosticRequiresMatchingStderr(t *testing.T) {
+func TestGateDiagnosticIsAbstract(t *testing.T) {
 	snap := &wtSnapshot{files: map[string]fileState{
-		"lib/math.go": {exists: true, data: []byte("package lib\nfunc Add() { Missing() }\n")},
-		"Makefile":    {exists: true, data: []byte("test:\n\tfalse\n")},
+		"lib/math.go":      {exists: true, data: []byte("package lib\nfunc Add() { Missing() }\n")},
+		"lib/math_test.go": {exists: true, data: []byte("package lib\n")},
+		"Makefile":         {exists: true, data: []byte("test:\n\tfalse\n")},
 	}}
-	for _, test := range []struct{ command, line string }{
-		{"go test ./...", "lib/math.go:2:14: undefined: Missing"},
-		{"pytest tests/test_math.py", "ERROR: file or directory not found: tests/test_math.py"},
-		{"npm test", `npm error Missing script: "test"`},
-		{"make test", "make: *** [Makefile:2: test] Error 1"},
+	noise := "arbitrary output\n@@ -2 +2 @@\nfunc Hidden() {}\n/srv/workspace/secret/path.go:1: boom\n"
+	for _, test := range []struct {
+		command, stderr, stdout string
+		want                    receipt.GateDiagnostic
+	}{
+		{"go test ./...", "lib/math.go:2:14: undefined: Missing", "",
+			receipt.GateDiagnostic{Category: "COMPILE", Gate: "g", RuleCode: "GO_UNDEFINED", Path: "lib/math.go", Line: 2, LocationClass: "SOURCE", Symbol: "Missing", ErrorCount: 1}},
+		{"go vet ./...", "vet: lib/math_test.go:1:1: missing return", "",
+			receipt.GateDiagnostic{Category: "VET", Gate: "g", RuleCode: "GO_MISSING_RETURN", Path: "lib/math_test.go", Line: 1, LocationClass: "TEST", ErrorCount: 1}},
+		{"go test ./...", "lib/math.go:9:1: cannot use x (variable of type secretType)", "",
+			receipt.GateDiagnostic{Category: "COMPILE", Gate: "g", RuleCode: "GO_TYPE_MISMATCH", ErrorCount: 1}},
+		{"go test ./...", "", "--- FAIL: TestA (0.00s)\n    math_test.go:3: got 17%, want 18%\n--- FAIL: TestB (0.00s)\nFAIL",
+			receipt.GateDiagnostic{Category: "TEST", Gate: "g", RuleCode: "GO_TEST_FAILED", FailedTests: 2}},
+		{"pytest tests/test_math.py", "ERROR: file or directory not found: tests/test_math.py", "",
+			receipt.GateDiagnostic{Category: "TARGET_MISSING", Gate: "g", RuleCode: "PYTEST_TARGET_MISSING"}},
+		{"pytest -q", "", "===== 3 failed, 9 passed in 0.12s =====",
+			receipt.GateDiagnostic{Category: "TEST", Gate: "g", RuleCode: "PYTEST_FAILED", FailedTests: 3}},
+		{"npm test", `npm error Missing script: "test"`, "",
+			receipt.GateDiagnostic{Category: "SCRIPT_MISSING", Gate: "g", RuleCode: "NPM_SCRIPT_MISSING"}},
+		{"make test", "make: *** [Makefile:2: test] Error 1", "",
+			receipt.GateDiagnostic{Category: "BUILD", Gate: "g", RuleCode: "MAKE_TARGET_FAILED", Path: "Makefile", Line: 2, LocationClass: "BUILD_FILE"}},
+		{"make test", "make: *** [Makefile:2: other] Error 1", "",
+			receipt.GateDiagnostic{Category: "EXIT", Gate: "g", RuleCode: "GATE_EXIT_NONZERO"}},
 	} {
-		stdErr := "arbitrary output\n@@ -2 +2 @@\nfunc Hidden() {}\n" + test.line + "\n"
-		got := gateDiagnostic(strings.Fields(test.command), snap, stdErr, "exit status 1")
-		if got != test.line {
-			t.Errorf("expected %q, got %q", test.line, got)
-		}
-	}
-	for _, line := range []string{
-		"lib/math.go:2:14: undefined: Fake", "lib/math.go:8:1: missing return",
-		"other.go:1:1: unreachable code", "lib/math.go:2:14: undefined: Missing\n+diff",
-		"lib/math.go:2:14: missing return: func Hidden() {}", "func Source() {}", "diff --git a/main b/main",
-	} {
-		got := gateDiagnostic([]string{"go", "test"}, snap, line, "exit status 1")
-		if strings.Contains(got, "diff") || !strings.Contains(line, "\n") && got != "exit status 1" {
-			t.Fatalf("untrusted diagnostic %q returned as %q", line, got)
+		got := gateDiagnostic("g", strings.Fields(test.command), "", snap, noise+test.stdout, noise+test.stderr)
+		raw, _ := json.Marshal(got)
+		if *got != test.want || !receipt.ValidDiagnostic(got) || strings.Contains(string(raw), "Hidden") || strings.Contains(string(raw), "/srv/") || strings.Contains(string(raw), "17%") {
+			t.Errorf("%s: got %s", test.command, raw)
 		}
 	}
 }
@@ -272,7 +281,7 @@ func TestGateFailureDiagnosticsForPacketAndBundle(t *testing.T) {
 	ctx := context.Background()
 	direct, err := kernel.VerifyGate(ctx, VerifyGateRequest{Worktree: dir, Gate: "fails"})
 	raw, _ := json.Marshal(direct)
-	if err != nil || direct.Passed || direct.DiagnosticExcerpt == "" || !strings.Contains(string(raw), `"diagnostic_excerpt"`) || strings.Contains(string(raw), "Hidden") || strings.Contains(string(raw), "diff --git") {
+	if err != nil || direct.Passed || direct.Diagnostic == nil || direct.Diagnostic.RuleCode != "MAKE_TARGET_FAILED" || strings.Contains(string(raw), "diagnostic_excerpt") || strings.Contains(string(raw), "Hidden") || strings.Contains(string(raw), "diff --git") {
 		t.Fatalf("unsafe gate diagnostic: %s %v", raw, err)
 	}
 	req := RepoExecPacketRequest{
@@ -282,7 +291,8 @@ func TestGateFailureDiagnosticsForPacketAndBundle(t *testing.T) {
 	check := func(result receipt.ControlPlaneReceipt) {
 		t.Helper()
 		raw, _ := json.Marshal(result)
-		if result.Status != receipt.StatusGateFailed || result.DiagnosticExcerpt != "make: *** [Makefile:4: test] Error 3" ||
+		if result.Status != receipt.StatusGateFailed || result.Diagnostic == nil ||
+			*result.Diagnostic != (receipt.GateDiagnostic{Category: "BUILD", Gate: "fails", RuleCode: "MAKE_TARGET_FAILED", Path: "Makefile", Line: 4, LocationClass: "BUILD_FILE"}) ||
 			strings.Contains(string(raw), "Hidden") || strings.Contains(string(raw), "diff --git") {
 			t.Fatalf("unsafe or missing diagnostic: %s", raw)
 		}
@@ -290,11 +300,81 @@ func TestGateFailureDiagnosticsForPacketAndBundle(t *testing.T) {
 	}
 	check(kernel.ExecPacket(ctx, req))
 	req.BundleID, req.RequiredGates = "bundle", []string{"ok"}
-	if result := kernel.ExecPacket(ctx, req); result.Status != receipt.StatusOK || result.DiagnosticExcerpt != "" {
+	if result := kernel.ExecPacket(ctx, req); result.Status != receipt.StatusOK || result.Diagnostic != nil {
 		t.Fatalf("clean packet: %+v", result)
 	}
 	check(kernel.CloseBundle(ctx, BundleCloseRequest{Worktree: dir, JointContract: packet.JointContract{
 		BundleID: req.BundleID, RequiredPackets: []string{req.TaskID},
 		JointGates: []packet.ExecutableGate{{ID: "final", Command: "fails"}},
 	}}))
+}
+
+func TestGateSandboxHardening(t *testing.T) {
+	dir := initDocRepo(t)
+	kernel := New(repoTestConfig(dir), nil, nil)
+	if _, err := trustedExecutable("prlimit"); err != nil {
+		t.Skip(err)
+	}
+	cmd, err := kernel.gateCommand(context.Background(), dir, "", []string{"go", "test", "./..."})
+	if err != nil {
+		t.Skip(err)
+	}
+	if filepath.Base(cmd.Path) != "prlimit" {
+		t.Fatalf("gate not wrapped by prlimit: %s", cmd.Path)
+	}
+	args := strings.Join(cmd.Args, " ")
+	for _, want := range []string{"--fsize=" + gateFileSizeLimit, "--nofile=" + gateOpenFilesLimit, "--core=0:0",
+		"--cap-drop ALL", "--unshare-all"} {
+		if !strings.Contains(args, want) {
+			t.Fatalf("missing %q in %s", want, args)
+		}
+	}
+	launcher, _ := kernel.executable("bwrap")
+	if sized := strings.Contains(args, "--size "+gateTmpfsBytes+" --tmpfs /tmp"); sized != launcherSupports(launcher, "--size") {
+		t.Fatalf("tmpfs cap does not follow launcher support: %s", args)
+	}
+	if strings.Contains(args, "--as=") || strings.Contains(args, "--nproc=") {
+		t.Fatal("address space or process limits break race builds")
+	}
+}
+
+func TestForceRemoveAllReadOnlyTree(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "scratch")
+	locked := filepath.Join(root, "a", "b")
+	if err := os.MkdirAll(locked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(locked, "f"), []byte("x"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(root, "a"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(root); err == nil {
+		t.Skip("filesystem ignores directory permissions")
+	}
+	if err := forceRemoveAll(root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(root); !os.IsNotExist(err) {
+		t.Fatal("scratch left on disk")
+	}
+	batch := &gateBatch{goCache: filepath.Join(t.TempDir(), "cache")}
+	if err := os.MkdirAll(filepath.Join(batch.goCache, "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(batch.goCache, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	cache := batch.goCache
+	batch.reset()
+	if batch.goCache != "" {
+		t.Fatal("reset kept the cache path")
+	}
+	if _, err := os.Lstat(cache); !os.IsNotExist(err) {
+		t.Fatal("reset left the cache on disk")
+	}
 }

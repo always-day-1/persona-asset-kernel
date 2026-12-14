@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -36,7 +37,7 @@ func (gates GatesConfig) ConfiguredTool(name string, roots []string) (string, er
 		return "", nil
 	}
 	switch name {
-	case "bwrap", "git", "go":
+	case "bwrap", "git", "go", "python3", "node", "tsc", "cargo", "rustc", "rustdoc", "openssl", "curl", "claude":
 	default:
 		return "", fmt.Errorf("gates.tool_paths: unsupported tool %q", name)
 	}
@@ -75,20 +76,79 @@ func (gates GatesConfig) ConfiguredTool(name string, roots []string) (string, er
 	return real, nil
 }
 
+func TrustedRuntimeDir(dir string, roots []string) (string, error) {
+	denied := errors.New("gates: invalid or untrusted runtime directory")
+	if !toolPath.MatchString(dir) || filepath.Clean(dir) != dir || !trustedToolDir(dir) {
+		return "", denied
+	}
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil || real == "/" || !trustedToolDir(real) {
+		return "", denied
+	}
+	for _, root := range roots {
+		resolved, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			resolved = root
+		}
+		for _, workspace := range []string{root, resolved} {
+			for _, candidate := range []string{dir, real} {
+				if strings.HasPrefix(candidate+"/", workspace+"/") || strings.HasPrefix(workspace+"/", candidate+"/") {
+					return "", denied
+				}
+			}
+		}
+	}
+	return real, nil
+}
+
+func (gates GatesConfig) ValidateRuntimes(roots []string) error {
+	for version, dir := range gates.GoToolchains {
+		sdk, err := TrustedRuntimeDir(dir, roots)
+		if err != nil || !goMinor.MatchString(version) {
+			return errors.New("gates.go_toolchains: expected a trusted SDK keyed by Go minor version")
+		}
+		tool := GatesConfig{ToolPaths: map[string]string{"go": filepath.Join(sdk, "bin", "go")}}
+		binary, err := tool.ConfiguredTool("go", roots)
+		if err != nil || binary != tool.ToolPaths["go"] {
+			return errors.New("gates.go_toolchains: invalid Go executable")
+		}
+		data, err := os.ReadFile(filepath.Join(sdk, "VERSION"))
+		line, _, _ := strings.Cut(string(data), "\n")
+		if err != nil || line != "go"+version && !strings.HasPrefix(line, "go"+version+".") {
+			return errors.New("gates.go_toolchains: SDK version mismatch")
+		}
+	}
+	for _, dir := range gates.ModCacheDir {
+		if _, err := TrustedRuntimeDir(dir, roots); err != nil {
+			return errors.New("gates.modcache_dir: invalid module cache")
+		}
+	}
+	for _, dir := range []string{gates.RustToolchain, gates.CargoHome} {
+		if dir != "" {
+			if _, err := TrustedRuntimeDir(dir, roots); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 var (
+	goMinor      = regexp.MustCompile(`^1\.[1-9][0-9]{0,2}$`)
 	presetName   = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.-]{0,63}$`)
-	toolPath     = regexp.MustCompile(`^(/\.?[A-Za-z0-9_][A-Za-z0-9_.+-]*)+$`)
+	toolPath     = regexp.MustCompile(`^(/\.?[A-Za-z0-9_][A-Za-z0-9_.@+-]*)+$`)
 	goTarget     = regexp.MustCompile(`^\.(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*(?:/\.\.\.)?$`)
 	testName     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,95}$`)
 	pytestTarget = regexp.MustCompile(`^(?:\./)?(?:[A-Za-z0-9_][A-Za-z0-9_-]*/)*[A-Za-z0-9_][A-Za-z0-9_-]*(?:\.py(?:::[A-Za-z_][A-Za-z0-9_]*){0,2})?/?$`)
 	testTarget   = regexp.MustCompile(`^(?:test|check|lint|verify|unit|ci)(?:[-_:][A-Za-z0-9_]+)*$`)
 	goTimeout    = regexp.MustCompile(`^-timeout=(?:[1-9]|[1-9][0-9]|1[0-7][0-9]|180)s$`)
+	presetDir    = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$`)
 )
 
 func (gates GatesConfig) validate() error {
 	for index, command := range gates.AllowedCommands {
 		switch command {
-		case "go", "pytest", "npm", "make":
+		case "go", "pytest", "npm", "make", "cargo", "python3", "node", "tsc":
 		default:
 			return fmt.Errorf("gates.allowed_commands: unsupported command %q", command)
 		}
@@ -105,6 +165,16 @@ func (gates GatesConfig) validate() error {
 			return fmt.Errorf("gates.presets[%q]: command not enabled by allowed_commands", name)
 		}
 	}
+	for name, dir := range gates.PresetDirs {
+		if _, ok := gates.Presets[name]; !ok || !presetDir.MatchString(dir) || path.Clean(dir) != dir {
+			return fmt.Errorf("gates.preset_dirs[%q]: expected a configured preset and a relative subdirectory", name)
+		}
+		for _, part := range strings.Split(dir, "/") {
+			if strings.EqualFold(part, ".git") {
+				return fmt.Errorf("gates.preset_dirs[%q]: repository metadata is not a gate directory", name)
+			}
+		}
+	}
 	for _, path := range []string{gates.PythonHome, gates.PytestPackages} {
 		if path != "" && (!toolPath.MatchString(path) || path != filepath.Clean(path)) {
 			return errors.New("gates: expected canonical absolute Python runtime paths")
@@ -119,6 +189,10 @@ func (gates GatesConfig) Recipe(name string) ([]string, error) {
 		return nil, errors.New("GATE_POLICY_DENIED: expected an enabled, safe preset")
 	}
 	return argv, nil
+}
+
+func relativeGateTarget(target string) bool {
+	return !strings.Contains(target, "..") && presetDir.MatchString(strings.TrimPrefix(target, "./"))
 }
 
 func parseRecipe(name, raw string) ([]string, error) {
@@ -145,7 +219,8 @@ func parseRecipe(name, raw string) ([]string, error) {
 				return nil, denied
 			}
 			switch {
-			case arg == "-v", arg == "-short", arg == "-count=1", arg == "-failfast", goTimeout.MatchString(arg):
+			case arg == "-v", arg == "-short", arg == "-count=1", arg == "-failfast", arg == "-race", goTimeout.MatchString(arg):
+			case arg == "-gcflags=all=-l", arg == "-gcflags=-l":
 			case strings.HasPrefix(arg, "-run=") && testName.MatchString(arg[5:]):
 			case arg == "-run" && index+1 < len(args) && testName.MatchString(args[index+1]):
 				index++
@@ -153,6 +228,62 @@ func parseRecipe(name, raw string) ([]string, error) {
 				return nil, denied
 			}
 		}
+	case "cargo":
+		if len(args) < 1 || args[0] != "check" && args[0] != "test" {
+			return nil, denied
+		}
+		for index := 1; index < len(args); index++ {
+			switch args[index] {
+			case "--offline", "--locked", "--workspace", "--lib", "--tests", "--all-targets", "--no-default-features":
+			case "-p", "--package":
+				index++
+				if index >= len(args) || !presetName.MatchString(args[index]) {
+					return nil, denied
+				}
+			default:
+				return nil, denied
+			}
+		}
+	case "node":
+		if len(args) == 0 || args[0] != "--test" {
+			return nil, denied
+		}
+		for _, target := range args[1:] {
+			if !relativeGateTarget(target) {
+				return nil, denied
+			}
+		}
+	case "tsc":
+		if len(args) == 0 || args[0] != "--noEmit" {
+			return nil, denied
+		}
+		if len(args) == 1 {
+			break
+		}
+		if len(args) != 3 || (args[1] != "-p" && args[1] != "--project") || !relativeGateTarget(args[2]) {
+			return nil, denied
+		}
+		base := path.Base(args[2])
+		if !strings.HasPrefix(base, "tsconfig") || !strings.HasSuffix(base, ".json") {
+			return nil, denied
+		}
+	case "python3":
+		if len(args) < 2 || args[0] != "-m" {
+			return nil, denied
+		}
+		if args[1] == "unittest" {
+			for _, arg := range args[2:] {
+				if arg != "-v" && arg != "-q" && !presetName.MatchString(arg) {
+					return nil, denied
+				}
+			}
+			break
+		}
+		if args[1] != "pytest" {
+			return nil, denied
+		}
+		args = args[2:]
+		fallthrough
 	case "pytest":
 		for index := 0; index < len(args); index++ {
 			arg := args[index]

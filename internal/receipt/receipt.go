@@ -58,6 +58,7 @@ const (
 	MaxIssues           = 64
 	MaxArtifactURLs     = 16
 	MaxArtifactURLLen   = 256
+	MaxAssertionRows    = 32
 )
 
 type Metrics struct {
@@ -99,6 +100,36 @@ type AuditStatus struct {
 type Issue struct {
 	IssueID  string `json:"issue_id"`
 	Severity string `json:"severity"`
+	// Optional structural location: a repository-relative path, a line and a
+	// machine rule code. No finding text crosses.
+	Path              string   `json:"path,omitempty"`
+	Line              int      `json:"line,omitempty"`
+	RuleCode          string   `json:"rule_code,omitempty"`
+	ImpactClass       string   `json:"impact_class,omitempty"`
+	RuleFamily        string   `json:"rule_family,omitempty"`
+	AffectedSymbols   []string `json:"affected_symbols,omitempty"`
+	CrossFileRefCount int      `json:"cross_file_ref_count,omitempty"`
+}
+
+const (
+	ReviewImpacts  = "DATA_LOSS|SECURITY_BREACH|WRONG_RESULT|UNAVAILABLE|PERFORMANCE|MAINTAINABILITY|UNKNOWN"
+	ReviewFamilies = "AUTHORIZATION|VALIDATION|STATE_TRANSITION|CONCURRENCY|ERROR_HANDLING|COMPATIBILITY|RESOURCE_LIFETIME|INVARIANT|TEST_COVERAGE|OTHER"
+	ReviewSymbols  = "FUNCTION|METHOD|TYPE|CONSTANT|VARIABLE|MODULE|STATE|TEST"
+)
+
+func validSemantics(issue Issue) bool {
+	if issue.ImpactClass != "" && !slices.Contains(strings.Split(ReviewImpacts, "|"), issue.ImpactClass) ||
+		issue.RuleFamily != "" && !slices.Contains(strings.Split(ReviewFamilies, "|"), issue.RuleFamily) ||
+		issue.CrossFileRefCount < 0 || issue.CrossFileRefCount > 31 {
+		return false
+	}
+	kinds := strings.Split(ReviewSymbols, "|")
+	for index, kind := range issue.AffectedSymbols {
+		if !slices.Contains(kinds, kind) || slices.Contains(issue.AffectedSymbols[:index], kind) {
+			return false
+		}
+	}
+	return true
 }
 
 // SeverityCounts is always derived from deduplicated Issues by the kernel.
@@ -109,23 +140,46 @@ type SeverityCounts struct {
 	P3 int `json:"p3"`
 }
 
+// Assertion kinds that may appear in an assertion matrix row.
+var AssertionKinds = []string{
+	"unit_changed", "unit_untouched", "scope_within", "nonempty_change", "pattern_absent",
+	"literals_present", "min_length_ratio", "gate_pass", "symbol_changed", "revision_advanced",
+}
+
+// AssertionRow is the kernel's verdict on one pre-registered assertion. It
+// carries the identifier, kind enum, verdict, a SHA-256 over the in-domain
+// evidence and an optional machine diagnostic in gate_summary grammar.
+type AssertionRow struct {
+	AssertionID   string `json:"assertion_id"`
+	Kind          string `json:"kind"`
+	Required      bool   `json:"required"`
+	Passed        bool   `json:"passed"`
+	WitnessDigest string `json:"witness_digest"`
+	Diagnostic    string `json:"diagnostic,omitempty"`
+}
+
 // ControlPlaneReceipt is the strict schema returned to the L1 control plane.
 type ControlPlaneReceipt struct {
-	SchemaVersion     string         `json:"schema_version"`
-	TaskID            string         `json:"task_id"`
-	Domain            string         `json:"domain"`
-	Status            string         `json:"status"`
-	TitleAlias        string         `json:"title_alias,omitempty"`
-	GateSummary       string         `json:"gate_summary"`
-	ErrorCodes        []string       `json:"error_codes"`
-	Issues            []Issue        `json:"issues"`
-	SeverityCounts    SeverityCounts `json:"severity_counts"`
-	Metrics           Metrics        `json:"metrics"`
-	ArtifactURLs      []string       `json:"artifact_urls"`
-	NextActionType    string         `json:"next_action_type"`
-	Audit             *AuditStatus   `json:"audit,omitempty"`
-	CheckpointSHA256  string         `json:"checkpoint_sha256,omitempty"`
-	DiagnosticExcerpt string         `json:"diagnostic_excerpt,omitempty"`
+	SchemaVersion    string          `json:"schema_version"`
+	TaskID           string          `json:"task_id"`
+	Domain           string          `json:"domain"`
+	Status           string          `json:"status"`
+	TitleAlias       string          `json:"title_alias,omitempty"`
+	GateSummary      string          `json:"gate_summary"`
+	ErrorCodes       []string        `json:"error_codes"`
+	Issues           []Issue         `json:"issues"`
+	Facts            []ReviewFact    `json:"facts,omitempty"`
+	SeverityCounts   SeverityCounts  `json:"severity_counts"`
+	Metrics          Metrics         `json:"metrics"`
+	ArtifactURLs     []string        `json:"artifact_urls"`
+	NextActionType   string          `json:"next_action_type"`
+	Audit            *AuditStatus    `json:"audit,omitempty"`
+	CheckpointSHA256 string          `json:"checkpoint_sha256,omitempty"`
+	Diagnostic       *GateDiagnostic `json:"diagnostic,omitempty"`
+	PlanID           string          `json:"plan_id,omitempty"`
+	AssertionsSHA256 string          `json:"assertions_sha256,omitempty"`
+	AssertionMatrix  []AssertionRow  `json:"assertion_matrix,omitempty"`
+	Revision         string          `json:"revision,omitempty"`
 }
 
 func Checkpoint(domain string, request, baseline any, artifact string) string {
@@ -167,6 +221,8 @@ var (
 	digestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 	taskIDPattern    = regexp.MustCompile(`^[A-Za-z0-9._:/-]{1,96}$`)
+	planIDPattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+	assertionIDRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`)
 	errorCodePattern = regexp.MustCompile(`^[A-Z][A-Z0-9_:-]{1,63}$`)
 	issueIDPattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,47}$`)
 	// gate_summary is a machine token with an optional compact argument list,
@@ -175,6 +231,7 @@ var (
 	// Severity counts must come from issues, never from summaries.
 	severityTokenPattern = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9])P[0-3]\s*[=:]`)
 	titleAliasPattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 _.:#()/-]{0,63}$`)
+	revisionPattern      = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 	urlPathPattern       = regexp.MustCompile(`^[A-Za-z0-9._~/-]*$`)
 
 	// Forbidden leakage patterns: code snippets, diff hunks, doc body prose, credentials.
@@ -193,12 +250,16 @@ func ContainsLeak(s string) bool {
 	if strings.TrimSpace(s) == "" {
 		return false
 	}
+	return len(s) > MaxGateSummaryChars || containsLeakPattern(s)
+}
+
+func containsLeakPattern(s string) bool {
 	for _, re := range leakPatterns {
 		if re.MatchString(s) {
 			return true
 		}
 	}
-	return len(s) > MaxGateSummaryChars
+	return false
 }
 
 // ValidGateSummary reports whether s satisfies the strict gate_summary grammar.
@@ -222,6 +283,10 @@ func DeriveIssues(in []Issue) ([]Issue, SeverityCounts, []string) {
 			violations = append(violations, "issue_severity_invalid")
 			continue
 		}
+		if !validSemantics(raw) {
+			violations = append(violations, "issue_semantics_invalid")
+			continue
+		}
 		if idx, ok := byID[id]; ok {
 			if out[idx].Severity != "" && out[idx].Severity != sev {
 				out[idx].Severity = ""
@@ -233,8 +298,15 @@ func DeriveIssues(in []Issue) ([]Issue, SeverityCounts, []string) {
 			violations = append(violations, "issues_truncated")
 			break
 		}
+		issue := Issue{IssueID: id, Severity: sev, Path: raw.Path, Line: raw.Line, RuleCode: raw.RuleCode,
+			ImpactClass: raw.ImpactClass, RuleFamily: raw.RuleFamily, AffectedSymbols: slices.Clone(raw.AffectedSymbols), CrossFileRefCount: raw.CrossFileRefCount}
+		if issue.Path != "" && (len(issue.Path) > 512 || !diagPath.MatchString(issue.Path)) || issue.Line < 0 || issue.Line >= 10_000_000 ||
+			issue.Line > 0 && issue.Path == "" || issue.RuleCode != "" && !diagRule.MatchString(issue.RuleCode) {
+			violations = append(violations, "issue_location_invalid")
+			issue.Path, issue.Line, issue.RuleCode = "", 0, ""
+		}
 		byID[id] = len(out)
-		out = append(out, Issue{IssueID: id, Severity: sev})
+		out = append(out, issue)
 	}
 	out = slices.DeleteFunc(out, func(issue Issue) bool { return issue.Severity == "" })
 	var counts SeverityCounts
@@ -263,17 +335,17 @@ func RedactForControlPlane(in ControlPlaneReceipt) (ControlPlaneReceipt, []strin
 // with CONTROL_PLANE_LEAK_BLOCKED, and prevents status OK.
 func RedactWithPolicy(in ControlPlaneReceipt, policy Policy) (ControlPlaneReceipt, []string) {
 	out := ControlPlaneReceipt{
-		SchemaVersion:     SchemaVersion,
-		TaskID:            strings.TrimSpace(in.TaskID),
-		Domain:            strings.TrimSpace(in.Domain),
-		Status:            strings.TrimSpace(in.Status),
-		TitleAlias:        strings.TrimSpace(in.TitleAlias),
-		GateSummary:       strings.TrimSpace(in.GateSummary),
-		DiagnosticExcerpt: CleanDiagnostic(in.DiagnosticExcerpt),
-		ErrorCodes:        []string{},
-		Metrics:           in.Metrics,
-		ArtifactURLs:      []string{},
-		NextActionType:    strings.TrimSpace(in.NextActionType),
+		SchemaVersion:  SchemaVersion,
+		TaskID:         strings.TrimSpace(in.TaskID),
+		Domain:         strings.TrimSpace(in.Domain),
+		Status:         strings.TrimSpace(in.Status),
+		TitleAlias:     strings.TrimSpace(in.TitleAlias),
+		GateSummary:    strings.TrimSpace(in.GateSummary),
+		ErrorCodes:     []string{},
+		Metrics:        in.Metrics,
+		ArtifactURLs:   []string{},
+		NextActionType: strings.TrimSpace(in.NextActionType),
+		Revision:       strings.TrimSpace(in.Revision),
 	}
 	var violations []string
 
@@ -284,6 +356,15 @@ func RedactWithPolicy(in ControlPlaneReceipt, policy Policy) (ControlPlaneReceip
 			violations = append(violations, "invalid_checkpoint")
 		}
 	}
+	if ValidDiagnostic(in.Diagnostic) {
+		if in.Diagnostic != nil {
+			d := *in.Diagnostic
+			out.Diagnostic = &d
+		}
+	} else {
+		violations = append(violations, "diagnostic_invalid")
+	}
+	violations = append(violations, redactAssertions(in, &out)...)
 	if out.Metrics.DurationMs < 0 {
 		out.Metrics.DurationMs = 0
 	}
@@ -315,6 +396,10 @@ func RedactWithPolicy(in ControlPlaneReceipt, policy Policy) (ControlPlaneReceip
 		violations = append(violations, "title_alias_blocked")
 		out.TitleAlias = ""
 	}
+	if out.Revision != "" && (!revisionPattern.MatchString(out.Revision) || ContainsLeak(out.Revision)) {
+		violations = append(violations, "revision_blocked")
+		out.Revision = ""
+	}
 
 	switch {
 	case out.GateSummary == "":
@@ -343,6 +428,14 @@ func RedactWithPolicy(in ControlPlaneReceipt, policy Policy) (ControlPlaneReceip
 	}
 	out.Issues = issues
 	out.SeverityCounts = counts
+	if len(in.Facts) > 0 {
+		if in.Domain != "review" || (in.Status != StatusOK && in.Status != StatusGateFailed) ||
+			len(in.Facts) > MaxReviewFacts || slices.ContainsFunc(in.Facts, func(item ReviewFact) bool { return !item.Valid() }) {
+			violations = append(violations, "review_facts_invalid")
+		} else {
+			out.Facts = slices.Clone(in.Facts)
+		}
+	}
 
 	seenCode := map[string]bool{}
 	if slices.Contains(issueViolations, "issue_severity_conflict") {
@@ -389,6 +482,7 @@ func RedactWithPolicy(in ControlPlaneReceipt, policy Policy) (ControlPlaneReceip
 	}
 
 	if len(violations) > 0 {
+		out.Facts = nil
 		if !seenCode[CodeControlPlaneLeakBlocked] && slices.ContainsFunc(violations, func(reason string) bool { return reason != "issue_severity_conflict" }) {
 			out.ErrorCodes = append(out.ErrorCodes, CodeControlPlaneLeakBlocked)
 		}
@@ -409,6 +503,52 @@ func RedactWithPolicy(in ControlPlaneReceipt, policy Policy) (ControlPlaneReceip
 		}
 	}
 	return out, violations
+}
+
+// redactAssertions copies the plan binding and assertion matrix. A matrix
+// row that is malformed, a missing row for a bound plan, or a failed required
+// row can never accompany OK.
+func redactAssertions(in ControlPlaneReceipt, out *ControlPlaneReceipt) []string {
+	var violations []string
+	if in.PlanID != "" {
+		if planIDPattern.MatchString(in.PlanID) {
+			out.PlanID = in.PlanID
+		} else {
+			violations = append(violations, "plan_id_invalid")
+		}
+	}
+	if in.AssertionsSHA256 != "" {
+		if digestPattern.MatchString(in.AssertionsSHA256) && out.PlanID != "" {
+			out.AssertionsSHA256 = in.AssertionsSHA256
+		} else {
+			violations = append(violations, "assertions_sha256_invalid")
+		}
+	}
+	if len(in.AssertionMatrix) > MaxAssertionRows {
+		violations = append(violations, "assertion_matrix_truncated")
+	}
+	seen := map[string]bool{}
+	failedRequired := false
+	for i, row := range in.AssertionMatrix {
+		if i >= MaxAssertionRows {
+			break
+		}
+		if !assertionIDRe.MatchString(row.AssertionID) || seen[row.AssertionID] || !slices.Contains(AssertionKinds, row.Kind) ||
+			!digestPattern.MatchString(row.WitnessDigest) || row.Diagnostic != "" && !ValidGateSummary(row.Diagnostic) {
+			violations = append(violations, "assertion_row_invalid")
+			continue
+		}
+		seen[row.AssertionID] = true
+		failedRequired = failedRequired || row.Required && !row.Passed
+		out.AssertionMatrix = append(out.AssertionMatrix, row)
+	}
+	if out.Status == StatusOK && failedRequired {
+		violations = append(violations, "assertion_failed_reported_ok")
+	}
+	if out.Status == StatusOK && out.AssertionsSHA256 != "" && len(out.AssertionMatrix) == 0 {
+		violations = append(violations, "assertion_matrix_missing")
+	}
+	return violations
 }
 
 var validBindings = map[string]bool{BindingBound: true, BindingDisabled: true, BindingFailed: true, BindingNone: true}
@@ -466,9 +606,6 @@ func ValidateControlPlaneJSONWithPolicy(raw []byte, policy Policy) error {
 	}
 	if clean.SeverityCounts != r.SeverityCounts {
 		return errors.New("control-plane receipt violations: severity_counts_not_derived")
-	}
-	if clean.DiagnosticExcerpt != r.DiagnosticExcerpt {
-		return errors.New("control-plane receipt violations: diagnostic_not_sanitized")
 	}
 	if len(clean.Issues) != len(r.Issues) {
 		return errors.New("control-plane receipt violations: issues_not_deduplicated")

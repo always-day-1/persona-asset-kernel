@@ -1,28 +1,43 @@
 {
   "schema_version": "AssetKernelSandbox.v1",
-  "isolation_model": "mount_namespace_separation",
+  "isolation_model": "l1_subset_of_l2_precision_control",
   "process_sandbox": {
     "linux_runtime": "bwrap",
-    "unshare": [
-      "pid",
-      "ipc",
-      "uts"
-    ],
-    "read_only_system_paths": [
-      "/usr",
-      "/bin",
-      "/lib",
-      "/lib64",
-      "/etc/resolv.conf",
-      "/etc/hosts",
-      "/etc/nsswitch.conf",
-      "/etc/ssl",
-      "/etc/ca-certificates",
-      "/etc/ca-certificates.conf"
-    ],
-    "private_tmp": true,
+    "gate_and_agent_sessions": {
+      "unshare": "all",
+      "cap_drop": "ALL",
+      "new_session": true,
+      "gate_uid_gid": 65534,
+      "private_tmp": true,
+      "network": "none for gates; worktree_agent sessions reach only the kernel loopback relay",
+      "host_settings": "agent sessions start with an empty HOME and --setting-sources \"\"; only an optional agent_settings file is mounted read-only"
+    },
     "writable_only_configured_worktrees": true,
     "deny_control_plane_raw_asset_mounts": true
+  },
+  "l1_host_plugin": {
+    "botmux": "integrations/botmux",
+    "wrapper": "bwrap --dev-bind / / --unshare-pid --proc /proc --die-with-parent",
+    "kept": [
+      "host network",
+      "HOME, hooks and lifecycle hooks",
+      "BotMux MCP",
+      "model credentials",
+      "original CLI arguments"
+    ],
+    "masked_from_config": [
+      "controlled_paths",
+      "controlled_credential_paths",
+      "controlled_env_keys",
+      "plugin config",
+      "sockets beside l1.sock"
+    ],
+    "preflight_from_config": [
+      "controlled_domains",
+      "secrets"
+    ],
+    "staged_enforcement": "enforce_levels",
+    "bridge_call_timeout_seconds": 660
   },
   "control_plane_receipt": {
     "schema": "ControlPlaneReceipt.v2",
@@ -31,13 +46,22 @@
     "severity_counts_derived_from_issue_ids": true,
     "artifact_urls": "https only, no userinfo/query/fragment/percent-escapes",
     "disallow_multiline_free_text": true,
-    "disallow_code_or_diff_hunks": true
+    "disallow_code_or_diff_hunks": true,
+    "diagnostics": "structured code, category, preset, failed-test count and relative location only; no error text",
+    "l1_identifiers": "logical repo_ref/doc_ref handles and relative structure only; absolute paths, Git URLs, document links and raw tokens are blocked outbound"
   },
   "resource_limits": {
-    "memory_mb": 1024,
-    "cpu_percent": 100,
+    "gate_file_size_bytes": 1073741824,
+    "gate_open_files": 4096,
+    "gate_core_dump_bytes": 0,
+    "gate_tmpfs_bytes": 2147483648,
+    "gate_tmpfs_size_requires": "bwrap --size support; otherwise only the per-file limit applies",
+    "gate_timeout_seconds_max": 180,
     "packet_max_turns": 3,
-    "gate_timeout_seconds": 300
+    "pool_timeout_seconds_default": 600,
+    "worktree_agent_sessions_per_packet": 3,
+    "worktree_agent_timeout_seconds_default": 900,
+    "worktree_agent_max_turns_default": 60
   },
   "transport": {
     "caller_tier_source": "transport_binding",
@@ -46,6 +70,10 @@
     "socket_mode": "0600",
     "runtime_dir_mode": "0700",
     "l1_hidden_tools": [
+      "doc_move",
+      "doc_patch",
+      "repo_classify",
+      "repo_draft_pr",
       "repo_slice",
       "review_receipt"
     ],

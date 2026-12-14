@@ -9,10 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 )
 
 const (
@@ -304,18 +304,90 @@ func BindRequiredTraceArtifacts(tags []string, digest string) error {
 	return err
 }
 
+// TraceBindingKind marks an append-only artifact binding line. Binding lines
+// never carry attempt_status, so attempt readers skip them.
+const TraceBindingKind = "artifact_binding"
+
+// traceBinding is one append-only binding line: it binds artifact_sha256 to
+// the successful attempt lines it lists by 1-based line number.
+type traceBinding struct {
+	Kind           string   `json:"kind"`
+	TS             string   `json:"ts"`
+	TraceTags      []string `json:"trace_tags"`
+	ArtifactSHA256 string   `json:"artifact_sha256"`
+	Lines          []int    `json:"lines"`
+	AttemptIDs     []string `json:"attempt_ids,omitempty"`
+}
+
+// TraceRecord is one attempt line of the trace with the artifact digest it
+// is bound to: its own artifact_sha256 when written bound, otherwise the
+// first later artifact_binding line that lists it.
+type TraceRecord struct {
+	Line     int
+	Fields   map[string]any
+	Artifact string
+}
+
+// ParseTrace splits trace bytes into attempt records and resolves their
+// append-only bindings. Corrupt lines and bindings that reference a missing
+// or non-attempt line are errors.
+func ParseTrace(raw []byte) ([]TraceRecord, error) {
+	lines := bytes.Split(raw, []byte("\n"))
+	var records []TraceRecord
+	byLine := map[int]int{}
+	for i, line := range lines {
+		if i == len(lines)-1 && len(line) == 0 {
+			continue
+		}
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal(trimmed, &rec); err != nil || rec == nil {
+			return nil, fmt.Errorf("TRACE_BIND_CORRUPT_LINE: line %d", i+1)
+		}
+		if _, attempt := rec["attempt_status"]; !attempt && rec["kind"] == TraceBindingKind {
+			var binding traceBinding
+			if err := json.Unmarshal(trimmed, &binding); err != nil {
+				return nil, fmt.Errorf("TRACE_BIND_CORRUPT_LINE: line %d", i+1)
+			}
+			digest := normalizeSHA256Hex(binding.ArtifactSHA256)
+			if digest == "" || len(binding.Lines) == 0 {
+				return nil, fmt.Errorf("TRACE_BIND_CORRUPT_LINE: line %d", i+1)
+			}
+			for _, target := range binding.Lines {
+				index, ok := byLine[target]
+				if !ok || target >= i+1 {
+					return nil, fmt.Errorf("TRACE_BIND_CORRUPT_LINE: line %d", i+1)
+				}
+				if records[index].Artifact == "" {
+					records[index].Artifact = digest
+				}
+			}
+			continue
+		}
+		own, _ := rec["artifact_sha256"].(string)
+		byLine[i+1] = len(records)
+		records = append(records, TraceRecord{Line: i + 1, Fields: rec, Artifact: normalizeSHA256Hex(own)})
+	}
+	return records, nil
+}
+
 func bindTraceArtifacts(traceTags []string, artifactSHA256 string, proofs map[string]attemptProof, required bool) (int, error) {
 	digest := normalizeSHA256Hex(artifactSHA256)
 	if digest == "" {
 		return 0, errors.New("TRACE_BIND_INVALID: artifact_sha256 must be a 64-character hex SHA-256 digest")
 	}
 	tagSet := make(map[string]bool, len(traceTags))
+	var tags []string
 	for _, input := range traceTags {
 		tag := strings.TrimSpace(input)
 		if tag == "" || tagSet[tag] {
 			return 0, errors.New("TRACE_BIND_INVALID: empty or duplicate trace_tag")
 		}
 		tagSet[tag] = true
+		tags = append(tags, tag)
 	}
 	if len(tagSet) == 0 {
 		return 0, errors.New("TRACE_BIND_INVALID: no trace_tags to bind")
@@ -330,6 +402,8 @@ func bindTraceArtifacts(traceTags []string, artifactSHA256 string, proofs map[st
 	if required && !WitnessEnabled() {
 		return 0, ErrWitnessRequired
 	}
+	// The lock only serializes this read-verify-append against other
+	// writers; existing lines are never rewritten.
 	lock, err := lockTrace(tracePath)
 	if err != nil {
 		return 0, fmt.Errorf("TRACE_BIND_READ_FAILED: %w", err)
@@ -339,35 +413,29 @@ func bindTraceArtifacts(traceTags []string, artifactSHA256 string, proofs map[st
 	if err != nil {
 		return 0, fmt.Errorf("TRACE_BIND_READ_FAILED: %w", err)
 	}
-	if required && len(raw) > 0 && raw[len(raw)-1] != '\n' {
+	if len(raw) > 0 && raw[len(raw)-1] != '\n' {
 		return 0, errors.New("TRACE_BIND_CORRUPT_LINE: incomplete trace")
 	}
-	lines := bytes.Split(raw, []byte("\n"))
+	records, err := ParseTrace(raw)
+	if err != nil {
+		return 0, err
+	}
 	matched := 0
 	bound := make(map[string]bool)
 	seen := make(map[string]bool)
 	attempts := make(map[string]int)
-	changed := false
-	var out bytes.Buffer
-	for i, line := range lines {
-		// Ignore the trailing empty element produced by a final newline.
-		if i == len(lines)-1 && len(line) == 0 {
-			continue
-		}
-		trimmed := bytes.TrimSpace(line)
-		if len(trimmed) == 0 {
-			continue
-		}
-		var rec map[string]any
-		if err := json.Unmarshal(trimmed, &rec); err != nil || rec == nil {
-			return 0, fmt.Errorf("TRACE_BIND_CORRUPT_LINE: line %d", i+1)
-		}
+	var newLines []int
+	var newIDs []string
+	for _, record := range records {
+		rec := record.Fields
 		tag, _ := rec["trace_tag"].(string)
 		id, _ := rec["attempt_id"].(string)
 		proof, expected := proofs[id]
-		if !tagSet[tag] || (proofs != nil && !expected) {
-			out.Write(line)
-			out.WriteByte('\n')
+		if proofs != nil {
+			if !expected {
+				continue
+			}
+		} else if !tagSet[tag] {
 			continue
 		}
 		if required || rec["audit_required"] == true {
@@ -383,35 +451,25 @@ func bindTraceArtifacts(traceTags []string, artifactSHA256 string, proofs map[st
 				return 0, errors.New("TRACE_BIND_AMBIGUOUS_ATTEMPT")
 			}
 		}
-		if !traceLineSucceeded(rec) {
-			out.Write(line)
-			out.WriteByte('\n')
+		if !traceLineSucceeded(rec) || !tagSet[tag] {
 			continue
 		}
-		cur, _ := rec["artifact_sha256"].(string)
-		switch {
-		case cur == digest:
+		switch record.Artifact {
+		case digest:
 			bound[tag] = true
 			matched++
-			out.Write(line)
-			out.WriteByte('\n')
 			continue
-		case cur != "":
-			// Bound by an earlier run that reused the tag: never rewrite history.
-			out.Write(line)
-			out.WriteByte('\n')
+		case "":
+		default:
+			// Bound by an earlier run that reused the tag: never rebind history.
 			continue
 		}
-		rec["artifact_sha256"] = digest
-		updated, mErr := json.Marshal(rec)
-		if mErr != nil {
-			return 0, fmt.Errorf("TRACE_BIND_ENCODE_FAILED: %w", mErr)
+		newLines = append(newLines, record.Line)
+		if id != "" {
+			newIDs = append(newIDs, id)
 		}
-		out.Write(updated)
-		out.WriteByte('\n')
 		bound[tag] = true
 		matched++
-		changed = true
 	}
 	if proofs != nil && len(seen) != len(proofs) {
 		return 0, errors.New("TRACE_BIND_INCOMPLETE_ATTEMPTS")
@@ -419,39 +477,17 @@ func bindTraceArtifacts(traceTags []string, artifactSHA256 string, proofs map[st
 	if len(bound) != len(tagSet) {
 		return 0, errors.New("TRACE_BIND_NO_MATCH: missing successful trace for at least one tag")
 	}
-	if !changed {
+	if len(newLines) == 0 {
 		return matched, nil
 	}
-
-	dir := filepath.Dir(tracePath)
-	tmp, err := os.CreateTemp(dir, ".llm-trace-*.tmp")
+	line, err := json.Marshal(traceBinding{
+		Kind: TraceBindingKind, TS: time.Now().UTC().Format(time.RFC3339Nano), TraceTags: tags,
+		ArtifactSHA256: digest, Lines: newLines, AttemptIDs: newIDs,
+	})
 	if err != nil {
-		return 0, fmt.Errorf("TRACE_BIND_WRITE_FAILED: %w", err)
+		return 0, fmt.Errorf("TRACE_BIND_ENCODE_FAILED: %w", err)
 	}
-	tmpPath := tmp.Name()
-	fail := func(err error) (int, error) {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return 0, fmt.Errorf("TRACE_BIND_WRITE_FAILED: %w", err)
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		return fail(err)
-	}
-	if _, err := tmp.Write(out.Bytes()); err != nil {
-		return fail(err)
-	}
-	if err := tmp.Sync(); err != nil {
-		return fail(err)
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return 0, fmt.Errorf("TRACE_BIND_WRITE_FAILED: %w", err)
-	}
-	if err := os.Rename(tmpPath, tracePath); err != nil {
-		_ = os.Remove(tmpPath)
-		return 0, fmt.Errorf("TRACE_BIND_WRITE_FAILED: %w", err)
-	}
-	if err := syncDirectory(dir); err != nil {
+	if err := appendTraceLocked(tracePath, append(line, '\n')); err != nil {
 		return 0, fmt.Errorf("TRACE_BIND_WRITE_FAILED: %w", err)
 	}
 	return matched, nil
@@ -466,4 +502,24 @@ func traceLineSucceeded(rec map[string]any) bool {
 	}
 	_, hasErr := rec["error"]
 	return !hasErr
+}
+
+// ResolveTraceRecords returns the attempt lines of a trace as field maps whose
+// artifact_sha256 is the effective append-only binding. Binding lines are
+// folded into the attempts they bind and are not returned.
+func ResolveTraceRecords(raw []byte) ([]map[string]any, error) {
+	records, err := ParseTrace(raw)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]map[string]any, 0, len(records))
+	for _, record := range records {
+		fields := make(map[string]any, len(record.Fields))
+		for key, value := range record.Fields {
+			fields[key] = value
+		}
+		fields["artifact_sha256"] = record.Artifact
+		out = append(out, fields)
+	}
+	return out, nil
 }

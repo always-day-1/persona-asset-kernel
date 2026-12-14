@@ -1,0 +1,19 @@
+{
+  "socket": "/run/asset-kernel/private/l1.sock",
+  "bwrap": "/usr/bin/bwrap",
+  "call_timeout_seconds": 660,
+  "enforce_levels": ["L4"],
+  "controlled_paths": [
+    "/srv/controlled/repos",
+    { "value": "/srv/controlled/l3-repos", "level": "L3" },
+    { "value": "/srv/controlled/l4-fixtures", "level": "L4" }
+  ],
+  "controlled_credential_paths": [
+    "~/.config/docs-cli",
+    "~/.git-credentials",
+    "~/.config/persona-asset-kernel"
+  ],
+  "controlled_env_keys": ["DOCS_CLI_APP_SECRET", "CONTROLLED_GIT_TOKEN"],
+  "controlled_domains": ["docs.example.com", "git.example.com"],
+  "secrets": []
+}

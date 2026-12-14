@@ -264,6 +264,31 @@ func TestCommandSnapshotValidation(t *testing.T) {
 	}
 }
 
+func TestCommandBatchSnapshotAndFallback(t *testing.T) {
+	t.Setenv("GORACE", "atexit_sleep_ms=0")
+	t.Setenv("DOC_PROVIDER_TEST", "1")
+	provider := NewCommandDocProvider(config.CommandProviderConfig{Command: os.Args[0], Args: []string{"-test.run=^TestOfflineDocCommand$"}})
+	t.Setenv("DOC_PROVIDER_CASE", "batch_ok")
+	all, err := provider.snapshotAll(context.Background(), "doc", "1")
+	if err != nil || len(all) != 1 || all["block"].Content != "text" {
+		t.Fatalf("batch snapshot rejected: %v %v", all, err)
+	}
+	if _, err := provider.snapshotAll(context.Background(), "doc", "2"); !errors.Is(err, errBaseChanged) {
+		t.Fatalf("batch at another revision accepted: %v", err)
+	}
+	t.Setenv("DOC_PROVIDER_CASE", "ok")
+	if _, err := provider.snapshotAll(context.Background(), "doc", "1"); !errors.Is(err, errBatchUnsupported) || !provider.noBatch.Load() {
+		t.Fatalf("unsupported batch must be remembered: %v", err)
+	}
+	// Reads fall back to the existing per-section protocol.
+	kernel := New(config.Default(), provider, nil)
+	reads := kernel.reads("doc", "1")
+	snap, err := reads.snapshot(context.Background(), "block")
+	if err != nil || snap.Content != "text" {
+		t.Fatalf("per-section fallback failed: %+v %v", snap, err)
+	}
+}
+
 func TestOfflineDocCommand(t *testing.T) {
 	if os.Getenv("DOC_PROVIDER_TEST") != "1" {
 		return
@@ -280,6 +305,17 @@ func TestOfflineDocCommand(t *testing.T) {
 			"doc_id": "doc", "complete": true, "truncated": os.Getenv("DOC_PROVIDER_CASE") == "truncated",
 			"outline": []OutlineNode{{SectionID: "block", Level: 1}},
 		}
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"ok": true, "data": data})
+		os.Exit(0)
+	}
+	if req.Action == "doc_read_snapshot" {
+		if os.Getenv("DOC_PROVIDER_CASE") != "batch_ok" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"ok": false, "error_code": "UNSUPPORTED_ACTION", "error": "unsupported"})
+			os.Exit(1)
+		}
+		section := map[string]any{"doc_id": "doc", "section_id": "block", "revision": "1", "content": "text",
+			"source_bytes": 4, "complete": true, "blocks": []any{map[string]string{"block_id": "block"}}}
+		data := map[string]any{"doc_id": "doc", "revision": req.Params["expected_revision"], "complete": true, "sections": []any{section}}
 		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"ok": true, "data": data})
 		os.Exit(0)
 	}

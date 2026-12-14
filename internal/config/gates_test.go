@@ -41,6 +41,51 @@ func TestPresetFixedArguments(t *testing.T) {
 	}
 }
 
+func TestOfflineLanguageRecipes(t *testing.T) {
+	gates := GatesConfig{AllowedCommands: []string{"cargo", "python3", "node", "tsc", "go"}, Presets: map[string]string{}}
+	for _, recipe := range []string{"cargo check", "cargo test --offline -p sample-core --lib", "python3 -m pytest -q", "python3 -m unittest discover", "node --test", "tsc --noEmit", "go test -race ./..."} {
+		gates.Presets["offline"] = recipe
+		if err := gates.validate(); err != nil {
+			t.Fatal(recipe, err)
+		}
+	}
+	for _, recipe := range []string{"cargo run", "cargo test --config net.offline=false", "cargo check --manifest-path /tmp/a", "cargo test -p ../outside", "python3 -c print", "python3 -m pip", "python3 -m pytest -p arbitrary", "python3 -m unittest ../escape", "node --test --require=x", "tsc --outDir /tmp"} {
+		gates.Presets["offline"] = recipe
+		if _, err := gates.Recipe("offline"); err == nil {
+			t.Fatal("unsafe recipe", recipe)
+		}
+	}
+}
+
+func TestScopedGateArguments(t *testing.T) {
+	gates := GatesConfig{AllowedCommands: []string{"go", "node", "tsc"}, Presets: map[string]string{}}
+	for _, recipe := range []string{
+		"go test -gcflags=all=-l ./...", "go test -race -gcflags=-l ./pkg/...",
+		"node --test test.mjs", "node --test ./tests/a.test.js test/b.test.cjs",
+		"tsc --noEmit -p tsconfig.json", "tsc --noEmit --project ./web/tsconfig.build.json",
+	} {
+		gates.Presets["check"] = recipe
+		got, err := gates.Recipe("check")
+		if gates.validate() != nil || err != nil || !slices.Equal(got, strings.Fields(recipe)) {
+			t.Fatalf("denied %q: %v", recipe, err)
+		}
+	}
+	for _, recipe := range []string{
+		"go vet -gcflags=-l ./...", "go test -gcflags=all=-N", "go test -gcflags=-l=4",
+		"go test -gcflags=all=-l -exec tool", "go test -gcflags=-l;true",
+		"node --test /tmp/a.js", "node --test a.js ../b.js", "node --test ./a/../b.js",
+		"node --test ./a.js --require=bad", `node --test C:\tests\a.js`, "node --test tests/*.js",
+		"tsc --noEmit -p", "tsc --noEmit -p /tsconfig.json", "tsc --noEmit -p web/../tsconfig.json",
+		"tsc --noEmit --project ../tsconfig.build.json", "tsc --noEmit -p config.json",
+		"tsc --noEmit -p tsconfig.json --watch", "tsc --noEmit -p tsconfig.json.js",
+	} {
+		gates.Presets["check"] = recipe
+		if _, err := gates.Recipe("check"); err == nil || gates.validate() == nil {
+			t.Fatalf("accepted %q", recipe)
+		}
+	}
+}
+
 func TestPresetRejectsUnsafeArguments(t *testing.T) {
 	t.Setenv("SAFE_TEST_NAME", "TestAdd")
 	for _, raw := range []string{

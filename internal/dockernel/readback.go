@@ -205,8 +205,11 @@ func (k *Kernel) captureBaseline(ctx context.Context, docID, expected string, me
 			return base, errBaseChanged
 		}
 	}
+	// A fresh read set: the base is re-read, never served from the reads
+	// the model was prompted with.
+	reads := k.reads(docID, meta.Revision)
 	for sec, p := range pinned {
-		snap, err := k.snapshot(ctx, docID, sec, meta.Revision)
+		snap, err := reads.snapshot(ctx, sec)
 		if err != nil {
 			return base, err
 		}
@@ -224,7 +227,7 @@ func (k *Kernel) captureBaseline(ctx context.Context, docID, expected string, me
 	}
 	if (meta.ConditionalWrite || base.checked) && expected != "" {
 		for _, sec := range protectedSections(outline, allowed) {
-			snap, err := k.snapshot(ctx, docID, sec, meta.Revision)
+			snap, err := reads.snapshot(ctx, sec)
 			if err != nil {
 				return base, err
 			}
@@ -253,6 +256,49 @@ type readbackResult struct {
 	observed  map[string]sectionSnapshot
 	outline   []OutlineNode
 	codes     []string
+	reads     *docReads
+}
+
+// docReads serves the sections of one document revision, reading each at
+// most once. When the adapter supports doc_read_snapshot the first read
+// fetches every section in one call instead of one full fetch per section.
+type docReads struct {
+	kernel          *Kernel
+	docID, revision string
+	batched         bool
+	snaps           map[string]sectionSnapshot
+	errs            map[string]error
+}
+
+func (k *Kernel) reads(docID, revision string) *docReads {
+	return &docReads{kernel: k, docID: docID, revision: revision, snaps: map[string]sectionSnapshot{}, errs: map[string]error{}}
+}
+
+func (r *docReads) snapshot(ctx context.Context, sectionID string) (sectionSnapshot, error) {
+	if snap, ok := r.snaps[sectionID]; ok {
+		return snap, nil
+	}
+	if err, ok := r.errs[sectionID]; ok {
+		return sectionSnapshot{}, err
+	}
+	if !r.batched && r.revision != "" {
+		r.batched = true
+		if all, err := r.kernel.snapshotAll(ctx, r.docID, r.revision); err == nil {
+			for id, snap := range all {
+				r.snaps[id] = snap
+			}
+			if snap, ok := r.snaps[sectionID]; ok {
+				return snap, nil
+			}
+		}
+	}
+	snap, err := r.kernel.snapshot(ctx, r.docID, sectionID, r.revision)
+	if err != nil {
+		r.errs[sectionID] = err
+		return sectionSnapshot{}, err
+	}
+	r.snaps[sectionID] = snap
+	return snap, nil
 }
 
 // readBack reads the committed state by the pinned section ids and checks
@@ -261,7 +307,7 @@ type readbackResult struct {
 // sections are byte-identical, and the contract still holds on the
 // committed bytes.
 func (k *Kernel) readBack(ctx context.Context, docID, revision string, base docBaseline, patched map[string]bool, units []string, contract *packet.Compiled) readbackResult {
-	res := readbackResult{committed: map[string]string{}, observed: map[string]sectionSnapshot{}}
+	res := readbackResult{committed: map[string]string{}, observed: map[string]sectionSnapshot{}, reads: k.reads(docID, revision)}
 	allowed := map[string]bool{}
 	for _, u := range units {
 		allowed[u] = true
@@ -312,7 +358,7 @@ func (k *Kernel) readBack(ctx context.Context, docID, revision string, base docB
 	}
 
 	for _, sec := range units {
-		snap, err := k.snapshot(ctx, docID, sec, revision)
+		snap, err := res.reads.snapshot(ctx, sec)
 		if err != nil {
 			add("DOC_READBACK_FAILED")
 			continue
@@ -334,7 +380,7 @@ func (k *Kernel) readBack(ctx context.Context, docID, revision string, base docB
 	}
 	sort.Strings(protected)
 	for _, sec := range protected {
-		snap, err := k.snapshot(ctx, docID, sec, revision)
+		snap, err := res.reads.snapshot(ctx, sec)
 		if err != nil {
 			add(CodeReadbackProtectedChanged)
 			continue

@@ -4,3 +4,4 @@ dist/
 *.local.yaml
 *.local.json
 coverage.out
+integrations/botmux/config.json

@@ -38,6 +38,53 @@ func TestRedactValidReceipt(t *testing.T) {
 	}
 }
 
+func TestReviewFactBoundary(t *testing.T) {
+	for _, text := range []string{"HTTP 400", "条件不满足时返回 HTTP 400（参数错误），重试率 2.5%。", "读取 GET 请求：校验失败。",
+		"handler.go 中 HTTP 400 分支处理参数错误", "配置 config.yaml 与 .pb.go 文件，工作流在 .github 目录", "覆盖 go_test, go_vet, lint, build, race 门禁"} {
+		if !(ReviewFact{Path: ".github/proto/item.pb.go", Line: 3, Fact: text}).Valid() {
+			t.Fatal(text)
+		}
+	}
+	fact := ReviewFact{Path: "src/server.go", Line: 42, Symbol: "ListItems", Fact: "列表仅接受 GET 请求。"}
+	input := ControlPlaneReceipt{SchemaVersion: SchemaVersion, TaskID: "read", Domain: "review",
+		Status: StatusOK, GateSummary: "PASS", NextActionType: NextActionNone, Facts: []ReviewFact{fact}}
+	if clean, problems := RedactForControlPlane(input); len(problems) != 0 || len(clean.Facts) != 1 {
+		t.Fatalf("valid review: %v", problems)
+	}
+	reject := func() {
+		t.Helper()
+		raw, _ := json.Marshal(input)
+		clean, problems := RedactForControlPlane(input)
+		if len(clean.Facts) != 0 || len(problems) == 0 || ValidateControlPlaneJSON(raw) == nil {
+			t.Fatalf("unsafe review accepted: %s", raw)
+		}
+	}
+	for _, text := range []string{"读取\n正文", "正文 `sample`", "原文“摘录”", "原文 return true", "执行 func run() {}", "凭据 Bearer value",
+		"路径 /etc/hosts", "域名 example.com", "链接 https://example.org", "摘要 " + strings.Repeat("a", 64), strings.Repeat("字", 161),
+		"aZ9kQ2，xW7pL0，mN3bV8，cR5tY1 数据", "调用 os.Exit 退出", "主机 build.corp"} {
+		input.Facts[0].Fact = text
+		reject()
+	}
+	input.Facts[0] = fact
+	for _, symbol := range []string{"run()", "api/items", "/api/items", "api/../tmp", "example.net", "gh" + "p_" + strings.Repeat("a", 25)} {
+		input.Facts[0].Symbol = symbol
+		reject()
+	}
+	input.Facts[0] = fact
+	for _, name := range []string{"../a.go", "/tmp/file", "example.com/a.go", "x@host/a.go"} {
+		input.Facts[0].Path = name
+		reject()
+	}
+	input.Facts[0] = fact
+	input.Domain = "doc"
+	reject()
+	input.Domain = "review"
+	for len(input.Facts) <= MaxReviewFacts {
+		input.Facts = append(input.Facts, fact)
+	}
+	reject()
+}
+
 func TestRedactBlocksCodeDiffBodyAndSecrets(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -143,7 +190,7 @@ func TestSeverityCountsDerivedOnlyFromDedupedIssues(t *testing.T) {
 func TestIssueConflictBlocksInEitherOrder(t *testing.T) {
 	for _, levels := range [][]string{{"P1", "P0", "P1"}, {"p0", "P1", "P0"}} {
 		out := BuildReviewReceipt(ReviewReceiptRequest{TaskID: "review", Issues: []Issue{
-			{"same", levels[0]}, {"same ", levels[1]}, {"same", levels[2]}, {"other", "P2"},
+			{IssueID: "same", Severity: levels[0]}, {IssueID: "same ", Severity: levels[1]}, {IssueID: "same", Severity: levels[2]}, {IssueID: "other", Severity: "P2"},
 		}}, Policy{})
 		if out.Status != StatusGateFailed || len(out.ErrorCodes) != 1 || out.ErrorCodes[0] != CodeIssueConflict || out.SeverityCounts != (SeverityCounts{P2: 1}) || len(out.Issues) != 1 {
 			t.Fatalf("conflict passed: %+v", out)
@@ -246,7 +293,7 @@ func TestValidateRejectsDuplicateKeysAndUnderivedCounts(t *testing.T) {
 	if err := ValidateControlPlaneJSON(v1); err == nil {
 		t.Fatalf("v1 receipts must be rejected")
 	}
-	built := BuildReviewReceipt(ReviewReceiptRequest{TaskID: "R3-r2", Issues: []Issue{{"P0-1", "P0"}, {"P1-3", "P1"}, {"P0-1", "P0"}}}, Policy{})
+	built := BuildReviewReceipt(ReviewReceiptRequest{TaskID: "R3-r2", Issues: []Issue{{IssueID: "P0-1", Severity: "P0"}, {IssueID: "P1-3", Severity: "P1"}, {IssueID: "P0-1", Severity: "P0"}}}, Policy{})
 	raw, _ := json.Marshal(built)
 	if err := ValidateControlPlaneJSON(raw); err != nil || built.SeverityCounts.P0 != 1 || built.SeverityCounts.P1 != 1 {
 		t.Fatalf("BuildReviewReceipt: %+v err=%v", built, err)
@@ -300,5 +347,13 @@ func TestAuditStatusMirrorsLevelAndRejectsInconsistency(t *testing.T) {
 	out, v = RedactForControlPlane(bundle)
 	if len(v) != 0 || out.Audit.BundleStatus != StatusGateFailed || out.Audit.PacketStatus != "" || out.Audit.PacketsBound != 1 {
 		t.Fatalf("bundle audit must carry bundle status only: %+v %v", out.Audit, v)
+	}
+}
+
+func TestReviewRuleClosedVocabulary(t *testing.T) {
+	for code, want := range map[string]string{"missing_test": "MISSING_TEST", "RACE_CONDITION": "RACE_CONDITION", "SECRET_CHUNK_AB12": "OTHER", "": "OTHER"} {
+		if got := ReviewRule(code); got != want {
+			t.Fatalf("%q -> %q", code, got)
+		}
 	}
 }

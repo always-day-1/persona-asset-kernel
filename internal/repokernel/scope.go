@@ -56,10 +56,29 @@ func (k *Kernel) authorizedRepo(ctx context.Context, path string) (string, error
 		return "", err
 	}
 	root, err := k.authorizedDir(k.gitTopLevel(ctx, dir))
-	if err != nil || !hasPathPrefix(dir, root) {
+	if err != nil || !hasPathPrefix(dir, root) || !k.withinRef(dir, root) {
 		return "", errors.New("INVALID_GIT_WORKTREE")
 	}
 	return root, nil
+}
+
+// withinRef reports whether a repository root found for dir stays inside a
+// registered repo_ref root that contains dir. A subdirectory handle thus never
+// widens to its whole enclosing repository; a dir no handle covers (direct L2
+// worktree use) is governed by controlled_paths alone.
+func (k *Kernel) withinRef(dir, root string) bool {
+	covered := false
+	for _, path := range k.cfg.Domains.RepoRefs {
+		ref, err := canonicalDir(path)
+		if err != nil || !hasPathPrefix(dir, ref) {
+			continue
+		}
+		if hasPathPrefix(root, ref) {
+			return true
+		}
+		covered = true
+	}
+	return !covered
 }
 
 func (k *Kernel) gitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
@@ -93,7 +112,7 @@ func safeJoin(base, rel string) (string, error) {
 		if os.IsNotExist(err) {
 			continue
 		}
-		if err != nil || (!info.IsDir() && !regularFile(info)) {
+		if err != nil || (!info.IsDir() && !info.Mode().IsRegular()) {
 			return "", errScope
 		}
 		real, err := filepath.EvalSymlinks(current)
@@ -115,13 +134,29 @@ func pinParent(root, rel string, created *[]string) (*os.File, string, error) {
 	if err != nil || full == root || runtime.GOOS != "linux" {
 		return nil, "", errScope
 	}
-	const flags = os.O_RDONLY | syscall.O_CLOEXEC | syscall.O_DIRECTORY | syscall.O_NOFOLLOW
-	dir, err := os.OpenFile(root, flags, 0)
+	dir, err := pinDir(root, filepath.Dir(filepath.Clean(rel)), created)
 	if err != nil {
 		return nil, "", err
 	}
+	parent := fmt.Sprintf("/proc/self/fd/%d", dir.Fd())
+	real, err := os.Readlink(parent)
+	if err != nil || real != filepath.Dir(full) {
+		dir.Close()
+		return nil, "", errScope
+	}
+	return dir, filepath.Join(parent, filepath.Base(full)), nil
+}
+
+// pinDir opens dirRel below root one component at a time without following
+// links, optionally creating missing components.
+func pinDir(root, dirRel string, created *[]string) (*os.File, error) {
+	const flags = os.O_RDONLY | syscall.O_CLOEXEC | syscall.O_DIRECTORY | syscall.O_NOFOLLOW
+	dir, err := os.OpenFile(root, flags, 0)
+	if err != nil {
+		return nil, err
+	}
 	var relative string
-	for _, part := range strings.Split(filepath.Dir(filepath.Clean(rel)), "/") {
+	for _, part := range strings.Split(dirRel, "/") {
 		if part == "." {
 			continue
 		}
@@ -132,23 +167,50 @@ func pinParent(root, rel string, created *[]string) (*os.File, string, error) {
 				*created = append(*created, relative)
 			} else if !os.IsExist(err) {
 				dir.Close()
-				return nil, "", err
+				return nil, err
 			}
 		}
 		next, err := os.OpenFile(child, flags, 0)
 		dir.Close()
 		if err != nil {
-			return nil, "", err
+			return nil, err
 		}
 		dir = next
 	}
-	parent := fmt.Sprintf("/proc/self/fd/%d", dir.Fd())
-	real, err := os.Readlink(parent)
-	if err != nil || real != filepath.Dir(full) {
-		dir.Close()
-		return nil, "", errScope
+	return dir, nil
+}
+
+// linkAncestor reports whether rel or one of its parents is a symbolic link
+// inside root, so a refusal can name the cause.
+func linkAncestor(root, rel string) bool {
+	for p := filepath.Clean(rel); p != "." && filepath.IsLocal(p); p = filepath.Dir(p) {
+		if _, err := readLinkObject(root, p); err == nil {
+			return true
+		}
 	}
-	return dir, filepath.Join(parent, filepath.Base(full)), nil
+	return false
+}
+
+// readLinkObject returns the target of a symbolic link inside root without
+// following it. Any other object type is out of scope.
+func readLinkObject(root, rel string) (string, error) {
+	if !filepath.IsLocal(rel) || strings.EqualFold(filepath.Base(rel), ".git") || strings.ContainsAny(rel, "\\\x00\r\n") || runtime.GOOS != "linux" {
+		return "", errScope
+	}
+	if _, err := safeJoin(root, filepath.Dir(rel)); err != nil {
+		return "", errScope
+	}
+	dir, err := pinDir(root, filepath.Dir(rel), nil)
+	if err != nil {
+		return "", err
+	}
+	defer dir.Close()
+	link := fmt.Sprintf("/proc/self/fd/%d/%s", dir.Fd(), filepath.Base(rel))
+	info, err := os.Lstat(link)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		return "", errScope
+	}
+	return os.Readlink(link)
 }
 
 func readObject(root, rel string, limit int64) (fileState, error) {
@@ -163,7 +225,7 @@ func readObject(root, rel string, limit int64) (fileState, error) {
 	}
 	defer file.Close()
 	info, err := file.Stat()
-	if err != nil || !regularFile(info) {
+	if err != nil || !info.Mode().IsRegular() {
 		return fileState{}, errScope
 	}
 	if info.Size() > limit {

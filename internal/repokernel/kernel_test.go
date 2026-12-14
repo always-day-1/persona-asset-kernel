@@ -122,6 +122,22 @@ func TestRepoClassifyTreeSliceAndVerifyGate(t *testing.T) {
 		t.Fatalf("Tree failed: %+v err=%v", tree, err)
 	}
 
+	// Every spelling of "the root" is answered, not refused: a caller that
+	// writes "", "." or "./" means the same tree as an omitted subpath, and
+	// failing it would cost a round trip for nothing. Traversal and .git stay
+	// refused.
+	for _, root := range []string{"", ".", "./", " . "} {
+		same, err := k.Tree(context.Background(), TreeRequest{Worktree: controlledDir, Subpath: root, MaxDepth: 3})
+		if err != nil || len(same.Entries) != len(tree.Entries) {
+			t.Fatalf("root spelled %q was not answered as the root: %+v err=%v", root, same, err)
+		}
+	}
+	for _, bad := range []string{"..", "../x", ".git", "calc/../..", "/etc"} {
+		if _, err := k.Tree(context.Background(), TreeRequest{Worktree: controlledDir, Subpath: bad}); err == nil {
+			t.Fatalf("subpath %q was accepted", bad)
+		}
+	}
+
 	// repo_slice must block the L1 tier bound by the transport and serve L2.
 	if _, err := k.Slice(context.Background(), tier.L1, SliceRequest{
 		Worktree: controlledDir,
@@ -310,7 +326,7 @@ func TestRepoExecPacketIncludesFileContextAndSupportsReplacements(t *testing.T) 
 		MaxTurns:      2,
 	})
 	if !sawExistingContent {
-		t.Fatalf("expected allowed_paths existing file content in L3 prompt")
+		t.Fatalf("expected allowed_paths existing file content in the in-domain prompt")
 	}
 	if r.Status != receipt.StatusOK {
 		t.Fatalf("expected OK, got %+v", r)

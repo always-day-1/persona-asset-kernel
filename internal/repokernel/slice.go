@@ -23,7 +23,7 @@ const (
 	SliceModeConst   = "const"
 	SliceModeCallers = "callers"
 
-	sliceAudience       = "L2_L3_DOMAIN_ONLY"
+	sliceAudience       = "L2_DOMAIN_ONLY"
 	maxSliceFileBytes   = 4 << 20
 	maxSearchFiles      = 5000
 	maxSliceCandidates  = 10

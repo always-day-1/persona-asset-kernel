@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -84,6 +85,11 @@ func newTestServer(roots ...string) *Server {
 	cfg.Domains.ControlledPaths = roots
 	cfg.Domains.ControlledDocs = []string{"d-1"}
 	cfg.Domains.ControlledHosts = []string{"git.internal.example.com"}
+	cfg.Domains.DocRefs = map[string]string{"spec1": "d-1"}
+	cfg.Domains.RepoRefs = map[string]string{}
+	for index, root := range roots {
+		cfg.Domains.RepoRefs[fmt.Sprintf("r%d", index)] = root
+	}
 	docK := dockernel.New(cfg, newStubDoc(), stubLLM{})
 	repoK := repokernel.New(cfg, nil, stubLLM{})
 	return NewServer(cfg, docK, repoK)
@@ -129,8 +135,8 @@ func TestMCPStdioLifecycleAndTools(t *testing.T) {
 	requests := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"doc_outline","arguments":{"doc_id":"d-1"}}}`,
-		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"doc_exec_packet","arguments":{"task_id":"t-doc","doc_id":"d-1","intent":"refine intro","allowed_sections":["s1"],"max_output_chars":120}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"doc_outline","arguments":{"doc_ref":"spec1"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"doc_exec_packet","arguments":{"task_id":"t-doc","doc_ref":"spec1","intent":"refine intro","allowed_sections":["s1"],"max_output_chars":120}}}`,
 		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"repo_slice","arguments":{"worktree":".","file":"server.go","caller_tier":"L2"}}}`,
 	}, "\n") + "\n"
 
@@ -148,7 +154,7 @@ func TestMCPStdioLifecycleAndTools(t *testing.T) {
 		t.Fatalf("decode tools/list: %v", err)
 	}
 	names := toolNames(t, listResp.Result)
-	if len(names) != 8 || names["repo_slice"] || names["review_receipt"] || names["doc_move"] || names["doc_patch"] || names["repo_draft_pr"] {
+	if len(names) != 10 || names["repo_slice"] || names["review_receipt"] || names["doc_move"] || names["doc_patch"] || names["repo_draft_pr"] || names["repo_classify"] || !names["repo_review_packet"] {
 		t.Fatalf("unexpected L1 tools: %v", names)
 	}
 
@@ -427,8 +433,8 @@ func TestListenUnixRefusesNonSocketAndSharedPath(t *testing.T) {
 	if data, _ := os.ReadFile(victim); string(data) != "keep" {
 		t.Fatalf("regular file was modified")
 	}
-	if _, err := ListenUnix(filepath.Join(dir, "x.sock"), tier.L3); err == nil {
-		t.Fatalf("L3 must not be bindable to an external socket")
+	if _, err := ListenUnix(filepath.Join(dir, "x.sock"), tier.Tier("L3")); err == nil {
+		t.Fatalf("only L1 and L2 exist; L3 must not bind")
 	}
 }
 
@@ -560,6 +566,8 @@ func testSocketAudit(t *testing.T, required bool) {
 	cfg := config.Default()
 	cfg.Domains.ControlledPaths = []string{wt}
 	cfg.Domains.ControlledDocs = []string{"d-1"}
+	cfg.Domains.RepoRefs = map[string]string{"wt": wt}
+	cfg.Domains.DocRefs = map[string]string{"spec1": "d-1"}
 	t.Setenv(dockernel.DocJournalDirEnv, filepath.Join(t.TempDir(), "operations"))
 	cfg.Gates.Presets["go_test"] = "go test ./..."
 	cfg.InnerLLM = config.InnerLLMConfig{
@@ -586,7 +594,7 @@ func testSocketAudit(t *testing.T, required bool) {
 	rep, err := l1.tool("doc_exec_packet", map[string]any{
 		"task_id":           "mcp-doc-1",
 		"expected_revision": "v1",
-		"doc_id":            "d-1",
+		"doc_ref":           "spec1",
 		"intent":            "refine",
 		"allowed_sections":  []string{"s1"},
 		"max_output_chars":  200,
@@ -603,7 +611,7 @@ func testSocketAudit(t *testing.T, required bool) {
 	rep, err = l1.tool("repo_exec_packet", map[string]any{
 		"task_id":        "mcp-repo-1",
 		"intent":         "fix Sum",
-		"worktree":       wt,
+		"repo_ref":       "wt",
 		"allowed_paths":  []string{"demo.go"},
 		"required_gates": []string{"go_test"},
 	})
@@ -612,15 +620,62 @@ func testSocketAudit(t *testing.T, required bool) {
 	}
 	checkCommittedPacket(t, rep.Result)
 
-	// 3. L2 session: repo_slice populates SessionSliceAudit; review call uses it; review_receipt binds artifact_sha256.
-	sessCtx := WithSessionSliceAudit(context.Background())
-	sliceMsg := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"repo_slice","arguments":{"worktree":%q,"mode":"symbol","symbol":"Sum"}}}`, wt)
-	if r := srv.HandleMessage(sessCtx, tier.L2, []byte(sliceMsg)); r == nil || r.Error != nil {
+	// 2b. L1 repo_review_packet: grades, relative locations and the blocking
+	// verdict cross; finding text, source and unverifiable findings do not.
+	for _, tc := range []struct {
+		reply, status string
+		counts        receipt.SeverityCounts
+		issues        int
+	}{
+		{`{"issues":[{"issue_id":"overflow","severity":"P2","path":"demo.go","line":4,"rule_code":"INT_OVERFLOW"},{"issue_id":"ghost","severity":"P3","path":"other.go","line":1,"rule_code":"X_RULE"}]}`,
+			receipt.StatusOK, receipt.SeverityCounts{P2: 1}, 1},
+		{`{"issues":[{"issue_id":"overflow","severity":"P2","path":"demo.go","line":4,"rule_code":"INT_OVERFLOW"},{"issue_id":"ghost","severity":"P0","path":"other.go","line":1,"rule_code":"X_RULE"}]}`,
+			receipt.StatusError, receipt.SeverityCounts{}, 0},
+		{`{"issues":[{"issue_id":"sum-sign","severity":"P0","path":"demo.go","line":5,"rule_code":"WRONG_OPERATOR"}]}`,
+			receipt.StatusGateFailed, receipt.SeverityCounts{P0: 1}, 1},
+		{`{"issues":[{"issue_id":"x","severity":"P1","path":"demo.go","line":5,"rule_code":"R_X","message":"return a + b is wrong"}]}`,
+			receipt.StatusError, receipt.SeverityCounts{}, 0},
+	} {
+		mu.Lock()
+		reply = tc.reply
+		mu.Unlock()
+		rep, err = l1.tool("repo_review_packet", map[string]any{"task_id": "mcp-review", "repo_ref": "wt", "intent": "review Sum", "paths": []string{"demo.go"}})
+		var out struct {
+			Receipt receipt.ControlPlaneReceipt `json:"structuredContent"`
+		}
+		if err != nil || rep.Error != nil || json.Unmarshal(rep.Result, &out) != nil {
+			t.Fatalf("repo_review_packet: %+v %v", rep, err)
+		}
+		r := out.Receipt
+		if r.Domain != "review" || r.Status != tc.status || r.SeverityCounts != tc.counts || len(r.Issues) != tc.issues ||
+			strings.Contains(string(rep.Result), "return a") || strings.Contains(string(rep.Result), wt) {
+			t.Fatalf("review receipt: %s", rep.Result)
+		}
+		if tc.status == receipt.StatusOK && (r.Audit == nil || r.Audit.ArtifactBinding != receipt.BindingBound || r.Issues[0].Path != "demo.go" || r.Issues[0].Line != 4) {
+			t.Fatalf("review receipt not bound or located: %s", rep.Result)
+		}
+		if tc.status == receipt.StatusGateFailed && !slices.Contains(r.ErrorCodes, "REVIEW_BLOCKING") {
+			t.Fatalf("blocking verdict missing: %s", rep.Result)
+		}
+	}
+
+	// 3. L2 repo_slice audit feeds a review call; review_receipt binds artifact_sha256.
+	if r := srv.HandleMessage(context.Background(), tier.L2, []byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"repo_slice","arguments":{"worktree":%q,"mode":"symbol","symbol":"Sum"}}}`, wt))); r == nil || r.Error != nil {
 		t.Fatalf("L2 repo_slice HandleMessage failed: %+v", r)
 	}
-	sessAudit := SessionSliceAudit(sessCtx)
+	res, err := srv.repo.Slice(context.Background(), tier.L2, repokernel.SliceRequest{Worktree: wt, Mode: "symbol", Symbol: "Sum"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, truncated := res.AuditEntries()
+	sessAudit := llm.BuildSliceAudit(entries, truncated)
+	if llm.WitnessEnabled() {
+		sessAudit.Witness = &llm.InputWitness{}
+		res.AppendWitness(sessAudit.Witness)
+	}
+	sessAudit = llm.NormalizeTraceAudit(sessAudit)
 	if sessAudit.SliceAudit != llm.SliceAuditAttached || sessAudit.SliceCount != 1 || sessAudit.AnyTruncated || !llm.ValidSHA256Hex(sessAudit.SliceManifestSHA256) {
-		t.Fatalf("unexpected SessionSliceAudit: %+v", sessAudit)
+		t.Fatalf("unexpected slice audit: %+v", sessAudit)
 	}
 	mu.Lock()
 	reply = "review markdown body"
@@ -666,22 +721,23 @@ func testSocketAudit(t *testing.T, required bool) {
 	}
 
 	// Inspect JSONL trace lines written across all three calls.
-	f, err := os.Open(tracePath)
+	raw, err := os.ReadFile(tracePath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
+	records, err := llm.ResolveTraceRecords(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
 	byTag := map[string]map[string]any{}
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		var m map[string]any
-		if err := json.Unmarshal(sc.Bytes(), &m); err != nil {
-			t.Fatal(err)
-		}
+	for _, m := range records {
 		byTag[m["trace_tag"].(string)] = m
 	}
-	if len(byTag) != 3 {
-		t.Fatalf("expected 3 trace records, got %d: %v", len(byTag), byTag)
+	if len(byTag) != 4 {
+		t.Fatalf("expected 4 trace records, got %d: %v", len(byTag), byTag)
+	}
+	if rec := byTag["mcp-review/review"]; rec["slice_audit"] != llm.SliceAuditAttached || rec["slice_count"].(float64) != 1 {
+		t.Fatalf("mcp review packet trace mismatch: %v", rec)
 	}
 	docRec := byTag["mcp-doc-1/turn-1"]
 	if docRec["slice_audit"] != llm.SliceAuditNotApplicable || docRec["slice_manifest_sha256"] != "" || docRec["slice_count"].(float64) != 0 || docRec["any_truncated"].(bool) || !llm.ValidSHA256Hex(docRec["artifact_sha256"].(string)) {

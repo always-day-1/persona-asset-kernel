@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -35,8 +36,21 @@ func main() {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(1)
 		}
+	case llm.AgentRelayCommand:
+		// Runs only inside the worktree agent sandbox.
+		os.Exit(llm.RelayMain(os.Args[2:]))
 	case "mcp-serve":
 		if err := runMCPServe(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+	case "mcp-bridge":
+		if err := runMCPBridge(os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr); err != nil {
+			var bridgeErr *mcp.BridgeError
+			if errors.As(err, &bridgeErr) {
+				fmt.Fprintf(os.Stderr, "asset-kernel bridge: %v\n", bridgeErr)
+				os.Exit(bridgeErr.Code)
+			}
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(1)
 		}
@@ -48,13 +62,18 @@ func main() {
 }
 
 func printHelp() {
-	fmt.Print(`persona-asset-kernel — generic two-layer asset-kernel MCP server for Persona
+	printHelpTo(os.Stdout)
+}
+
+func printHelpTo(w io.Writer) {
+	fmt.Fprint(w, `persona-asset-kernel — generic two-layer asset-kernel MCP server for Persona
 
 Usage:
   persona-asset-kernel mcp-serve [--config <path>] [--stdio-tier L1|L2]
   persona-asset-kernel mcp-serve [--config <path>] --l1-socket <path> --l2-socket <path>
   persona-asset-kernel mcp-serve [--config <path>] --runtime-dir <dir>   # <dir>/l1.sock + <dir>/l2.sock
   persona-asset-kernel mcp-serve [--config <path>] --dual-socket         # $RUNTIME_DIR/l1.sock + l2.sock
+  persona-asset-kernel mcp-bridge [--socket <path> | --socket-env <ENV>] [--policy <token>]
   persona-asset-kernel validate-config [--config <path>]
   persona-asset-kernel version
 
@@ -67,15 +86,17 @@ Environment:
   ASSET_KERNEL_CONFIG    External YAML/JSON config path
                          (default: ~/.config/persona-asset-kernel/config.yaml)
   RUNTIME_DIR            Socket directory used by --dual-socket
+  ASSET_KERNEL_L1_SOCKET Resident L1 Unix socket path read by mcp-bridge
+  ASSET_KERNEL_L1_POLICY Optional salted-digest preflight policy read by mcp-bridge
   ASSET_KERNEL_LLM_TRACE_FILE  Optional JSONL audit trace of inner-model calls
   ASSET_KERNEL_AUDIT_WITNESS_DIR  Private directory for replayable input witnesses
   Set both audit paths when inner_llm.require_audit is true.
 
 Domains:
-  Document Kernel : doc_outline, doc_meta, doc_move, doc_patch, doc_exec_packet
-  Repository Kernel: repo_classify, repo_tree, repo_slice (L2), repo_verify_gate, repo_draft_pr,
-                     repo_exec_packet, repo_bundle_close
-  Review           : review_receipt (L2)
+  Document Kernel   doc_outline, doc_meta, doc_exec_packet
+  Repository Kernel repo_tree, repo_outline, repo_verify_gate, repo_exec_packet, repo_bundle_close
+  Review and checks repo_review_packet, assertion_register
+  L2 only           doc_move, doc_patch, repo_classify, repo_slice, repo_draft_pr, review_receipt
 `)
 }
 
@@ -89,16 +110,15 @@ func runValidateConfig(args []string) error {
 		return err
 	}
 	summary := map[string]any{
-		"ok":                 true,
-		"config_path":        resolved,
-		"control_plane_mode": cfg.ControlPlaneMode,
-		"receipt_schema":     receipt.SchemaVersion,
-		"controlled_hosts":   len(cfg.Domains.ControlledHosts),
-		"controlled_paths":   len(cfg.Domains.ControlledPaths),
-		"inner_llm_pools":    len(cfg.InnerLLM.Pools),
-		"require_audit":      cfg.InnerLLM.RequireAudit,
-		"doc_provider_set":   cfg.Providers.Doc.Command != "",
-		"vcs_provider_set":   cfg.Providers.VCS.Command != "",
+		"ok":               true,
+		"config_path":      resolved,
+		"receipt_schema":   receipt.SchemaVersion,
+		"controlled_hosts": len(cfg.Domains.ControlledHosts),
+		"controlled_paths": len(cfg.Domains.ControlledPaths),
+		"inner_llm_pools":  len(cfg.InnerLLM.Pools),
+		"require_audit":    cfg.InnerLLM.RequireAudit,
+		"doc_provider_set": cfg.Providers.Doc.Command != "",
+		"vcs_provider_set": cfg.Providers.VCS.Command != "",
 	}
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
@@ -225,4 +245,94 @@ func listenBindings(bindings []socketBinding) ([]*mcp.TierListener, error) {
 		listeners = append(listeners, listener)
 	}
 	return listeners, nil
+}
+
+func printBridgeHelpTo(w io.Writer) {
+	fmt.Fprint(w, `persona-asset-kernel mcp-bridge — stdio bridge to the resident asset-kernel L1 Unix socket
+
+Usage:
+  persona-asset-kernel mcp-bridge [--socket <path> | --socket-env <ENV>] [--policy <token>]
+
+Flags:
+  --socket <path>       Absolute path to the resident L1 Unix socket (mode 0600)
+  --socket-env <ENV>    Environment variable containing the L1 Unix socket path
+                        (default: ASSET_KERNEL_L1_SOCKET)
+  --policy <token>      Optional salted-digest preflight policy token
+                        (defaults to $ASSET_KERNEL_L1_POLICY)
+
+Security:
+  Validates absolute non-symlink 0600 socket ownership and ancestor directories,
+  verifies server identity and the exact 10-tool L1 allowlist, preflights inbound
+  arguments, canonicalizes root subpath/repo_ref spellings, and fails closed with
+  exit code 69 when the resident daemon is unavailable (never falls back to mcp-serve).
+`)
+}
+
+type bridgeFlags struct {
+	socket    string
+	socketEnv string
+	policy    string
+}
+
+func resolveBridgeSocket(f bridgeFlags, lookupEnv func(string) string) (string, error) {
+	if path := strings.TrimSpace(f.socket); path != "" {
+		return path, nil
+	}
+	envName := strings.TrimSpace(f.socketEnv)
+	if envName == "" {
+		envName = mcp.DefaultBridgeSocketEnv
+	}
+	path := strings.TrimSpace(lookupEnv(envName))
+	if path == "" {
+		return "", &mcp.BridgeError{
+			Code: mcp.ExitKernelUnavailable,
+			Err:  fmt.Errorf("L1 socket path not configured (set %s or pass --socket)", envName),
+		}
+	}
+	return path, nil
+}
+
+func runMCPBridge(args []string, lookupEnv func(string) string, in io.Reader, out, errOut io.Writer) error {
+	fs := flag.NewFlagSet("mcp-bridge", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var f bridgeFlags
+	fs.StringVar(&f.socket, "socket", "", "absolute path to the resident L1 Unix socket (mode 0600)")
+	fs.StringVar(&f.socketEnv, "socket-env", mcp.DefaultBridgeSocketEnv, "environment variable holding the L1 Unix socket path")
+	fs.StringVar(&f.policy, "policy", "", "optional salted-digest preflight policy token")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printBridgeHelpTo(out)
+			return nil
+		}
+		fmt.Fprintf(errOut, "error: %v\n\n", err)
+		printBridgeHelpTo(errOut)
+		return &mcp.BridgeError{Code: 2, Err: err}
+	}
+	if fs.NArg() > 0 {
+		err := fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+		fmt.Fprintf(errOut, "error: %v\n\n", err)
+		printBridgeHelpTo(errOut)
+		return &mcp.BridgeError{Code: 2, Err: err}
+	}
+
+	socketPath, err := resolveBridgeSocket(f, lookupEnv)
+	if err != nil {
+		return err
+	}
+	policyToken := strings.TrimSpace(f.policy)
+	if policyToken == "" {
+		policyToken = strings.TrimSpace(lookupEnv(mcp.DefaultBridgePolicyEnv))
+	}
+	policy, err := mcp.ParsePreflightPolicy(policyToken)
+	if err != nil {
+		return &mcp.BridgeError{Code: mcp.ExitKernelUnavailable, Err: err}
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	return mcp.RunBridge(ctx, mcp.BridgeOptions{
+		SocketPath: socketPath,
+		Policy:     policy,
+		Log:        errOut,
+	}, in, out)
 }

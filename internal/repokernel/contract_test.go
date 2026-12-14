@@ -3,6 +3,7 @@ package repokernel
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -306,6 +307,13 @@ func TestBundleJointGates(t *testing.T) {
 			t.Fatalf("stale bundle: %+v", rejected)
 		}
 	}
+	// A broken joint invariant fails the bundle and keeps it open.
+	joint.Invariants[0].Expected = 3
+	rc = k.CloseBundle(ctx, BundleCloseRequest{Worktree: dir, JointContract: joint})
+	if rc.Status != receipt.StatusGateFailed || !hasCode(rc, "INVARIANT_BROKEN:TOTALS") {
+		t.Fatalf("expected joint invariant failure, got %+v", rc)
+	}
+	joint.Invariants[0].Expected = 2
 	rc = k.CloseBundle(ctx, BundleCloseRequest{Worktree: dir, JointContract: joint, Checkpoints: map[string]string{"p1": r1.CheckpointSHA256, "p2": r2.CheckpointSHA256}})
 	if rc.Status != receipt.StatusOK || rc.Metrics.DiffFilesCount != 2 {
 		t.Fatalf("expected bundle OK over 2 files, got %+v", rc)
@@ -314,11 +322,19 @@ func TestBundleJointGates(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "coverage.out")); !os.IsNotExist(err) {
 		t.Fatalf("joint gate byproducts must be cleaned")
 	}
-	// A broken joint invariant fails the bundle.
-	joint.Invariants[0].Expected = 3
+	// Closing releases the full-tree baseline; a closed bundle is final.
+	k.mu.Lock()
+	released := k.bundles["c1"].baseline == nil
+	k.mu.Unlock()
+	if !released {
+		t.Fatal("closed bundle still pins its baseline snapshot")
+	}
 	rc = k.CloseBundle(ctx, BundleCloseRequest{Worktree: dir, JointContract: joint})
-	if rc.Status != receipt.StatusGateFailed || !hasCode(rc, "INVARIANT_BROKEN:TOTALS") {
-		t.Fatalf("expected joint invariant failure, got %+v", rc)
+	if rc.Status != receipt.StatusPolicyDenied || !hasCode(rc, "BUNDLE_CLOSED") {
+		t.Fatalf("expected BUNDLE_CLOSED, got %+v", rc)
+	}
+	if r := k.ExecPacket(ctx, RepoExecPacketRequest{TaskID: "p3", BundleID: "c1", Intent: "x", Worktree: dir, AllowedPaths: []string{"docs/other.md"}, RequiredGates: gate}); r.Status == receipt.StatusOK {
+		t.Fatalf("closed bundle accepted a packet: %+v", r)
 	}
 	// Unknown bundles are refused.
 	rc = k.CloseBundle(ctx, BundleCloseRequest{Worktree: dir, JointContract: packet.JointContract{BundleID: "nope", RequiredPackets: []string{"p1"}}})
@@ -363,5 +379,31 @@ func TestVerifyGateFromSubdirectoryUsesRepoRoot(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "coverage.out")); !os.IsNotExist(err) {
 		t.Fatalf("coverage.out must be removed")
+	}
+}
+
+func TestOpenBundleLimit(t *testing.T) {
+	dir := initDocRepo(t)
+	k := New(repoTestConfig(dir), nil, nil)
+	snap, err := k.takeSnapshot(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < maxOpenBundles; i++ {
+		if err := k.openBundle(fmt.Sprintf("b%d", i), snap); err != nil {
+			t.Fatalf("bundle %d: %v", i, err)
+		}
+	}
+	if err := k.openBundle("b0", snap); err != nil {
+		t.Fatalf("reopening a known bundle must not count: %v", err)
+	}
+	if err := k.openBundle("extra", snap); err == nil {
+		t.Fatal("open bundle limit not enforced")
+	}
+	k.mu.Lock()
+	k.bundles["b0"].closed, k.bundles["b0"].baseline = true, nil
+	k.mu.Unlock()
+	if err := k.openBundle("extra", snap); err != nil {
+		t.Fatalf("closed bundles must free a slot: %v", err)
 	}
 }

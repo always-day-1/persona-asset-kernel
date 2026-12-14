@@ -1,8 +1,13 @@
 package main
 
 import (
+	"bytes"
+	"errors"
+	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/always-day-1/persona-asset-kernel/internal/mcp"
 	"github.com/always-day-1/persona-asset-kernel/internal/tier"
 )
 
@@ -33,6 +38,65 @@ func TestResolveBindings(t *testing.T) {
 		t.Fatalf("--dual-socket without RUNTIME_DIR must fail")
 	}
 	if _, err := tier.ParseOperatorFlag("L3"); err == nil {
-		t.Fatalf("L3 is not an operator-bindable tier")
+		t.Fatalf("L3 no longer exists; only L1 and L2 bind")
+	}
+}
+
+func TestHelpDeclaresManifestRequires(t *testing.T) {
+	var top bytes.Buffer
+	printHelpTo(&top)
+	for _, keyword := range []string{"mcp-bridge", "asset-kernel"} {
+		if !strings.Contains(top.String(), keyword) {
+			t.Fatalf("top-level --help missing %q:\n%s", keyword, top.String())
+		}
+	}
+
+	var sub bytes.Buffer
+	var subErr bytes.Buffer
+	if err := runMCPBridge([]string{"--help"}, func(string) string { return "" }, strings.NewReader(""), &sub, &subErr); err != nil {
+		t.Fatalf("mcp-bridge --help returned error: %v", err)
+	}
+	for _, keyword := range []string{"mcp-bridge", "asset-kernel", "--socket-env", "--socket"} {
+		if !strings.Contains(sub.String(), keyword) {
+			t.Fatalf("mcp-bridge --help missing %q:\n%s", keyword, sub.String())
+		}
+	}
+}
+
+func TestResolveBridgeSocketAndFailClosed(t *testing.T) {
+	env := map[string]string{
+		"ASSET_KERNEL_L1_SOCKET": "/run/ak/l1.sock",
+		"CUSTOM_SOCK":            "/run/custom/l1.sock",
+	}
+	get := func(k string) string { return env[k] }
+
+	got, err := resolveBridgeSocket(bridgeFlags{}, get)
+	if err != nil || got != "/run/ak/l1.sock" {
+		t.Fatalf("default socket env failed: %q %v", got, err)
+	}
+	got, err = resolveBridgeSocket(bridgeFlags{socketEnv: "CUSTOM_SOCK"}, get)
+	if err != nil || got != "/run/custom/l1.sock" {
+		t.Fatalf("custom socket env failed: %q %v", got, err)
+	}
+	got, err = resolveBridgeSocket(bridgeFlags{socket: "/run/direct/l1.sock", socketEnv: "CUSTOM_SOCK"}, get)
+	if err != nil || got != "/run/direct/l1.sock" {
+		t.Fatalf("--socket must override --socket-env: %q %v", got, err)
+	}
+
+	var berr *mcp.BridgeError
+	if _, err := resolveBridgeSocket(bridgeFlags{}, func(string) string { return "" }); !errors.As(err, &berr) || berr.Code != mcp.ExitKernelUnavailable {
+		t.Fatalf("missing socket env must fail closed with exit 69, got %v", err)
+	}
+
+	// Unreachable socket or malformed policy must fail closed with exit 69.
+	missingSock := filepath.Join(t.TempDir(), "l1.sock")
+	err = runMCPBridge([]string{"--socket", missingSock}, func(string) string { return "" }, strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{})
+	if !errors.As(err, &berr) || berr.Code != mcp.ExitKernelUnavailable {
+		t.Fatalf("unreachable socket must return exit 69, got %v", err)
+	}
+
+	err = runMCPBridge([]string{"--socket", missingSock, "--policy", "not-valid-base64!!!"}, func(string) string { return "" }, strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{})
+	if !errors.As(err, &berr) || berr.Code != mcp.ExitKernelUnavailable {
+		t.Fatalf("invalid policy must return exit 69, got %v", err)
 	}
 }
