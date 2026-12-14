@@ -735,3 +735,52 @@ func TestWorkerCodeTimeoutHarvestsCopyBeforeCleanupAndStrictLegacySlash(t *testi
 		t.Fatalf("expected published edit in repoDir, got %q", string(got))
 	}
 }
+
+func TestWorkerDocCommitAllowsEditableLevel1BeforeProtectedLevel2(t *testing.T) {
+	cfg := config.Default()
+	cfg.Domains.ControlledDocs = []string{"sandbox-doc-nested"}
+	cfg.Domains.DocRefs = map[string]string{"target_doc": "sandbox-doc-nested"}
+
+	protData := `{"baseline":371,"compression":91.6}`
+	prov := &memoryDocProvider{
+		docID:    "sandbox-doc-nested",
+		title:    "受控副本",
+		revision: 1,
+		sections: []dockernel.WorkspaceSection{
+			{SectionID: "blk_001", Heading: "决策", Level: 1, Protected: false, Content: "待撰写"},
+			{SectionID: "blk_004", Heading: "演进", Level: 1, Protected: false, Content: "待撰写"},
+			{SectionID: "blk_005", Heading: "原始统计", Level: 2, Protected: true, Content: protData},
+			{SectionID: "audit_anchor", Heading: "归档保护区", Level: 1, Protected: true, Content: "不可变更"},
+		},
+	}
+	docK := dockernel.New(cfg, prov, nil)
+	worker := NewWorker(cfg, docK, nil, nil, funcExecutor{
+		fn: func(_ context.Context, _ mcp.SidecarWorkerRequest, _ *dockernel.WorkspaceSnapshot) (SessionOutput, error) {
+			return SessionOutput{
+				Payload: map[string]any{"status": "OK", "summary": "已改写 blk_001 与 blk_004。"},
+				DocUpdates: map[string]string{
+					"blk_001": "# 核心结论与待决策项\n\n结论：推进下一步。\n<svg viewBox=\"0 0 100 50\"></svg><svg viewBox=\"0 0 100 50\"></svg>",
+					"blk_004": "## 演进路线\n\n分三阶段推进。",
+				},
+			}, nil
+		},
+	})
+	worker.MinDocCards = 2
+
+	res, err := worker.Run(context.Background(), mcp.SidecarWorkerRequest{
+		Mode: "doc", AssetRef: "target_doc", AssetType: "doc", DocID: "sandbox-doc-nested", TaskBrief: "撰写",
+	})
+	if err != nil {
+		t.Fatalf("expected blk_004 before protected level-2 blk_005 to commit cleanly, got %v", err)
+	}
+	dg := res.Payload["verification"].(map[string]any)["doc_gate"].(map[string]any)
+	if dg["passed"] != true || dg["protected_intact"] != true || dg["revision"] != "3" {
+		t.Fatalf("unexpected doc_gate: %+v", dg)
+	}
+	if !slices.Equal(dg["changed_sections"].([]string), []string{"blk_001", "blk_004"}) {
+		t.Fatalf("unexpected changed sections: %+v", dg["changed_sections"])
+	}
+	if prov.sections[2].Content != protData {
+		t.Fatalf("protected level-2 section mutated: %q", prov.sections[2].Content)
+	}
+}

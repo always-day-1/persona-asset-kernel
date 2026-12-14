@@ -151,10 +151,15 @@ func (k *Kernel) CommitWorkspaceUpdates(
 		if newContent == orig.Content {
 			continue
 		}
-		patchRes, err := k.Patch(ctx, PatchRequest{
+		if len(newContent) > HardMaxDocPatchBytes {
+			return WorkspaceCommitResult{}, fmt.Errorf("DOC_PATCH_TOO_LARGE: %d exceeds %d bytes", len(newContent), HardMaxDocPatchBytes)
+		}
+		opID := fmt.Sprintf("sidecar_%s_%s", sid, revision)
+		patchRes, err := k.provider.Patch(ctx, PatchRequest{
 			DocID:            docID,
 			SectionID:        sid,
 			ExpectedRevision: revision,
+			OperationID:      opID,
 			Mode:             "replace",
 			Content:          newContent,
 		})
@@ -186,7 +191,7 @@ func (k *Kernel) CommitWorkspaceUpdates(
 		afterText, readErr := k.provider.ReadSection(ctx, docID, sid)
 		if readErr != nil || sha256Hex(afterText) != expectedHash {
 			protectedIntact = false
-			break
+			return WorkspaceCommitResult{}, errors.New(CodeReadbackProtectedChanged)
 		}
 	}
 
