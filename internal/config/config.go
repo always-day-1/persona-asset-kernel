@@ -14,31 +14,42 @@ import (
 const (
 	EnvConfigPath    = "ASSET_KERNEL_CONFIG"
 	DefaultRelConfig = ".config/persona-asset-kernel/config.yaml"
-	HardMaxTurns     = 3
-	// TransportBudgetSeconds is the wall clock one packet may take before a
-	// caller is entitled to stop reading. Session counts are derived from it,
-	// so a longer session timeout costs sessions rather than the receipt.
-	TransportBudgetSeconds = 2400
+
+	DefaultSidecarMaxWorkerCalls      = 5
+	HardSidecarMaxWorkerCalls         = 20
+	DefaultSidecarMaxRedactionRetries = 2
+	HardSidecarMaxRedactionRetries    = 3
+	DefaultSidecarRewriteMaxTokens    = 8192
 )
 
-type Config struct {
-	Version         int `json:"version"`
-	DefaultMaxTurns int `json:"default_max_turns"`
-	MaxSliceBytes   int `json:"max_slice_bytes"`
-	// MaxSymbolSliceBytes is the budget for symbol/const/callers slices so a
-	// complete definition is returned instead of being cut mid-body.
-	MaxSymbolSliceBytes int             `json:"max_symbol_slice_bytes"`
-	MaxDiffLines        int             `json:"max_diff_lines"`
-	Domains             DomainsConfig   `json:"domains"`
-	Providers           ProvidersConfig `json:"providers"`
-	InnerLLM            InnerLLMConfig  `json:"inner_llm"`
-	Gates               GatesConfig     `json:"gates"`
-	Receipt             ReceiptConfig   `json:"receipt"`
+// DefaultDependencyByproductDirs lists dependency and build-cache directories
+// stripped during worktree agent harvesting unless explicitly allowed.
+var DefaultDependencyByproductDirs = []string{
+	"node_modules", ".pnpm-store", ".npm", ".yarn", ".vite", ".next", ".cache",
+	"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
 }
 
-type ReceiptConfig struct {
-	// AllowedArtifactHosts restricts receipt artifact URL hosts when non-empty.
-	AllowedArtifactHosts []string `json:"allowed_artifact_hosts"`
+type Config struct {
+	Version   int             `json:"version"`
+	Domains   DomainsConfig   `json:"domains"`
+	Providers ProvidersConfig `json:"providers"`
+	InnerLLM  InnerLLMConfig  `json:"inner_llm"`
+	Gates     GatesConfig     `json:"gates"`
+	Sidecar   SidecarConfig   `json:"sidecar,omitempty"`
+}
+
+// SidecarConfig configures the 2-tool lightweight Sidecar L1 surface
+// (`list_assets` + `l2_worker_run`) and its L2 native worker guardrails.
+type SidecarConfig struct {
+	MaxWorkerCalls          int                 `json:"max_worker_calls,omitempty"`
+	MaxRedactionRetries     int                 `json:"max_redaction_retries,omitempty"`
+	RewriteMaxTokens        int                 `json:"rewrite_max_tokens,omitempty"`
+	DefaultPool             string              `json:"default_pool,omitempty"`
+	DocPool                 string              `json:"doc_pool,omitempty"`
+	ModePools               map[string]string   `json:"mode_pools,omitempty"`
+	AllowedPools            []string            `json:"allowed_pools,omitempty"`
+	RepoAllowedPaths        map[string][]string `json:"repo_allowed_paths,omitempty"`
+	DependencyByproductDirs []string            `json:"dependency_byproduct_dirs,omitempty"`
 }
 
 type DomainsConfig struct {
@@ -59,7 +70,6 @@ type DomainsConfig struct {
 
 type ProvidersConfig struct {
 	Doc CommandProviderConfig `json:"doc"`
-	VCS CommandProviderConfig `json:"vcs"`
 }
 
 type CommandProviderConfig struct {
@@ -140,11 +150,7 @@ var DefaultByproductGlobs = []string{
 // Default returns a safe generic baseline configuration with no private endpoints.
 func Default() *Config {
 	return &Config{
-		Version:             1,
-		DefaultMaxTurns:     HardMaxTurns,
-		MaxSliceBytes:       16384,
-		MaxSymbolSliceBytes: 65536,
-		MaxDiffLines:        3000,
+		Version: 1,
 		Domains: DomainsConfig{
 			OpenHosts: []string{"github.com"},
 		},
@@ -155,6 +161,12 @@ func Default() *Config {
 		},
 		InnerLLM: InnerLLMConfig{
 			Pools: map[string]LLMPoolConfig{},
+		},
+		Sidecar: SidecarConfig{
+			MaxWorkerCalls:          DefaultSidecarMaxWorkerCalls,
+			MaxRedactionRetries:     DefaultSidecarMaxRedactionRetries,
+			RewriteMaxTokens:        DefaultSidecarRewriteMaxTokens,
+			DependencyByproductDirs: append([]string(nil), DefaultDependencyByproductDirs...),
 		},
 	}
 }
@@ -199,8 +211,6 @@ func ParseBytes(data []byte) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	// control_plane_mode never had an effect; old files stay loadable.
-	delete(rawMap, "control_plane_mode")
 	if err := checkConfigKeys(rawMap, reflect.TypeOf(Config{}), "config"); err != nil {
 		return nil, err
 	}
@@ -270,21 +280,6 @@ func (c *Config) NormalizeAndValidate() error {
 	if c.Version != 1 {
 		return fmt.Errorf("unsupported config version %d (expected 1)", c.Version)
 	}
-	if c.DefaultMaxTurns <= 0 || c.DefaultMaxTurns > HardMaxTurns {
-		c.DefaultMaxTurns = HardMaxTurns
-	}
-	if c.MaxSliceBytes <= 0 {
-		c.MaxSliceBytes = 16384
-	}
-	if c.MaxSymbolSliceBytes < c.MaxSliceBytes {
-		c.MaxSymbolSliceBytes = max(c.MaxSliceBytes, 65536)
-	}
-	for i, h := range c.Receipt.AllowedArtifactHosts {
-		c.Receipt.AllowedArtifactHosts[i] = strings.ToLower(strings.TrimSpace(h))
-	}
-	if c.MaxDiffLines <= 0 {
-		c.MaxDiffLines = 3000
-	}
 	for i, h := range c.Domains.ControlledHosts {
 		c.Domains.ControlledHosts[i] = strings.ToLower(strings.TrimSpace(h))
 	}
@@ -322,14 +317,8 @@ func (c *Config) NormalizeAndValidate() error {
 	if c.Providers.Doc.Command != "" {
 		c.Providers.Doc.Command = expandHome(c.Providers.Doc.Command)
 	}
-	if c.Providers.VCS.Command != "" {
-		c.Providers.VCS.Command = expandHome(c.Providers.VCS.Command)
-	}
 	if c.Providers.Doc.TimeoutSeconds <= 0 {
 		c.Providers.Doc.TimeoutSeconds = 60
-	}
-	if c.Providers.VCS.TimeoutSeconds <= 0 {
-		c.Providers.VCS.TimeoutSeconds = 60
 	}
 	if c.InnerLLM.Pools == nil {
 		c.InnerLLM.Pools = map[string]LLMPoolConfig{}
@@ -398,7 +387,110 @@ func (c *Config) NormalizeAndValidate() error {
 	if c.Gates.Presets == nil {
 		c.Gates.Presets = map[string]string{}
 	}
+	if err := c.normalizeAndValidateSidecar(); err != nil {
+		return err
+	}
 	return nil
+}
+
+func (c *Config) normalizeAndValidateSidecar() error {
+	sc := &c.Sidecar
+	if sc.MaxWorkerCalls < 0 || sc.MaxWorkerCalls > HardSidecarMaxWorkerCalls {
+		return fmt.Errorf("sidecar.max_worker_calls must be between 1 and %d", HardSidecarMaxWorkerCalls)
+	}
+	if sc.MaxWorkerCalls == 0 {
+		sc.MaxWorkerCalls = DefaultSidecarMaxWorkerCalls
+	}
+	if sc.MaxRedactionRetries < 0 || sc.MaxRedactionRetries > HardSidecarMaxRedactionRetries {
+		return fmt.Errorf("sidecar.max_redaction_retries must be between 0 and %d", HardSidecarMaxRedactionRetries)
+	}
+	if sc.MaxRedactionRetries == 0 {
+		sc.MaxRedactionRetries = DefaultSidecarMaxRedactionRetries
+	}
+	if sc.RewriteMaxTokens < 0 {
+		return fmt.Errorf("sidecar.rewrite_max_tokens must be positive")
+	}
+	if sc.RewriteMaxTokens == 0 {
+		sc.RewriteMaxTokens = DefaultSidecarRewriteMaxTokens
+	}
+	if len(sc.DependencyByproductDirs) == 0 {
+		sc.DependencyByproductDirs = append([]string(nil), DefaultDependencyByproductDirs...)
+	} else {
+		cleaned := make([]string, 0, len(sc.DependencyByproductDirs))
+		for _, d := range sc.DependencyByproductDirs {
+			d = strings.TrimSpace(d)
+			if d == "" || strings.ContainsAny(d, "/\\\x00\r\n") || d == "." || d == ".." {
+				return fmt.Errorf("sidecar.dependency_byproduct_dirs contains invalid dir name %q", d)
+			}
+			cleaned = append(cleaned, d)
+		}
+		sc.DependencyByproductDirs = cleaned
+	}
+	if sc.DefaultPool != "" {
+		if _, ok := c.InnerLLM.Pools[sc.DefaultPool]; !ok {
+			return fmt.Errorf("sidecar.default_pool %q not found in inner_llm.pools", sc.DefaultPool)
+		}
+	}
+	if sc.DocPool != "" {
+		if _, ok := c.InnerLLM.Pools[sc.DocPool]; !ok {
+			return fmt.Errorf("sidecar.doc_pool %q not found in inner_llm.pools", sc.DocPool)
+		}
+	}
+	validModes := map[string]bool{"research": true, "doc": true, "code": true}
+	for mode, pool := range sc.ModePools {
+		if !validModes[mode] {
+			return fmt.Errorf("sidecar.mode_pools has unsupported mode %q", mode)
+		}
+		if _, ok := c.InnerLLM.Pools[pool]; !ok {
+			return fmt.Errorf("sidecar.mode_pools[%q] %q not found in inner_llm.pools", mode, pool)
+		}
+	}
+	for _, pool := range sc.AllowedPools {
+		if _, ok := c.InnerLLM.Pools[pool]; !ok {
+			return fmt.Errorf("sidecar.allowed_pools entry %q not found in inner_llm.pools", pool)
+		}
+	}
+	for ref, paths := range sc.RepoAllowedPaths {
+		if strings.TrimSpace(ref) == "" {
+			return fmt.Errorf("sidecar.repo_allowed_paths contains empty repo_ref")
+		}
+		for _, p := range paths {
+			trimmed := strings.TrimSpace(p)
+			if trimmed == "" || strings.HasPrefix(trimmed, "/") || strings.Contains(trimmed, "..") || strings.ContainsAny(trimmed, "\\\x00\r\n") {
+				return fmt.Errorf("sidecar.repo_allowed_paths[%q] contains invalid path %q", ref, p)
+			}
+		}
+	}
+	return nil
+}
+
+// ResolveSidecarPool selects the authorized inner LLM pool for a Sidecar L2 worker call.
+// Explicit pool overrides are accepted only when listed in AllowedPools or matching a
+// configured default/mode pool; otherwise INNER_LLM_POOL_DENIED is returned.
+func (c *Config) ResolveSidecarPool(mode, requested string) (string, error) {
+	sc := c.Sidecar
+	defaultPool := sc.DefaultPool
+	if defaultPool == "" {
+		defaultPool = c.InnerLLM.DefaultPool
+	}
+	modePool := sc.ModePools[mode]
+	if modePool == "" && mode == "doc" && sc.DocPool != "" {
+		modePool = sc.DocPool
+	}
+	if modePool == "" {
+		modePool = defaultPool
+	}
+	req := strings.TrimSpace(requested)
+	if req == "" {
+		return modePool, nil
+	}
+	if req == defaultPool || req == modePool || (sc.DocPool != "" && req == sc.DocPool) || slices.Contains(sc.AllowedPools, req) {
+		if _, ok := c.InnerLLM.Pools[req]; !ok && len(c.InnerLLM.Pools) > 0 {
+			return "", fmt.Errorf("INNER_LLM_POOL_DENIED: pool %q not configured", req)
+		}
+		return req, nil
+	}
+	return "", fmt.Errorf("INNER_LLM_POOL_DENIED: pool %q is not authorized for sidecar mode %q", req, mode)
 }
 
 func expandHome(p string) string {

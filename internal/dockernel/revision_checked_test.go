@@ -10,8 +10,6 @@ import (
 	"testing"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
-	"github.com/always-day-1/persona-asset-kernel/internal/llm"
-	"github.com/always-day-1/persona-asset-kernel/internal/receipt"
 )
 
 type checkedDoc struct {
@@ -156,50 +154,6 @@ func TestRevisionCheckedConflictAndUncertainOutcomes(t *testing.T) {
 					op.Steps[0].Content != request.Content || provider.patches != 0 || fault != "refused" && provider.writes.Load() != 0 {
 					t.Fatalf("expected uncommitted draft: %+v %+v %v", result, op, err)
 				}
-			}
-		})
-	}
-}
-
-func TestRevisionCheckedReadOnlyContext(t *testing.T) {
-	testJournal(t)
-	provider := newCheckedDoc()
-	provider.fault = "read_only_context"
-	client := &mockLLM{fn: func(req llm.CompletionRequest) (llm.CompletionResponse, error) {
-		return llm.CompletionResponse{Content: `{"patches":[{"section_id":"sec_01","content":"new"}]}`}, nil
-	}}
-	request := DocExecPacketRequest{TaskID: "packet", DocID: "doc", ExpectedRevision: "1", Intent: "edit",
-		AllowedSections: []string{"sec_01", "sec_13"}}
-	result := New(config.Default(), provider, client).ExecPacket(context.Background(), request)
-	if result.Status != receipt.StatusOK || provider.writes.Load() != 1 {
-		t.Fatalf("read-only context blocked a targeted update: %+v", result)
-	}
-}
-
-func TestRevisionCheckedPacketStopsAfterPartialWrite(t *testing.T) {
-	for _, fault := range []string{"", "second_refused"} {
-		t.Run("packet_"+fault, func(t *testing.T) {
-			root := testJournal(t)
-			provider := newCheckedDoc()
-			provider.fault = fault
-			client := &mockLLM{fn: func(req llm.CompletionRequest) (llm.CompletionResponse, error) {
-				return llm.CompletionResponse{Content: `{"patches":[{"section_id":"sec_01","content":"one"},{"section_id":"sec_13","content":"two"},{"section_id":"sec_14","content":"three"}]}`}, nil
-			}}
-			request := DocExecPacketRequest{TaskID: "packet", DocID: "doc", ExpectedRevision: "1", Intent: "edit",
-				AllowedSections: []string{"sec_01", "sec_13", "sec_14"}}
-			result := New(config.Default(), provider, client).ExecPacket(context.Background(), request)
-			op := loadOperation(t, root)
-			if fault == "" {
-				if result.Status != receipt.StatusOK || op.State != "verified" || op.ObservedRevision != "4" || op.Steps[2].ExpectedRevision != "3" {
-					t.Fatalf("packet failed: %+v %+v", result, op)
-				}
-				return
-			}
-			assertBlocked(t, result)
-			hasCodes(t, result, CodeWriteUncertain)
-			if provider.writes.Load() != 2 || op.State != "uncertain" || op.Observed["sec_01"].Content != "# Background\none" ||
-				op.Observed["sec_14"].Content != op.Before["sec_14"].Content {
-				t.Fatalf("partial write must stop and recheck: %+v", op)
 			}
 		})
 	}

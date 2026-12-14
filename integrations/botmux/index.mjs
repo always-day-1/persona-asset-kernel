@@ -52,11 +52,10 @@ export const PROTECTED_BOTMUX_ENV_KEYS = Object.freeze([
 const PROTECTED_BOTMUX_ENV_SET = new Set(PROTECTED_BOTMUX_ENV_KEYS);
 
 export const DEFAULT_L1_PATH_GUIDANCE = [
-  'Asset Kernel L1 Path Rules:',
-  '- Name controlled assets only by registered repo_ref / doc_ref handles from tools/list; never use repository directory names, worktree names, package names, absolute paths, links, tilde paths, or raw tokens in any field or free text.',
-  '- For repo_review_packet, repo_outline, repo_tree, repo_verify_gate, and repo_exec_packet, always pass an exact registered repo_ref handle from tools/list (never an unregistered alias, package, worktree, or subdirectory name); put relative directories and files in subpath or paths.',
-  '- Never start a path, route, or quoted fragment with a leading slash in any field or free text (write api/v1/items, never a leading slash).',
-  '- For repo_tree at the repository root, omit subpath completely; never pass empty string, ".", "./", or a leading slash in subpath, paths, or repo_ref suffixes.',
+  'Asset Kernel Lightweight Sidecar Rules:',
+  '- Use only `list_assets` and `l2_worker_run` for controlled assets. Call `list_assets` first and pass registered `asset_ref` handles verbatim (never guessed directory, worktree, package, or document names).',
+  '- Consolidate related sub-questions for an asset into 1-2 `l2_worker_run` calls (`mode`: `research` | `doc` | `code`) to stay within the hard per-session `max_worker_calls` budget.',
+  '- Never include host absolute paths, tilde paths, URLs, Git remotes, internal hostnames, emails, or credentials/tokens in `task_brief`, `focus_questions`, or any argument; refer to repo files only by plain relative paths.',
 ].join('\n');
 
 const DEVICE_AUTHORITY_DIRECTORY = 'device-auth';

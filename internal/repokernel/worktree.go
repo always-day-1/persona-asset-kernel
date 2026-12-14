@@ -4,14 +4,21 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
-
-	"github.com/always-day-1/persona-asset-kernel/internal/packet"
 )
+
+type fileChange struct {
+	Path         string
+	Before       string
+	After        string
+	BeforeExists bool
+	AfterExists  bool
+}
 
 const (
 	maxTreeBytes = 256 << 20
@@ -161,12 +168,12 @@ func (view repoSnapshotView) Units() []string {
 func (view repoSnapshotView) Before(unit string) string { return string(view.before.files[unit].data) }
 func (view repoSnapshotView) After(unit string) string  { return string(view.after.files[unit].data) }
 
-func (view repoSnapshotView) changes() []packet.Change {
-	var changes []packet.Change
+func (view repoSnapshotView) changes() []fileChange {
+	var changes []fileChange
 	for _, path := range view.Units() {
 		before, after := view.before.files[path], view.after.files[path]
 		if !before.equal(after) {
-			changes = append(changes, packet.Change{
+			changes = append(changes, fileChange{
 				Path: path, Before: string(before.data), After: string(after.data),
 				BeforeExists: before.exists, AfterExists: after.exists,
 			})
@@ -245,7 +252,7 @@ func restorePaths(before, after *wtSnapshot, paths, created []string) error {
 	return nil
 }
 
-func (view repoSnapshotView) publish(ctx context.Context, changes []packet.Change, seal func() error) error {
+func (view repoSnapshotView) publish(ctx context.Context, changes []fileChange, seal func() error) error {
 	if !view.before.matches(ctx) {
 		return errBaseChanged
 	}
@@ -271,6 +278,60 @@ func (view repoSnapshotView) publish(ctx context.Context, changes []packet.Chang
 	}
 	if err := seal(); err != nil {
 		return rollback(err)
+	}
+	return nil
+}
+
+// forceRemoveAll restores owner access to every directory below root before
+// removing it, so a sandboxed run that left read-only directories cannot pin
+// its scratch tree on disk.
+func forceRemoveAll(root string) error {
+	_ = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err == nil && entry.IsDir() {
+			_ = os.Chmod(path, 0o700)
+		} else if err != nil && path != root {
+			if info, statErr := os.Lstat(path); statErr == nil && info.IsDir() {
+				_ = os.Chmod(path, 0o700)
+				return nil
+			}
+		}
+		return nil
+	})
+	return os.RemoveAll(root)
+}
+
+func (snap *wtSnapshot) materialize(root string) error {
+	for rel, state := range snap.files {
+		full, err := safeJoin(root, rel)
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(full, state.data, state.mode); err != nil {
+			return err
+		}
+		if err := os.Chmod(full, state.mode); err != nil {
+			return err
+		}
+	}
+	// Only links that resolve inside the copy are recreated; the copy is the
+	// sandbox's whole view, so no link can reach the controlled tree.
+	for rel, target := range snap.links {
+		if !inTreeLink(rel, target) {
+			continue
+		}
+		full, err := safeJoin(root, rel)
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			return err
+		}
+		if err := os.Symlink(target, full); err != nil {
+			return err
+		}
 	}
 	return nil
 }

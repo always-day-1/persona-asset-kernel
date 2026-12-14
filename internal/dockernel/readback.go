@@ -4,13 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"slices"
 	"sort"
 	"strings"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/llm"
-	"github.com/always-day-1/persona-asset-kernel/internal/packet"
 )
 
 // Read-back violation codes. Any of them blocks OK.
@@ -303,10 +301,9 @@ func (r *docReads) snapshot(ctx context.Context, sectionID string) (sectionSnaps
 
 // readBack reads the committed state by the pinned section ids and checks
 // that every patched section really changed, no duplicate heading was
-// introduced, boundaries outside allowed subtrees are intact, protected
-// sections are byte-identical, and the contract still holds on the
-// committed bytes.
-func (k *Kernel) readBack(ctx context.Context, docID, revision string, base docBaseline, patched map[string]bool, units []string, contract *packet.Compiled) readbackResult {
+// introduced, boundaries outside allowed subtrees are intact, and protected
+// sections are byte-identical.
+func (k *Kernel) readBack(ctx context.Context, docID, revision string, base docBaseline, patched map[string]bool, units []string) readbackResult {
 	res := readbackResult{committed: map[string]string{}, observed: map[string]sectionSnapshot{}, reads: k.reads(docID, revision)}
 	allowed := map[string]bool{}
 	for _, u := range units {
@@ -389,79 +386,5 @@ func (k *Kernel) readBack(ctx context.Context, docID, revision string, base docB
 			add(CodeReadbackProtectedChanged)
 		}
 	}
-
-	before := map[string]string{}
-	var changes []packet.Change
-	for _, sec := range units {
-		before[sec] = base.pinned[sec].Content
-		if patched[sec] {
-			changes = append(changes, packet.Change{Path: sec, Before: before[sec], After: res.committed[sec], BeforeExists: true, AfterExists: true})
-		}
-	}
-	vs := contract.CheckMustNot(changes)
-	vs = append(vs, contract.CheckMustChange(changes)...)
-	vs = append(vs, contract.CheckInvariants(sectionView{units: units, before: before, after: res.committed})...)
-	for _, c := range violationCodes(vs) {
-		add(c)
-	}
 	return res
-}
-
-func outlineSHA256(outline []OutlineNode) string {
-	if len(outline) == 0 {
-		return ""
-	}
-	raw, err := json.Marshal(outline)
-	if err != nil {
-		return ""
-	}
-	return llm.SHA256Hex(raw)
-}
-
-// writeDocReadbackWitness persists the before/after section snapshots and the
-// read-back verdict in-domain. It is a no-op when the witness is disabled.
-func writeDocReadbackWitness(taskID, docID string, traceTags []string, base docBaseline, rb readbackResult, patched map[string]bool, units []string, artSHA string) error {
-	if !llm.WitnessEnabled() {
-		return nil
-	}
-	type secRec struct {
-		SectionID    string `json:"section_id"`
-		Heading      string `json:"heading"`
-		Level        int    `json:"level"`
-		Index        int    `json:"index"`
-		Patched      bool   `json:"patched"`
-		BeforeSHA256 string `json:"before_sha256"`
-		AfterSHA256  string `json:"after_sha256"`
-	}
-	w := &llm.InputWitness{}
-	secs := make([]secRec, 0, len(units))
-	for _, sec := range units {
-		p := base.pinned[sec]
-		r := secRec{SectionID: sec, Heading: p.Heading, Level: p.Level, Index: p.Index, Patched: patched[sec], BeforeSHA256: w.AddBlob([]byte(p.Content))}
-		if text, ok := rb.committed[sec]; ok {
-			r.AfterSHA256 = w.AddBlob([]byte(text))
-		}
-		secs = append(secs, r)
-	}
-	codes := rb.codes
-	if codes == nil {
-		codes = []string{}
-	}
-	_, err := llm.WriteWitnessRecord("doc_readback", taskID, map[string]any{
-		"schema":                "AssetKernelDocReadback.v1",
-		"task_id":               taskID,
-		"doc_id":                docID,
-		"trace_tags":            traceTags,
-		"revision_before":       base.revision,
-		"outline_before_sha256": outlineSHA256(base.outline),
-		"outline_after_sha256":  outlineSHA256(rb.outline),
-		"protected_sections":    len(base.protected),
-		"sections":              secs,
-		"violations":            codes,
-		"artifact_sha256":       artSHA,
-	}, w.Blobs)
-	if err != nil {
-		return fmt.Errorf("AUDIT_WITNESS_WRITE_FAILED: %w", err)
-	}
-	return nil
 }

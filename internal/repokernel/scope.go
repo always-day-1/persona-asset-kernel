@@ -7,7 +7,9 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"syscall"
@@ -236,4 +238,74 @@ func readObject(root, rel string, limit int64) (fileState, error) {
 		return fileState{}, errors.New("REPO_READ_INCOMPLETE")
 	}
 	return fileState{data: data, mode: info.Mode().Perm(), exists: true}, nil
+}
+
+func normalizeRelPath(p string) string {
+	p = strings.TrimSpace(p)
+	p = filepath.ToSlash(filepath.Clean(p))
+	p = strings.TrimPrefix(p, "./")
+	if p == "." || p == "" {
+		return ""
+	}
+	return p
+}
+
+func pathAllowed(rel string, allowed []string) bool {
+	norm := normalizeRelPath(rel)
+	for _, a := range allowed {
+		cleanA := strings.TrimSuffix(a, "/")
+		if norm == cleanA || strings.HasPrefix(norm, cleanA+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func matchGlob(glob, p string) bool {
+	p = path.Clean(strings.ReplaceAll(strings.TrimSpace(p), "\\", "/"))
+	p = strings.TrimPrefix(p, "./")
+	glob = strings.TrimSpace(glob)
+	if !strings.Contains(glob, "/") {
+		for _, seg := range strings.Split(p, "/") {
+			if ok, _ := path.Match(glob, seg); ok {
+				return true
+			}
+		}
+		return false
+	}
+	re, err := globRegexp(strings.TrimSuffix(glob, "/"))
+	if err != nil {
+		return false
+	}
+	if re.MatchString(p) {
+		return true
+	}
+	dirRe, err := globRegexp(strings.TrimSuffix(glob, "/") + "/**")
+	return err == nil && dirRe.MatchString(p)
+}
+
+func globRegexp(glob string) (*regexp.Regexp, error) {
+	var sb strings.Builder
+	sb.WriteString("^")
+	for i := 0; i < len(glob); i++ {
+		ch := glob[i]
+		switch {
+		case ch == '*' && i+1 < len(glob) && glob[i+1] == '*':
+			i++
+			if i+1 < len(glob) && glob[i+1] == '/' {
+				i++
+				sb.WriteString("(?:.*/)?")
+			} else {
+				sb.WriteString(".*")
+			}
+		case ch == '*':
+			sb.WriteString("[^/]*")
+		case ch == '?':
+			sb.WriteString("[^/]")
+		default:
+			sb.WriteString(regexp.QuoteMeta(string(ch)))
+		}
+	}
+	sb.WriteString("$")
+	return regexp.Compile(sb.String())
 }

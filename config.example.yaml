@@ -1,19 +1,13 @@
-# Generic Persona Asset Kernel configuration example.
+# Persona Asset Kernel — 2-Tool Lightweight Sidecar + L2 Native Worker Configuration
 # Copy to ~/.config/persona-asset-kernel/config.yaml or point ASSET_KERNEL_CONFIG here.
 # Keep private provider scripts and credentials outside this open-source repository.
 
 version: 1
-default_max_turns: 3
-max_slice_bytes: 16384
-# Budget for repo_slice symbol/const/callers modes so complete definitions are
-# returned instead of being cut mid-body (truncation is always explicit).
-max_symbol_slice_bytes: 65536
-max_diff_lines: 3000
 
-# Two caller tiers, bound to transports, never to request arguments:
+# Transport binding:
+#   persona-asset-kernel mcp-serve --l1-socket "$RUNTIME_DIR/l1.sock"
 #   persona-asset-kernel mcp-serve --runtime-dir "$RUNTIME_DIR"
-#     -> $RUNTIME_DIR/l1.sock (L1 external commander) and
-#        $RUNTIME_DIR/l2.sock (L2 in-domain kernel)
+# L1 exposes only 2 tools: `list_assets` and `l2_worker_run` (mode: research | doc | code).
 
 domains:
   controlled_docs: ["example-doc"]
@@ -25,34 +19,30 @@ domains:
     - "/srv/workspace/worktrees/managed"
   open_hosts:
     - "github.com"
-  # Logical handles. Shared tools take repo_ref ("<ref>" or "<ref>/<relative
-  # path>") and doc_ref; absolute paths, Git URLs, document links and raw
-  # document tokens never cross to L1.
+  # Logical asset handles advertised by `list_assets` and accepted as `asset_ref`
+  # in `l2_worker_run`. Host absolute paths, Git URLs, document links, and raw
+  # document IDs never cross to L1.
   repo_refs:
     managed: "/srv/workspace/worktrees/managed"
   doc_refs:
     weekly: "example-doc"
-  # Cloud-document host suffixes whose bare mention never reaches L1. URLs
-  # of any scheme and SCP-style Git remotes are refused regardless.
+  # Optional read-only handles (refuse mode=code while allowing mode=research).
+  read_only_refs: []
+  # Cloud-document host suffixes whose bare mention never crosses to L1.
   document_hosts:
     - "docs.internal.example.com"
 
 providers:
+  # Local sandbox or external JSON CLI document bridge implementing optimistic
+  # revision locking, protected-section immutability, and readback verification.
   doc:
     type: "command"
     command: "/usr/local/bin/example-doc-provider"
     args: []
     timeout_seconds: 60
-  vcs:
-    type: "command"
-    command: "/usr/local/bin/example-vcs-provider"
-    args: []
-    timeout_seconds: 60
 
 inner_llm:
   require_audit: true
-  # Packets run L1 -> L2 on default_pool. reasoning_pool is reachable only
-  # from the in-domain L2 transport.
   default_pool: "kernel_worker"
   reasoning_pool: "kernel_reasoner"
   pools:
@@ -61,21 +51,17 @@ inner_llm:
       endpoint: "http://127.0.0.1:8080/v1/chat/completions"
       model: "domain-reasoner-v1"
       api_key_env: "ASSET_KERNEL_REASONER_API_KEY"
-      max_tokens: 4096
+      max_tokens: 8192
       timeout_seconds: 600
     kernel_worker:
       kind: "openai_compatible"
       endpoint: "http://127.0.0.1:8080/v1/chat/completions"
       model: "kernel-worker-fast-v1"
       api_key_env: "ASSET_KERNEL_WORKER_API_KEY"
-      max_tokens: 4096
+      max_tokens: 8192
       timeout_seconds: 600
-    # A worktree_agent pool answers review, outline and document packets over
-    # its HTTP endpoint and runs repo_exec_packet as a multi-turn Claude Code
-    # session in a bwrap sandbox over a private worktree copy. The sandbox has
-    # no network except a kernel relay to this endpoint, no host home and no
-    # host Claude settings; the kernel re-runs gates, assertions and scope
-    # checks on the harvested delta before publishing.
+    # Optional worktree_agent pool running multi-turn native CLI workers inside
+    # a bwrap sandbox with a loopback-only model relay and zero host HOME/settings.
     # kernel_agent:
     #   mode: "worktree_agent"
     #   kind: "anthropic_messages"
@@ -86,32 +72,59 @@ inner_llm:
     #   cli_binary: "/opt/tools/bin/claude"
     #   agent_max_turns: 60
     #   agent_timeout_seconds: 900
-    #   # Optional compliance settings file, mounted read-only:
     #   # agent_settings: "/etc/persona-asset-kernel/agent-settings.json"
     #   max_tokens: 16384
     #   timeout_seconds: 600
 
+# Lightweight Sidecar guardrails, L2 worker pool routing, and harvestAgent scope rules.
+sidecar:
+  # Hard per-session ceiling on `l2_worker_run` dispatches (default 5, hard max 20).
+  max_worker_calls: 5
+  # Max field-level OutboundRedactionGate rewrite rounds before fail-closed block (default 2, max 3).
+  max_redaction_retries: 2
+  # Token budget for OutboundRedactionGate compliance rewrites (default 8192).
+  rewrite_max_tokens: 8192
+  # Default L2 worker pool for research/code and dedicated pool for doc authoring.
+  default_pool: "kernel_reasoner"
+  doc_pool: "kernel_worker"
+  # Optional explicit mode-to-pool overrides (keys: research | doc | code).
+  mode_pools:
+    research: "kernel_reasoner"
+    doc: "kernel_worker"
+    code: "kernel_reasoner"
+  # Whitelist of pools an L1 caller may explicitly request via `pool` parameter.
+  allowed_pools:
+    - "kernel_reasoner"
+    - "kernel_worker"
+  # Optional per-repo relative path prefixes enforced by harvestAgent in mode=code.
+  # Out-of-scope edits and untracked files are reverted deterministically.
+  repo_allowed_paths:
+    managed:
+      - "scripts/"
+      - "package.json"
+  # Dependency and build-cache directories stripped automatically by harvestAgent
+  # unless explicitly permitted in repo_allowed_paths.
+  dependency_byproduct_dirs:
+    - "node_modules"
+    - ".pnpm-store"
+    - ".npm"
+    - ".yarn"
+    - ".vite"
+    - ".next"
+    - ".cache"
+    - "__pycache__"
+    - ".pytest_cache"
+
+# Trusted host tool paths and byproduct globs used by the bwrap L2 sandbox and harvestAgent.
 gates:
-  # Optional absolute paths to trusted tools outside controlled workspaces.
   # tool_paths:
   #   bwrap: "/opt/tools/bin/bwrap"
   #   go: "/opt/go/bin/go"
   #   git: "/opt/tools/bin/git"
-  #   python3: "/opt/python/bin/python3"
-  #   node: "/opt/node/bin/node"
-  #   tsc: "/opt/node/lib/node_modules/typescript/bin/tsc"
-  #   openssl: "/usr/bin/openssl"
-  #   curl: "/usr/bin/curl"
-  # The first trusted module cache with cache/download is mounted read-only.
   # modcache_dir:
   #   - "/opt/offline/go/pkg/mod"
   # go_toolchains:
   #   "1.23": "/opt/sdk/go1.23.12"
-  #   "1.24": "/opt/sdk/go1.24.4"
-  # go_cgo: true
-  # Use a real toolchain directory, including for rustup installations.
-  # rust_toolchain: "/opt/rust/stable-x86_64-unknown-linux-gnu"
-  # cargo_home: "/opt/offline/.cargo"
   allowed_commands:
     - "go"
     - "cargo"
@@ -121,31 +134,10 @@ gates:
     - "pytest"
     - "npm"
     - "make"
-  # Optional canonical Python installation and matching offline packages.
-  # python_home: "/opt/python"
-  # pytest_packages: "/opt/test-env/lib/python3.12/site-packages"
   presets:
     go_test: "go test ./..."
     go_vet: "go vet ./..."
-    go_unit: "go test -count=1 -run TestSelected ./pkg/..."
-    go_race: "go test -race ./..."
-    # go_no_inline: "go test -gcflags=all=-l ./..."
-    cargo_check: "cargo check --offline"
-    cargo_test: "cargo test --offline"
-    python_test: "python3 -m unittest discover"
-    python_pytest: "python3 -m pytest -q"
     node_test: "node --test"
-    ts_check: "tsc --noEmit"
-    # node_selected: "node --test tests/selected.test.mjs"
-    # ts_project: "tsc --noEmit -p web/tsconfig.build.json"
-    pytest_unit: "pytest -q -k test_selected tests/test_sample.py"
-    npm_test: "npm test"
-    make_test: "make test"
-  # Optional repository subdirectory per preset, e.g. a nested Go module.
-  # preset_dirs:
-  #   go_test: "tools/lint"
-  # Cache/build outputs any gate may create. They are removed after each run
-  # and never count as packet changes. Packets may add per-gate byproduct_globs.
   byproduct_globs:
     - "__pycache__"
     - "*.pyc"
@@ -153,10 +145,3 @@ gates:
     - ".coverage"
     - "coverage.out"
     - "htmlcov"
-
-receipt:
-  # Optional allowlist for receipt artifact URL hosts (https only; query,
-  # fragment, userinfo and percent-escapes are always rejected).
-  allowed_artifact_hosts:
-    - "git.internal.example.com"
-    - "docs.internal.example.com"

@@ -1,0 +1,315 @@
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+
+	"github.com/always-day-1/persona-asset-kernel/internal/config"
+	"github.com/always-day-1/persona-asset-kernel/internal/redaction"
+	"github.com/always-day-1/persona-asset-kernel/internal/tier"
+)
+
+// SidecarL1Tools is the exact 2-tool L1 surface exposed by the server.
+var SidecarL1Tools = []string{
+	"l2_worker_run",
+	"list_assets",
+}
+
+const sidecarInitializeInstructions = "Asset Kernel Lightweight Sidecar rules: use only list_assets and l2_worker_run with registered asset_ref handles. Consolidate all sub-questions for an asset into 1-2 l2_worker_run calls (hard session budget enforced). Never include host absolute paths, URLs, hostnames, emails, or credentials in arguments or answers."
+
+// SidecarWorkerRequest is passed from the L1 Sidecar MCP surface to the L2 worker backend.
+type SidecarWorkerRequest struct {
+	Mode           string   `json:"mode"`
+	AssetRef       string   `json:"asset_ref"`
+	AssetType      string   `json:"asset_type"` // repo | doc
+	TargetPath     string   `json:"-"`          // in-domain repo path (never crosses to L1)
+	DocID          string   `json:"-"`          // in-domain doc ID (never crosses to L1)
+	Pool           string   `json:"pool"`
+	TaskBrief      string   `json:"task_brief"`
+	FocusQuestions []string `json:"focus_questions,omitempty"`
+	AllowedPaths   []string `json:"-"`
+}
+
+// SidecarWorkerResult is the redacted structured payload returned by an L2 worker.
+type SidecarWorkerResult struct {
+	Payload map[string]any
+}
+
+// SidecarWorker executes isolated L2 worker sessions behind the 2-tool Sidecar surface.
+type SidecarWorker interface {
+	Run(ctx context.Context, req SidecarWorkerRequest) (SidecarWorkerResult, error)
+}
+
+var safeAliasRX = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_-]{0,63}$`)
+
+func safeProjectAlias(pathStr string) string {
+	name := filepath.Base(pathStr)
+	if safeAliasRX.MatchString(name) {
+		return name
+	}
+	return "asset"
+}
+
+func (s *Server) sidecarMaxWorkerCalls() int {
+	if s.cfg != nil && s.cfg.Sidecar.MaxWorkerCalls > 0 {
+		return s.cfg.Sidecar.MaxWorkerCalls
+	}
+	return config.DefaultSidecarMaxWorkerCalls
+}
+
+func (s *Server) registeredAssetRefs() []string {
+	if s.cfg == nil {
+		return nil
+	}
+	refs := make([]string, 0, len(s.cfg.Domains.RepoRefs)+len(s.cfg.Domains.DocRefs))
+	for ref := range s.cfg.Domains.RepoRefs {
+		refs = append(refs, ref)
+	}
+	for ref, docID := range s.cfg.Domains.DocRefs {
+		if s.allowDoc(docID) {
+			refs = append(refs, ref)
+		}
+	}
+	sort.Strings(refs)
+	return refs
+}
+
+func (s *Server) assetRefSchema() map[string]any {
+	refs := s.registeredAssetRefs()
+	desc := "Registered logical asset handle from list_assets."
+	if len(refs) > 0 {
+		desc = "asset_refs: " + strings.Join(refs, ", ") + ". Pass a registered handle verbatim."
+	}
+	prop := map[string]any{
+		"type":        "string",
+		"description": desc,
+	}
+	if len(refs) > 0 {
+		prop["enum"] = refs
+	}
+	return prop
+}
+
+func (s *Server) listSidecarAssets(ctx context.Context) []map[string]any {
+	var assets []map[string]any
+	if s.cfg == nil {
+		return assets
+	}
+
+	repoKeys := make([]string, 0, len(s.cfg.Domains.RepoRefs))
+	for k := range s.cfg.Domains.RepoRefs {
+		repoKeys = append(repoKeys, k)
+	}
+	sort.Strings(repoKeys)
+	for _, ref := range repoKeys {
+		path := s.cfg.Domains.RepoRefs[ref]
+		modes := []string{"research", "code"}
+		if slices.Contains(s.cfg.Domains.ReadOnlyRefs, ref) {
+			modes = []string{"research"}
+		}
+		entry := map[string]any{
+			"asset_ref":     ref,
+			"asset_type":    "repo",
+			"project_alias": safeProjectAlias(path),
+			"allowed_modes": modes,
+		}
+		if ap := s.cfg.Sidecar.RepoAllowedPaths[ref]; len(ap) > 0 {
+			entry["allowed_paths"] = slices.Clone(ap)
+		}
+		assets = append(assets, entry)
+	}
+
+	docKeys := make([]string, 0, len(s.cfg.Domains.DocRefs))
+	for k := range s.cfg.Domains.DocRefs {
+		docKeys = append(docKeys, k)
+	}
+	sort.Strings(docKeys)
+	for _, ref := range docKeys {
+		docID := s.cfg.Domains.DocRefs[ref]
+		if !s.allowDoc(docID) {
+			continue
+		}
+		entry := map[string]any{
+			"asset_ref":     ref,
+			"asset_type":    "doc",
+			"allowed_modes": []string{"doc"},
+		}
+		if s.docs != nil {
+			if meta, err := s.docs.PublicMeta(ctx, docID); err == nil {
+				entry["revision"] = meta.Revision
+				entry["title"] = meta.Title
+			}
+			if nodes, _, err := s.docs.Skeleton(ctx, docID, false); err == nil {
+				entry["sections"] = nodes
+			}
+		}
+		assets = append(assets, entry)
+	}
+	return assets
+}
+
+func (s *Server) buildSidecarTools() []toolDef {
+	props := map[string]any{
+		"mode": map[string]any{
+			"type":        "string",
+			"enum":        []string{"research", "doc", "code"},
+			"description": "Execution mode: research (read-only codebase investigation), doc (sandboxed doc authoring + gate), or code (isolated worktree implementation + harvestAgent scope filter).",
+		},
+		"asset_ref": s.assetRefSchema(),
+		"task_brief": map[string]any{
+			"type":        "string",
+			"description": "Natural-language engineering brief describing goals, scope, and deliverables. Never include host paths, URLs, hostnames, or credentials.",
+		},
+		"focus_questions": map[string]any{
+			"type":        "array",
+			"items":       strT,
+			"description": "Specific sub-questions, edge cases, or verification checks the L2 worker must resolve with evidence.",
+		},
+		"pool": map[string]any{
+			"type":        "string",
+			"description": "Optional authorized L2 inner pool override (validated against sidecar pool routing policy).",
+		},
+	}
+
+	return []toolDef{
+		{
+			name:  "list_assets",
+			tiers: controlAndDomain,
+			spec: spec(
+				"list_assets",
+				"List registered controlled assets (asset_ref handles, safe project aliases, allowed modes, and non-sensitive document section outline). Never exposes host paths.",
+				obj([]string{}, map[string]any{}),
+			),
+			handler: func(ctx context.Context, _ tier.Tier, args json.RawMessage) (any, error) {
+				var empty struct{}
+				if err := decodeArgs(args, &empty); err != nil {
+					return nil, err
+				}
+				return map[string]any{
+					"status":           "OK",
+					"assets":           s.listSidecarAssets(ctx),
+					"max_worker_calls": s.sidecarMaxWorkerCalls(),
+				}, nil
+			},
+		},
+		{
+			name:  "l2_worker_run",
+			tiers: controlAndDomain,
+			spec: spec(
+				"l2_worker_run",
+				"Dispatch a natural-language engineering brief and focus questions to an isolated L2 native worker (mode: research | doc | code) on a registered asset_ref. Consolidate sub-questions into 1-2 calls; hard session budget enforced. All outputs pass OutboundRedactionGate before returning.",
+				obj([]string{"mode", "asset_ref", "task_brief"}, props),
+			),
+			handler: func(ctx context.Context, _ tier.Tier, args json.RawMessage) (any, error) {
+				var in struct {
+					Mode           string   `json:"mode"`
+					AssetRef       string   `json:"asset_ref"`
+					TaskBrief      string   `json:"task_brief"`
+					FocusQuestions []string `json:"focus_questions,omitempty"`
+					Pool           string   `json:"pool,omitempty"`
+				}
+				if err := decodeArgs(args, &in); err != nil {
+					return nil, err
+				}
+				in.Mode = strings.TrimSpace(in.Mode)
+				in.AssetRef = strings.TrimSpace(in.AssetRef)
+				in.TaskBrief = strings.TrimSpace(in.TaskBrief)
+				if in.TaskBrief == "" || (in.Mode != "research" && in.Mode != "doc" && in.Mode != "code") {
+					return nil, errors.New("INVALID_ARGUMENTS")
+				}
+
+				req := SidecarWorkerRequest{
+					Mode:           in.Mode,
+					AssetRef:       in.AssetRef,
+					TaskBrief:      in.TaskBrief,
+					FocusQuestions: in.FocusQuestions,
+				}
+
+				// Resolve registered handle and verify mode permission.
+				if targetPath, ok := s.cfg.Domains.RepoRefs[in.AssetRef]; ok {
+					req.AssetType = "repo"
+					req.TargetPath = targetPath
+					if in.Mode == "doc" {
+						return nil, errors.New("MODE_DENIED")
+					}
+					if in.Mode == "code" && slices.Contains(s.cfg.Domains.ReadOnlyRefs, in.AssetRef) {
+						return nil, errors.New("MODE_DENIED")
+					}
+					if ap := s.cfg.Sidecar.RepoAllowedPaths[in.AssetRef]; len(ap) > 0 {
+						req.AllowedPaths = slices.Clone(ap)
+					}
+				} else if docID, ok := s.cfg.Domains.DocRefs[in.AssetRef]; ok && s.allowDoc(docID) {
+					req.AssetType = "doc"
+					req.DocID = docID
+					if in.Mode != "doc" {
+						return nil, errors.New("MODE_DENIED")
+					}
+				} else {
+					return nil, errRefUnknown
+				}
+
+				// Resolve authorized L2 inner pool according to Sidecar routing policy.
+				pool, err := s.cfg.ResolveSidecarPool(in.Mode, in.Pool)
+				if err != nil {
+					return nil, errors.New("INNER_LLM_POOL_DENIED")
+				}
+				req.Pool = pool
+
+				if s.sidecarWorker == nil {
+					return nil, errors.New("L2_WORKER_UNCONFIGURED")
+				}
+
+				// Enforce hard per-session max_worker_calls guardrail.
+				maxCalls := s.sidecarMaxWorkerCalls()
+				used, allowed := reserveWorkerCall(ctx, maxCalls)
+				if !allowed {
+					return nil, errors.New("WORKER_CALL_BUDGET_EXCEEDED")
+				}
+
+				res, err := s.sidecarWorker.Run(ctx, req)
+				if err != nil {
+					return nil, err
+				}
+				out := make(map[string]any, len(res.Payload)+3)
+				for k, v := range res.Payload {
+					out[k] = v
+				}
+				out["mode"] = in.Mode
+				out["asset_ref"] = in.AssetRef
+				out["worker_budget"] = map[string]any{
+					"used":      used,
+					"max":       maxCalls,
+					"remaining": max(0, maxCalls-used),
+				}
+
+				// Final deterministic redaction backstop before emitting to L1.
+				if s.sidecarGate != nil {
+					if v := s.sidecarGate.InspectJSON(out); !v.Passed {
+						return nil, errors.New(redaction.CodeBlocked)
+					}
+				}
+				return out, nil
+			},
+		},
+	}
+}
+
+func reserveWorkerCall(ctx context.Context, limit int) (int, bool) {
+	sess, ok := ctx.Value(sessionKey{}).(*session)
+	if !ok || sess == nil {
+		return 1, limit > 0
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if sess.workerCalls >= limit {
+		return sess.workerCalls, false
+	}
+	sess.workerCalls++
+	return sess.workerCalls, true
+}

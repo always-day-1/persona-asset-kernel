@@ -100,3 +100,16 @@ func TestResolveBridgeSocketAndFailClosed(t *testing.T) {
 		t.Fatalf("invalid policy must return exit 69, got %v", err)
 	}
 }
+
+func TestHelpMentionsTwoToolSurfaceAndHarvestScope(t *testing.T) {
+	var buf bytes.Buffer
+	printHelpTo(&buf)
+	if strings.Contains(buf.String(), "--sidecar") {
+		t.Fatalf("legacy --sidecar flag must be removed from help:\n%s", buf.String())
+	}
+	for _, kw := range []string{"list_assets", "l2_worker_run", "harvest-scope"} {
+		if !strings.Contains(buf.String(), kw) {
+			t.Fatalf("help missing %q:\n%s", kw, buf.String())
+		}
+	}
+}

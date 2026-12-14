@@ -35,18 +35,17 @@ const (
 	maxBridgeLineBytes             = 16 * 1024 * 1024
 )
 
-// allowedL1Tools is the sorted 10-tool L1 allowlist enforced by the bridge.
+// allowedL1Tools is the sorted 2-tool L1 allowlist enforced by the bridge.
 var allowedL1Tools = []string{
-	"assertion_register",
-	"doc_exec_packet",
-	"doc_meta",
-	"doc_outline",
-	"repo_bundle_close",
-	"repo_exec_packet",
-	"repo_outline",
-	"repo_review_packet",
-	"repo_tree",
-	"repo_verify_gate",
+	"l2_worker_run",
+	"list_assets",
+}
+
+// allowedWorkerModes is the sorted set of allowed execution modes on l2_worker_run.
+var allowedWorkerModes = []string{
+	"code",
+	"doc",
+	"research",
 }
 
 // AllowedL1Tools returns a sorted copy of the exact L1 bridge tool allowlist.
@@ -232,7 +231,8 @@ func PreflightL1Args(args json.RawMessage, policy *PreflightPolicy) bool {
 	var top map[string]json.RawMessage
 	if json.Unmarshal(trimmed, &top) == nil {
 		for key := range top {
-			if strings.EqualFold(key, "worktree") || strings.EqualFold(key, "doc_id") {
+			if strings.EqualFold(key, "worktree") || strings.EqualFold(key, "doc_id") ||
+				strings.EqualFold(key, "target_path") || strings.EqualFold(key, "repo_path") {
 				return true
 			}
 		}
@@ -252,7 +252,7 @@ func PreflightL1Args(args json.RawMessage, policy *PreflightPolicy) bool {
 }
 
 func bridgeRawIdentifierDenied(id json.RawMessage) *rpcResponse {
-	const hint = "Remove paths, links and host names from text. Retry with repo_ref or doc_ref and relative file names."
+	const hint = "Remove host paths, links, host names and credentials from text. Retry with a registered asset_ref from list_assets and relative file names."
 	return &rpcResponse{
 		JSONRPC: "2.0",
 		ID:      id,
@@ -271,21 +271,20 @@ func bridgeRawIdentifierDenied(id json.RawMessage) *rpcResponse {
 	}
 }
 
-// RegisteredRefs holds the registered repo_ref and doc_ref handle sets learned
-// from the L1 daemon's tools/list schemas so the bridge can fail closed locally
-// with an actionable self-healing hint before sending an unregistered handle.
+// RegisteredRefs holds the registered asset_ref handle set learned from the L1
+// daemon's tools/list schema so the bridge can fail closed locally with an
+// actionable self-healing hint before sending an unregistered handle.
 type RegisteredRefs struct {
-	RepoKnown bool
-	RepoRefs  map[string]struct{}
-	DocKnown  bool
-	DocRefs   map[string]struct{}
+	AssetKnown bool
+	AssetRefs  map[string]struct{}
 }
 
-// ExtractRegisteredRefs parses registered repo_ref and doc_ref handles from a
-// verified tools/list result. Returns nil when the schemas omit ref properties.
+// ExtractRegisteredRefs parses registered asset_ref handles from a verified
+// tools/list result. Returns nil when the schema omits asset_ref choices.
 func ExtractRegisteredRefs(raw json.RawMessage) *RegisteredRefs {
 	var res struct {
 		Tools []struct {
+			Name        string `json:"name"`
 			InputSchema struct {
 				Properties map[string]struct {
 					Description string   `json:"description"`
@@ -299,51 +298,41 @@ func ExtractRegisteredRefs(raw json.RawMessage) *RegisteredRefs {
 		return nil
 	}
 	out := &RegisteredRefs{
-		RepoRefs: make(map[string]struct{}),
-		DocRefs:  make(map[string]struct{}),
+		AssetRefs: make(map[string]struct{}),
 	}
 	for _, tool := range res.Tools {
-		for _, spec := range []struct {
-			field  string
-			known  *bool
-			target map[string]struct{}
-		}{
-			{"repo_ref", &out.RepoKnown, out.RepoRefs},
-			{"doc_ref", &out.DocKnown, out.DocRefs},
-		} {
-			prop, ok := tool.InputSchema.Properties[spec.field]
-			if !ok {
-				continue
+		prop, ok := tool.InputSchema.Properties["asset_ref"]
+		if !ok {
+			continue
+		}
+		switch {
+		case len(prop.Enum) > 0:
+			out.AssetKnown = true
+			for _, item := range prop.Enum {
+				if item != "" {
+					out.AssetRefs[item] = struct{}{}
+				}
 			}
-			switch {
-			case len(prop.Enum) > 0:
-				*spec.known = true
-				for _, item := range prop.Enum {
-					if item != "" {
-						spec.target[item] = struct{}{}
-					}
-				}
-			case prop.Not != nil:
-				*spec.known = true
-			case strings.HasPrefix(prop.Description, spec.field+"s:"):
-				*spec.known = true
-				rest := strings.TrimPrefix(prop.Description, spec.field+"s:")
-				if idx := strings.Index(rest, ". "); idx >= 0 {
-					rest = rest[:idx]
-				}
-				rest = strings.TrimSpace(rest)
-				if rest != "" {
-					for _, entry := range strings.Split(rest, ",") {
-						fields := strings.Fields(entry)
-						if len(fields) > 0 {
-							spec.target[fields[0]] = struct{}{}
-						}
+		case prop.Not != nil:
+			out.AssetKnown = true
+		case strings.HasPrefix(prop.Description, "asset_refs:"):
+			out.AssetKnown = true
+			rest := strings.TrimPrefix(prop.Description, "asset_refs:")
+			if idx := strings.Index(rest, ". "); idx >= 0 {
+				rest = rest[:idx]
+			}
+			rest = strings.TrimSpace(rest)
+			if rest != "" {
+				for _, entry := range strings.Split(rest, ",") {
+					fields := strings.Fields(entry)
+					if len(fields) > 0 {
+						out.AssetRefs[fields[0]] = struct{}{}
 					}
 				}
 			}
 		}
 	}
-	if !out.RepoKnown && !out.DocKnown {
+	if !out.AssetKnown {
 		return nil
 	}
 	return out
@@ -358,76 +347,58 @@ func sortedRefKeys(refs map[string]struct{}) []string {
 	return out
 }
 
-// PreflightL1RegisteredRefs checks tools/call repo_ref and doc_ref arguments
-// against the registered handles advertised in tools/list.
-func PreflightL1RegisteredRefs(args json.RawMessage, refs *RegisteredRefs) (field string, allowed []string, rejected bool) {
-	if refs == nil {
-		return "", nil, false
+// PreflightL1RegisteredRefs checks l2_worker_run asset_ref and mode arguments
+// locally before forwarding over l1.sock.
+func PreflightL1RegisteredRefs(toolName string, args json.RawMessage, refs *RegisteredRefs) *rpcResponse {
+	if toolName != "l2_worker_run" {
+		return nil
 	}
 	trimmed := bytes.TrimSpace(args)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return "", nil, false
+		return nil
 	}
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
-		return "", nil, false
+		return nil
 	}
-	if refs.RepoKnown {
-		if rawRef, ok := obj["repo_ref"]; ok {
-			var value string
-			if err := json.Unmarshal(rawRef, &value); err != nil {
-				return "repo_ref", sortedRefKeys(refs.RepoRefs), true
-			}
-			handle := value
-			if slash := strings.IndexByte(value, '/'); slash >= 0 {
-				handle = value[:slash]
-			}
-			if _, ok := refs.RepoRefs[handle]; !ok {
-				return "repo_ref", sortedRefKeys(refs.RepoRefs), true
-			}
+	if rawMode, ok := obj["mode"]; ok {
+		var mode string
+		if err := json.Unmarshal(rawMode, &mode); err != nil || !slices.Contains(allowedWorkerModes, strings.TrimSpace(mode)) {
+			return bridgeInvalidMode(nil)
 		}
 	}
-	if refs.DocKnown {
-		if rawRef, ok := obj["doc_ref"]; ok {
+	if refs != nil && refs.AssetKnown {
+		if rawRef, ok := obj["asset_ref"]; ok {
 			var value string
 			if err := json.Unmarshal(rawRef, &value); err != nil || strings.ContainsRune(value, '/') {
-				return "doc_ref", sortedRefKeys(refs.DocRefs), true
+				return bridgeUnregisteredRef(nil, sortedRefKeys(refs.AssetRefs))
 			}
-			if _, ok := refs.DocRefs[value]; !ok {
-				return "doc_ref", sortedRefKeys(refs.DocRefs), true
+			if _, ok := refs.AssetRefs[strings.TrimSpace(value)]; !ok {
+				return bridgeUnregisteredRef(nil, sortedRefKeys(refs.AssetRefs))
 			}
 		}
 	}
-	return "", nil, false
+	return nil
 }
 
-func bridgeUnregisteredRef(id json.RawMessage, field string, allowed []string) *rpcResponse {
-	checkCode := "CHECK_REPO_REF"
-	allowedLabel := "none"
-	if len(allowed) > 0 {
-		allowedLabel = strings.Join(allowed, ", ")
-	}
-	hint := fmt.Sprintf("Use only a registered repo_ref handle from allowed (%s); never pass a guessed repo, directory, worktree, or package name. Put subdirectories and files in subpath or paths.", allowedLabel)
-	if field == "doc_ref" {
-		checkCode = "CHECK_DOC_REF"
-		hint = fmt.Sprintf("Use only a registered doc_ref handle from allowed (%s) verbatim.", allowedLabel)
-	}
+func bridgeInvalidMode(id json.RawMessage) *rpcResponse {
+	const hint = "mode must be one of: research, doc, code."
 	return &rpcResponse{
 		JSONRPC: "2.0",
 		ID:      id,
 		Result: map[string]any{
 			"isError": true,
 			"content": []map[string]any{
-				{"type": "text", "text": errRefUnknown.Error()},
-				{"type": "text", "text": checkCode},
-				{"type": "text", "text": "UNREGISTERED_REF"},
+				{"type": "text", "text": "INVALID_ARGUMENTS"},
+				{"type": "text", "text": "CHECK_MODE"},
+				{"type": "text", "text": "NOT_IN_ENUM"},
 			},
 			"structuredContent": map[string]any{
-				"code":        errRefUnknown.Error(),
-				"error_code":  errRefUnknown.Error(),
-				"field":       field,
-				"reason":      "UNREGISTERED_REF",
-				"allowed":     allowed,
+				"code":        "INVALID_ARGUMENTS",
+				"error_code":  "INVALID_ARGUMENTS",
+				"field":       "mode",
+				"reason":      "NOT_IN_ENUM",
+				"allowed":     slices.Clone(allowedWorkerModes),
 				"recoverable": true,
 				"hint":        hint,
 			},
@@ -435,86 +406,33 @@ func bridgeUnregisteredRef(id json.RawMessage, field string, allowed []string) *
 	}
 }
 
-// canonicalRelative mirrors canonicalRelative in integrations/botmux/mcp.mjs:
-// root spellings ("", ".", "./") collapse to "" so subpath is omitted, and a
-// benign leading "./" prefix on a valid relative path is stripped; traversal,
-// empty, interior ".", and ".git" segments are left untouched so downstream
-// fails closed.
-func canonicalRelative(value string) string {
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "/" {
-		return ""
+func bridgeUnregisteredRef(id json.RawMessage, allowed []string) *rpcResponse {
+	allowedLabel := "none"
+	if len(allowed) > 0 {
+		allowedLabel = strings.Join(allowed, ", ")
 	}
-	trimmed = strings.TrimRight(trimmed, "/")
-	trimmed = strings.TrimSuffix(trimmed, "/.")
-	for strings.HasPrefix(trimmed, "./") {
-		trimmed = strings.TrimPrefix(trimmed, "./")
+	hint := fmt.Sprintf("Use only a registered asset_ref handle from list_assets (%s) verbatim; never pass a guessed repo, directory, worktree, or document name.", allowedLabel)
+	return &rpcResponse{
+		JSONRPC: "2.0",
+		ID:      id,
+		Result: map[string]any{
+			"isError": true,
+			"content": []map[string]any{
+				{"type": "text", "text": errRefUnknown.Error()},
+				{"type": "text", "text": "CHECK_ASSET_REF"},
+				{"type": "text", "text": "UNREGISTERED_REF"},
+			},
+			"structuredContent": map[string]any{
+				"code":        errRefUnknown.Error(),
+				"error_code":  errRefUnknown.Error(),
+				"field":       "asset_ref",
+				"reason":      "UNREGISTERED_REF",
+				"allowed":     allowed,
+				"recoverable": true,
+				"hint":        hint,
+			},
+		},
 	}
-	if trimmed == "" || trimmed == "." {
-		return ""
-	}
-	for _, part := range strings.Split(trimmed, "/") {
-		if part == "" || part == "." || part == ".." || strings.EqualFold(part, ".git") {
-			return value
-		}
-	}
-	return trimmed
-}
-
-// CanonicalizeL1RootPaths normalizes root subpath ("", ".", "./") by omitting
-// subpath and collapses trailing root suffixes on repo_ref handles.
-func CanonicalizeL1RootPaths(args json.RawMessage) (json.RawMessage, bool) {
-	trimmed := bytes.TrimSpace(args)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return args, false
-	}
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
-		return args, false
-	}
-	changed := false
-	if rawSub, ok := obj["subpath"]; ok {
-		var sub string
-		if json.Unmarshal(rawSub, &sub) == nil {
-			canonical := canonicalRelative(sub)
-			if canonical == "" {
-				delete(obj, "subpath")
-				changed = true
-			} else if canonical != sub {
-				if encoded, err := json.Marshal(canonical); err == nil {
-					obj["subpath"] = encoded
-					changed = true
-				}
-			}
-		}
-	}
-	if rawRef, ok := obj["repo_ref"]; ok {
-		var ref string
-		if json.Unmarshal(rawRef, &ref) == nil {
-			if slash := strings.IndexByte(ref, '/'); slash >= 0 {
-				handle := ref[:slash]
-				canonical := canonicalRelative(ref[slash+1:])
-				updated := handle
-				if canonical != "" {
-					updated = handle + "/" + canonical
-				}
-				if updated != ref {
-					if encoded, err := json.Marshal(updated); err == nil {
-						obj["repo_ref"] = encoded
-						changed = true
-					}
-				}
-			}
-		}
-	}
-	if !changed {
-		return args, false
-	}
-	out, err := json.Marshal(obj)
-	if err != nil {
-		return args, false
-	}
-	return out, true
 }
 
 func trustedBridgeOwner(info os.FileInfo) bool {
@@ -599,7 +517,7 @@ func CheckBridgeSocket(socketPath string) error {
 	return checkAncestorChain(resolvedParent, false)
 }
 
-var defaultBridgeInitParams = json.RawMessage(`{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"persona-asset-kernel-bridge","version":"0.2.0"}}`)
+var defaultBridgeInitParams = json.RawMessage(`{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"persona-asset-kernel-bridge","version":"0.3.0"}}`)
 
 type bridgeConn struct {
 	conn *net.UnixConn
@@ -1119,26 +1037,12 @@ func (b *bridgeRunner) handleClientLine(ctx context.Context, line []byte) error 
 		if PreflightL1Args(call.Arguments, b.opts.Policy) {
 			return b.writeJSON(bridgeRawIdentifierDenied(replyID))
 		}
-		effectiveArgs := call.Arguments
-		if canonicalArgs, changed := CanonicalizeL1RootPaths(call.Arguments); changed {
-			effectiveArgs = canonicalArgs
-			var frame map[string]json.RawMessage
-			var params map[string]json.RawMessage
-			if json.Unmarshal(trimmed, &frame) == nil && json.Unmarshal(frame["params"], &params) == nil {
-				params["arguments"] = canonicalArgs
-				if newParams, err := json.Marshal(params); err == nil {
-					frame["params"] = newParams
-					if rebuilt, err := json.Marshal(frame); err == nil {
-						outbound = rebuilt
-					}
-				}
-			}
-		}
 		b.mu.Lock()
 		refs := b.registeredRefs
 		b.mu.Unlock()
-		if badField, allowed, rejected := PreflightL1RegisteredRefs(effectiveArgs, refs); rejected {
-			return b.writeJSON(bridgeUnregisteredRef(replyID, badField, allowed))
+		if rejected := PreflightL1RegisteredRefs(call.Name, call.Arguments, refs); rejected != nil {
+			rejected.ID = replyID
+			return b.writeJSON(rejected)
 		}
 	}
 

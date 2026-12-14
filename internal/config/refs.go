@@ -46,6 +46,9 @@ func (d *DomainsConfig) validateRefs() error {
 		if !refName.MatchString(name) || !slices.Contains(d.ControlledDocs, id) {
 			return fmt.Errorf("domains.doc_refs.%s must map a lowercase handle to a controlled_docs ID", name)
 		}
+		if d.RepoRefs[name] != "" {
+			return fmt.Errorf("domains.doc_refs.%s collides with domains.repo_refs.%s", name, name)
+		}
 		if seen[id] {
 			return fmt.Errorf("domains.doc_refs maps one document under two handles")
 		}

@@ -41,7 +41,7 @@ func TestStrictSecurityConfig(t *testing.T) {
 		`{"gates":{"Allowed_commands":["go"]}}`,
 		`{"gates":{"allowed_commands":null}}`,
 		`{"domains":{"controlled_paths":[null]}}`,
-		`{"receipt":{"allowed_artifact_hosts":[],"allowed_artifact_\u0068osts":[]}}`,
+		`{"sidecar":{"max_worker_calls":5,"max_worker_\u0063alls":5}}`,
 		"inner_llm:\n  require_audit: true\n  'require_audit': false",
 		"domains:\n\tcontrolled_paths: []",
 		"domains:\n  controlled_paths: []\n    open_hosts: []",
