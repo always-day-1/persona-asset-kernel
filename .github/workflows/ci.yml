@@ -47,6 +47,32 @@ jobs:
           go-version-file: go.mod
           cache: false
 
+      - name: Prepare sandbox runtime
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null || true
+          command -v bwrap >/dev/null || (sudo apt-get update && sudo apt-get install -y bubblewrap)
+          harden_ancestors_root() {
+            local d="$1"
+            while [ "$d" != "/" ]; do
+              sudo chown root:root "$d"
+              sudo chmod go-w "$d"
+              d="$(dirname "$d")"
+            done
+          }
+          goroot_real="$(realpath "$(go env GOROOT)")"
+          sudo chown -R root:root "$goroot_real"
+          sudo chmod -R go-w "$goroot_real"
+          harden_ancestors_root "$goroot_real"
+          go_bin="$(command -v go)"
+          harden_ancestors_root "$(dirname "$go_bin")"
+          if node_bin="$(command -v node)"; then
+            node_real="$(realpath "$node_bin")"
+            sudo chown root:root "$node_real"
+            sudo chmod go-w "$node_real"
+            harden_ancestors_root "$(dirname "$node_bin")"
+            harden_ancestors_root "$(dirname "$node_real")"
+          fi
+
       - name: Run go vet
         run: go vet ./...
 
@@ -64,6 +90,23 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "20"
+
+      - name: Prepare sandbox runtime
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null || true
+          command -v bwrap >/dev/null || (sudo apt-get update && sudo apt-get install -y bubblewrap)
+          harden_ancestors() {
+            local d="$1"
+            while [ "$d" != "/" ]; do
+              sudo chmod go-w "$d"
+              d="$(dirname "$d")"
+            done
+          }
+          node_real="$(realpath "$(command -v node)")"
+          sudo chmod go-w "$node_real"
+          harden_ancestors "$(dirname "$node_real")"
+          harden_ancestors "$GITHUB_WORKSPACE/integrations/botmux"
+          chmod go-w "$GITHUB_WORKSPACE/integrations/botmux/index.mjs" "$GITHUB_WORKSPACE/integrations/botmux/mcp.mjs"
 
       - name: Run BotMux integration tests
         run: node --test integrations/botmux/integration.test.mjs
