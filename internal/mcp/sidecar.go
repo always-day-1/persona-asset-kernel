@@ -21,7 +21,7 @@ var SidecarL1Tools = []string{
 	"list_assets",
 }
 
-const sidecarInitializeInstructions = "Asset Kernel Lightweight Sidecar rules: use only list_assets and l2_worker_run with registered asset_ref handles. Consolidate all sub-questions for an asset into 1-2 l2_worker_run calls (hard session budget enforced). Never include host absolute paths, URLs, hostnames, emails, or credentials in arguments or answers."
+const sidecarInitializeInstructions = "Asset Kernel Lightweight Sidecar rules: use only list_assets and l2_worker_run with registered asset_ref handles. Consolidate all sub-questions for an asset into 1-2 l2_worker_run calls (hard session budget enforced). Never include host absolute paths, leading-slash paths (write repo-relative paths such as internal/x.go), URLs, hostnames, emails, or credentials in arguments or answers."
 
 // SidecarWorkerRequest is passed from the L1 Sidecar MCP surface to the L2 worker backend.
 type SidecarWorkerRequest struct {

@@ -37,7 +37,7 @@ The plugin also hides its own `config.json` and every socket beside `l1.sock` (s
 
 `mcp.mjs` run as a command is the stdio bridge. It checks the socket owner and mode `0600`, verifies `serverInfo.name` and the exact 2-tool allowlist (`['l2_worker_run', 'list_assets']`) before serving, skips blank lines, honours backpressure, validates `asset_ref` and `mode` (`research` | `doc` | `code`), and preflights every `tools/call` with the same path/host/credential rules as the Go server (CJK-adjacent absolute paths included) plus the configured domains and secrets. When the kernel restarts or closes an idle session, in-flight requests fail with `KERNEL_CONNECTION_LOST`, the bridge reconnects and replays the client's `initialize`; if the kernel stays away it exits `69`.
 
-Default call timeout is 660 s, above the kernel's 600 s pool limit. Raise `call_timeout_seconds` when long-running `worktree_agent` sessions are enabled.
+Default call timeout is 1200 s, above the kernel's default 900 s `code` session limit plus synthesis and redaction rewrites. Raise `call_timeout_seconds` when `sidecar.mode_timeout_seconds` sets longer sessions.
 
 ## BotMux PR #5143 compatibility & conflict preflight
 

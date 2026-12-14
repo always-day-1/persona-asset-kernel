@@ -1,7 +1,7 @@
 {
   "socket": "/run/asset-kernel/private/l1.sock",
   "bwrap": "/usr/bin/bwrap",
-  "call_timeout_seconds": 660,
+  "call_timeout_seconds": 1200,
   "enforce_levels": ["L4"],
   "controlled_paths": [
     "/srv/controlled/repos",

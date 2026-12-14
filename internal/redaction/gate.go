@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -44,14 +45,18 @@ type Violation struct {
 	Category  string `json:"category"`
 	FieldPath string `json:"field_path"`
 	Hint      string `json:"hint"`
+	// Occurrences counts the matches of a pattern rule inside the field; 0
+	// for whole-field rules such as source or document overlap.
+	Occurrences int `json:"occurrences,omitempty"`
 }
 
 // RewriteFeedbackItem is the sanitized field-level instruction returned to L2.
 type RewriteFeedbackItem struct {
-	FieldPath string `json:"field_path"`
-	RuleID    string `json:"rule_id"`
-	Category  string `json:"category"`
-	Hint      string `json:"hint"`
+	FieldPath   string `json:"field_path"`
+	RuleID      string `json:"rule_id"`
+	Category    string `json:"category"`
+	Hint        string `json:"hint"`
+	Occurrences int    `json:"occurrences,omitempty"`
 }
 
 // Verdict is the deterministic result of inspecting one L2->L1 payload.
@@ -73,13 +78,88 @@ func (v Verdict) RewriteFeedback() []RewriteFeedbackItem {
 		}
 		seen[key] = true
 		out = append(out, RewriteFeedbackItem{
-			FieldPath: item.FieldPath,
-			RuleID:    item.RuleID,
-			Category:  item.Category,
-			Hint:      item.Hint,
+			FieldPath:   item.FieldPath,
+			RuleID:      item.RuleID,
+			Category:    item.Category,
+			Hint:        item.Hint,
+			Occurrences: item.Occurrences,
 		})
 	}
 	return out
+}
+
+// CategoryBrief groups rewrite feedback of one rule category: the rules hit,
+// the offending field paths and names, and the remediation for the category.
+// It carries rule metadata only, never the offending text.
+type CategoryBrief struct {
+	Category   string   `json:"category"`
+	Rules      []string `json:"rules"`
+	FieldPaths []string `json:"field_paths"`
+	FieldNames []string `json:"field_names"`
+	Guidance   string   `json:"guidance"`
+}
+
+// categoryGuidance is the remediation a rewriter applies per rule category.
+var categoryGuidance = map[string]string{
+	"plan_a_boundary": "Host or sandbox absolute paths, URLs or Git remotes matched. Keep only repository-relative paths that never start with '/' " +
+		"(for example internal/pkg/file.go), symbol names and a mechanism summary; write routes as plain names such as 'api route', " +
+		"and replace slash-joined prose words with '、' or spaces.",
+	"raw_source": "Code blocks, diff hunks, code statements or verbatim protected source matched. Replace each with the relative path, " +
+		"symbol name (Type.Method rather than a signature), line range and a one-sentence behavior summary; never quote statements, " +
+		"assignments, signatures or raw output fields.",
+	"doc_body": "Verbatim protected document wording matched. Paraphrase into metrics, decisions and assertions in new words; " +
+		"do not copy sentences or table rows.",
+	"network_identifier": "IPv4 addresses or internal, controlled or document hostnames matched. Refer to the service by its logical role " +
+		"(for example 'the model gateway' or 'the document provider').",
+	"pii_or_identity": "Email addresses matched. Refer to teams or roles generically.",
+	"credential":      "Credential or token material matched. Delete it entirely and state only that a credential is required.",
+	"raw_identifier":  "Long raw identifiers, host paths or document IDs matched. Describe them generically or use the registered asset_ref handle.",
+	"format":          "The payload is not valid JSON. Return exactly one valid JSON object.",
+}
+
+// BriefByCategory groups rewrite feedback by rule category in a stable order
+// so a rewriter applies one targeted remediation per category.
+func BriefByCategory(items []RewriteFeedbackItem) []CategoryBrief {
+	byCategory := map[string]*CategoryBrief{}
+	var order []string
+	for _, item := range items {
+		brief := byCategory[item.Category]
+		if brief == nil {
+			guidance := categoryGuidance[item.Category]
+			if guidance == "" {
+				guidance = "Rewrite the listed fields in plain prose without the matched content."
+			}
+			brief = &CategoryBrief{Category: item.Category, Guidance: guidance}
+			byCategory[item.Category] = brief
+			order = append(order, item.Category)
+		}
+		if !slices.Contains(brief.Rules, item.RuleID) {
+			brief.Rules = append(brief.Rules, item.RuleID)
+		}
+		if !slices.Contains(brief.FieldPaths, item.FieldPath) {
+			brief.FieldPaths = append(brief.FieldPaths, item.FieldPath)
+		}
+		if name := fieldName(item.FieldPath); !slices.Contains(brief.FieldNames, name) {
+			brief.FieldNames = append(brief.FieldNames, name)
+		}
+	}
+	sort.Strings(order)
+	out := make([]CategoryBrief, 0, len(order))
+	for _, category := range order {
+		out = append(out, *byCategory[category])
+	}
+	return out
+}
+
+// fieldName returns the last key of a JSON field path, without indexes.
+func fieldName(path string) string {
+	if i := strings.LastIndexByte(path, '.'); i >= 0 {
+		path = path[i+1:]
+	}
+	if i := strings.IndexByte(path, '['); i > 0 {
+		path = path[:i]
+	}
+	return path
 }
 
 // AuditSummary returns a sanitized metadata summary safe for audit logs.
@@ -375,13 +455,26 @@ func (g *Gate) indexDocParagraph(para string) {
 // while NOT falsely flagging CJK prose immediately glued to "/ascii/" terms
 // (such as "策略/capture/fail" or "汉字/ascii/词汇").
 func HasHostAbsolutePath(s string) bool {
-	if knownRootPathRX.MatchString(s) {
-		return true
+	return hostAbsolutePathCount(s) > 0
+}
+
+// hostAbsolutePathCount counts the distinct host or sandbox absolute paths
+// in s by their starting offset.
+func hostAbsolutePathCount(s string) int {
+	starts := map[int]bool{}
+	for _, loc := range knownRootPathRX.FindAllStringIndex(s, -1) {
+		start := loc[0]
+		if c := s[start]; c != '/' && c != '~' && c != '\\' && !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z') {
+			_, size := utf8.DecodeRuneInString(s[start:])
+			start += size
+		}
+		starts[start] = true
 	}
 	for _, loc := range genericAbsSlashRX.FindAllStringIndex(s, -1) {
 		start := loc[0]
 		if start == 0 {
-			return true
+			starts[start] = true
+			continue
 		}
 		// Inspect the rune immediately before '/'.
 		var prev rune
@@ -393,10 +486,54 @@ func HasHostAbsolutePath(s string) bool {
 		if isASCIIPathWord(prev) || unicode.Is(unicode.Han, prev) {
 			continue
 		}
+		// A bracketed route segment inside a relative path, as in
+		// app/(auth)/login/page.tsx or app/[id]/edit/page.tsx, continues it.
+		if bracketSegmentContinues(s, start) {
+			continue
+		}
 		// Preceded by whitespace, quotes, brackets, colons (ASCII or CJK punctuation like ：「（), etc.
-		return true
+		starts[start] = true
+	}
+	return len(starts)
+}
+
+// bracketSegmentContinues reports whether the '/' at slash follows a
+// (group), [param] or {param} segment that is itself glued to a preceding
+// relative path segment, so the slash continues that path.
+func bracketSegmentContinues(s string, slash int) bool {
+	for slash > 0 {
+		closer := s[slash-1]
+		var opener byte
+		switch closer {
+		case ')':
+			opener = '('
+		case ']':
+			opener = '['
+		case '}':
+			opener = '{'
+		default:
+			return false
+		}
+		open := strings.LastIndexByte(s[:slash-1], opener)
+		if open < 2 || strings.ContainsAny(s[open+1:slash-1], " \t\r\n/()[]{}") || s[open-1] != '/' {
+			return false
+		}
+		prev := s[open-2]
+		if isASCIIPathWord(rune(prev)) {
+			return true
+		}
+		// Chained bracket segments: app/(group)/[id]/edit/page.tsx.
+		slash = open - 1
 	}
 	return false
+}
+
+// HasLeadingSlashPath reports whether s holds a leading-slash Unix path
+// segment such as /internal/pkg/ under the legacy Plan A wire rule, which
+// also counts slash-joined terms glued to CJK prose. L1 tool arguments are
+// held to it so they never trip unmodified wire auditors.
+func HasLeadingSlashPath(s string) bool {
+	return legacyAbsPathRX.MatchString(s)
 }
 
 func isASCIIPathWord(r rune) bool {
@@ -506,19 +643,24 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 
 	var violations []Violation
 	seen := map[string]bool{}
-	add := func(fieldPath, ruleID, category, hint string) {
+	add := func(fieldPath, ruleID, category, hint string, occurrences ...int) {
 		key := fieldPath + "\x00" + ruleID
 		if seen[key] {
 			return
 		}
 		seen[key] = true
-		violations = append(violations, Violation{
+		item := Violation{
 			RuleID:    ruleID,
 			Category:  category,
 			FieldPath: fieldPath,
 			Hint:      hint,
-		})
+		}
+		if len(occurrences) > 0 {
+			item.Occurrences = occurrences[0]
+		}
+		violations = append(violations, item)
 	}
+	count := func(rx *regexp.Regexp, s string) int { return len(rx.FindAllStringIndex(s, -1)) }
 
 	// 1. Forbidden raw keys.
 	for _, kp := range badKeys {
@@ -540,38 +682,38 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 
 		if fencedCodeRX.MatchString(s) {
 			add(fp, "FENCED_CODE_BLOCK_DENIED", "raw_source",
-				"Remove markdown fenced code blocks (``` or ~~~) in this field; describe behavior in plain prose.")
+				"Remove markdown fenced code blocks (``` or ~~~) in this field; describe behavior in plain prose.", count(fencedCodeRX, s))
 		}
 		if diffHunkRX.MatchString(s) {
 			add(fp, "DIFF_HUNK_DENIED", "raw_source",
-				"Remove unified diff headers and hunks in this field; summarize changed relative paths and behavior only.")
+				"Remove unified diff headers and hunks in this field; summarize changed relative paths and behavior only.", count(diffHunkRX, s))
 		}
 		if inlineCodeStmtRX.MatchString(s) {
 			add(fp, "INLINE_CODE_EXCERPT_DENIED", "raw_source",
-				"Remove raw code statements (const/let/var assignments, func/function/def signatures, import/package declarations, return calls, or arrow blocks) in this field; cite relative path, symbol name, line range, and plain prose summary only.")
+				"Remove raw code statements (const/let/var assignments, func/function/def signatures, import/package declarations, return calls, or arrow blocks) in this field; cite relative path, symbol name, line range, and plain prose summary only.", count(inlineCodeStmtRX, s))
 		}
 		if HasHostAbsolutePath(s) {
 			add(fp, "HOST_ABS_PATH_DENIED", "plan_a_boundary",
-				"Remove host or sandbox absolute paths (/work/..., /data00/..., /home/..., ~/..., C:\\...) in this field; use repo-relative paths without leading slash.")
+				"Remove host or sandbox absolute paths (/work/..., /data00/..., /home/..., ~/..., C:\\...) in this field; use repo-relative paths without leading slash.", hostAbsolutePathCount(s))
 		} else if g.strictLegacySlash && legacyAbsPathRX.MatchString(s) {
 			add(fp, "PLAN_A_ABS_PATH_DENIED", "plan_a_boundary",
-				"Rewrite slash-joined terms (such as CJK/ascii/word) using '、' or spaces instead of '/', and remove any leading-slash paths in this field.")
+				"Rewrite slash-joined terms (such as CJK/ascii/word) using '、' or spaces instead of '/', and remove any leading-slash paths in this field.", count(legacyAbsPathRX, s))
 		}
 		if urlSchemeRX.MatchString(s) {
 			add(fp, "URL_SCHEME_DENIED", "plan_a_boundary",
-				"Remove all URLs (http://, https://, file://, ssh://, git://) in this field.")
+				"Remove all URLs (http://, https://, file://, ssh://, git://) in this field.", count(urlSchemeRX, s))
 		}
 		if scpGitRX.MatchString(s) {
 			add(fp, "SCP_GIT_REMOTE_DENIED", "plan_a_boundary",
-				"Remove SCP-style Git remotes in this field.")
+				"Remove SCP-style Git remotes in this field.", count(scpGitRX, s))
 		}
 		if ipv4RX.MatchString(s) {
 			add(fp, "IPV4_ADDRESS_DENIED", "network_identifier",
-				"Remove all IPv4 addresses in this field; refer to services by logical role only.")
+				"Remove all IPv4 addresses in this field; refer to services by logical role only.", count(ipv4RX, s))
 		}
 		if emailRX.MatchString(s) {
 			add(fp, "EMAIL_ADDRESS_DENIED", "pii_or_identity",
-				"Remove all email addresses in this field; refer to teams or roles generically.")
+				"Remove all email addresses in this field; refer to teams or roles generically.", count(emailRX, s))
 		}
 		if genericHostRX.MatchString(s) || slices.ContainsFunc(g.hostPatterns, func(rx *regexp.Regexp) bool { return rx.MatchString(s) }) {
 			add(fp, "INTERNAL_DOMAIN_DENIED", "network_identifier",
@@ -585,7 +727,7 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 		}
 		if longRawIDRX.MatchString(s) {
 			add(fp, "RAW_LONG_IDENTIFIER_DENIED", "raw_identifier",
-				"Remove raw LogIDs or long 40+ hex strings in this field; describe generically.")
+				"Remove raw LogIDs or long 40+ hex strings in this field; describe generically.", count(longRawIDRX, s))
 		}
 		for _, fid := range g.forbiddenIDs {
 			if strings.Contains(lower, fid) {

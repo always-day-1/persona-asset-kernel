@@ -290,6 +290,7 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp
 					"published":      publish,
 					"timed_out":      timedOut,
 				}
+				addCodeReceipt(synthCtx, harvestRes, resp.AgentTestRuns)
 				if synth, ok := w.defaultEx.synthesizeFromTrajectory(ctx, req, resp, synthCtx); ok {
 					parsedPayload = synth
 					synthesized = true
@@ -326,6 +327,7 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp
 				"published":       publish,
 				"executor":        "worktree_agent",
 			}
+			addCodeReceipt(deterministicMeta, harvestRes, resp.AgentTestRuns)
 			if out.Agent != nil {
 				deterministicMeta["agent_turns"] = out.Agent.Turns
 				deterministicMeta["model_requests"] = out.Agent.ModelRequests
@@ -359,6 +361,7 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp
 				"isolated_copy":   false,
 				"published":       true,
 			}
+			addCodeReceipt(deterministicMeta, harvestRes, nil)
 			if out.Executor != "" {
 				deterministicMeta["executor"] = out.Executor
 			}
@@ -367,8 +370,9 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp
 		return mcp.SidecarWorkerResult{}, errors.New("UNSUPPORTED_MODE")
 	}
 
-	candidate := normalizeCandidate(out.Payload, req, deterministicMeta)
 	gate := w.buildGate(sourceFiles, docParagraphs, req)
+	deterministicMeta = sanitizeReceipt(gate, deterministicMeta)
+	candidate := normalizeCandidate(out.Payload, req, deterministicMeta)
 
 	maxRetries := w.cfg.Sidecar.MaxRedactionRetries
 	if maxRetries <= 0 {
@@ -408,6 +412,73 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp
 		"rewrites": outcome.Rewrites,
 	}
 	return mcp.SidecarWorkerResult{Payload: outcome.Payload}, nil
+}
+
+// addCodeReceipt attaches the machine-readable evidence of a code session to
+// meta: the content-free diff_stat, the scratch and binary artifacts stripped
+// from the delta, and the receipt of the last test or build command.
+func addCodeReceipt(meta map[string]any, harvest repokernel.HarvestScopeResult, runs []llm.TestRunSummary) {
+	if harvest.DiffStat != nil {
+		meta["diff_stat"] = harvest.DiffStat
+	}
+	if len(harvest.StrippedArtifacts) > 0 {
+		meta["stripped_artifacts"] = harvest.StrippedArtifacts
+	}
+	if len(runs) > 0 {
+		meta["test_run_summary"] = runs[len(runs)-1]
+		meta["test_runs_observed"] = len(runs)
+	}
+}
+
+// sanitizeReceipt replaces receipt strings the outbound gate refuses, such as
+// a file name holding a long raw identifier. Rewrites cannot change
+// deterministic receipts, so a refused leaf would otherwise always fail closed.
+func sanitizeReceipt(gate *redaction.Gate, meta map[string]any) map[string]any {
+	if gate == nil || meta == nil {
+		return meta
+	}
+	verdict := gate.InspectJSON(map[string]any{"verification": meta})
+	refused := map[string]bool{}
+	for _, v := range verdict.Violations {
+		if strings.HasPrefix(v.FieldPath, "verification.") {
+			refused[strings.TrimPrefix(v.FieldPath, "verification.")] = true
+		}
+	}
+	if len(refused) == 0 {
+		return meta
+	}
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		return meta
+	}
+	var generic map[string]any
+	if json.Unmarshal(raw, &generic) != nil {
+		return meta
+	}
+	var walk func(value any, path string) any
+	walk = func(value any, path string) any {
+		switch typed := value.(type) {
+		case string:
+			if refused[path] {
+				return "redacted"
+			}
+		case map[string]any:
+			for key, child := range typed {
+				childPath := key
+				if path != "" {
+					childPath = path + "." + key
+				}
+				typed[key] = walk(child, childPath)
+			}
+		case []any:
+			for i, child := range typed {
+				typed[i] = walk(child, fmt.Sprintf("%s[%d]", path, i))
+			}
+		}
+		return value
+	}
+	walk(generic, "")
+	return generic
 }
 
 func buildDocGateMeta(commitRes dockernel.WorkspaceCommitResult, out SessionOutput) map[string]any {
@@ -662,6 +733,9 @@ func (w *Worker) rewriteBlockedPayload(ctx context.Context, pool string, rw reda
 		"ZERO URLs, ZERO internal hostnames, ZERO IPv4, ZERO emails, ZERO credentials, ZERO long raw hex IDs. " +
 		"For PLAN_A_ABS_PATH_DENIED on slash-joined words (such as mixed CJK/ASCII terms like wordA/wordB/wordC) or leading-slash route prefixes (such as '/@fs/' or '/api/'), " +
 		"replace '/' between words with '、' or spaces and write route names without leading or trailing slashes (e.g. '@fs route', 'api route'), keeping '/' ONLY inside clean repo-relative file paths."
+	system += " TARGETED RULE BRIEF: rule_category_brief groups the violations by rule category with the exact field paths and a remediation for that category. " +
+		"Apply each category's remediation to exactly its listed fields, remove every reported occurrence (occurrences counts the matches inside a field, so fix all of them, not only the first), " +
+		"and leave unlisted fields unchanged. Never reintroduce removed content elsewhere."
 	if rw.Round > 1 {
 		system += " RETRY ESCALATION: Your previous rewrite attempt STILL triggered the listed violation(s). " +
 			"For every listed field_path, aggressively shorten and replace the field value with a single concise plain-language sentence " +
@@ -671,6 +745,7 @@ func (w *Worker) rewriteBlockedPayload(ctx context.Context, pool string, rw reda
 	userBytes, err := json.Marshal(map[string]any{
 		"rewrite_round":       rw.Round,
 		"max_tokens":          rw.MaxTokens,
+		"rule_category_brief": redaction.BriefByCategory(rw.Feedback),
 		"violations_to_fix":   rw.Feedback,
 		"previous_draft_json": rw.Draft,
 	})
@@ -834,6 +909,19 @@ func (e *defaultSessionExecutor) effectiveModeMaxTurns(poolName string, modeCap 
 	return turns
 }
 
+// sessionTimeout returns the configured per-mode session limit, or 0 to keep
+// the pool's agent_timeout_seconds.
+func (e *defaultSessionExecutor) sessionTimeout(req mcp.SidecarWorkerRequest) int {
+	if e.cfg == nil {
+		return 0
+	}
+	pool := strings.TrimSpace(req.Pool)
+	if pool == "" {
+		pool = e.cfg.InnerLLM.DefaultPool
+	}
+	return e.cfg.SidecarSessionTimeout(req.Mode, pool)
+}
+
 func (e *defaultSessionExecutor) synthesisMaxTokens(poolName string) int {
 	maxTok := e.poolMaxTokens(poolName)
 	if maxTok > 0 {
@@ -985,9 +1073,10 @@ func (e *defaultSessionExecutor) executeResearchAgent(ctx context.Context, req m
 		MaxTokens:    e.poolMaxTokens(req.Pool),
 		TraceTag:     fmt.Sprintf("sidecar-research-%s", req.AssetRef),
 		Agent: &llm.AgentSpec{
-			Launch:   e.repo.ReadOnlyAgentLauncher(req.TargetPath, ""),
-			ReadOnly: true,
-			MaxTurns: maxTurns,
+			Launch:                e.repo.ReadOnlyAgentLauncher(req.TargetPath, ""),
+			ReadOnly:              true,
+			MaxTurns:              maxTurns,
+			SessionTimeoutSeconds: e.sessionTimeout(req),
 		},
 	})
 	if isPolicyDenied(err) {
@@ -1069,10 +1158,11 @@ func (e *defaultSessionExecutor) runDocAgentInWorkspace(
 		MaxTokens:    e.poolMaxTokens(req.Pool),
 		TraceTag:     fmt.Sprintf("sidecar-doc-%s", req.AssetRef),
 		Agent: &llm.AgentSpec{
-			Launch:      e.repo.AgentLauncher(docWorkDir, ""),
-			ReadOnly:    false,
-			MaxTurns:    maxTurns,
-			ExtraMounts: roMounts,
+			Launch:                e.repo.AgentLauncher(docWorkDir, ""),
+			ReadOnly:              false,
+			MaxTurns:              maxTurns,
+			SessionTimeoutSeconds: e.sessionTimeout(req),
+			ExtraMounts:           roMounts,
 		},
 	})
 	if err != nil {
@@ -1110,12 +1200,16 @@ func (e *defaultSessionExecutor) runCodeAgentInCopy(ctx context.Context, req mcp
 	if e.repo != nil && e.repo.HasBrowserConfigured() {
 		browserNote = " A read-only headless browser is mounted inside the sandbox with the CHROME environment variable already set; run browser tests directly without installing browsers."
 	}
+	if e.repo != nil && e.repo.HasRustConfigured() {
+		browserNote += " A read-only Rust toolchain is on PATH (cargo, rustc) with an offline read-only crate registry; CARGO_HOME and the build target directory are sandbox-temporary, so run cargo build and cargo test with --offline directly."
+	}
 
 	system := fmt.Sprintf(
 		"You are an isolated L2 software engineering worker operating inside a bwrap sandbox on an isolated working copy at the current working directory. "+
 			"Implement the requested changes strictly within allowed_paths (if specified). NEVER run npm install or create dependency directories (such as node_modules); out-of-scope edits and dependency byproducts are automatically stripped.%s "+
 			"EFFICIENCY AND CONVERGENCE BUDGET (CRITICAL): Hard cap %d turns; aim to finish in 12 to %d turns. Batch independent Read/Grep calls in parallel. "+
 			"Explore all relevant implementation and test files first, apply clean minimal fixes covering every requested edge condition and caller entry point, add thorough deterministic regression tests, and run both targeted tests and any repository-level full or end-to-end test scripts available offline via Bash until ALL tests pass with exit code 0 and 0 skips (report exact commands and pass, fail, and skip counts). "+
+			"Delete any scratch probe files you created (for example zz_scratch* or .tmp_* files) and never leave compiled binaries in the working copy; new ones are stripped and never delivered. "+
 			"As soon as tests pass with 0 failures and 0 skips, STOP editing immediately and emit your final JSON response. "+
 			"Your final response MUST be ONLY one valid JSON object (no markdown fences) with fields: "+
 			"status (OK, PARTIAL, or FAILED), summary, findings (array of {path, lines, symbol, claim, verified}), changes ({modified_files, symbols_changed, behavior_summary}), test_results, recommendations, gaps. "+
@@ -1132,9 +1226,10 @@ func (e *defaultSessionExecutor) runCodeAgentInCopy(ctx context.Context, req mcp
 		MaxTokens:    e.poolMaxTokens(req.Pool),
 		TraceTag:     fmt.Sprintf("sidecar-code-%s", req.AssetRef),
 		Agent: &llm.AgentSpec{
-			Launch:   e.repo.AgentLauncher(workCopy, ""),
-			ReadOnly: false,
-			MaxTurns: maxTurns,
+			Launch:                e.repo.AgentLauncher(workCopy, ""),
+			ReadOnly:              false,
+			MaxTurns:              maxTurns,
+			SessionTimeoutSeconds: e.sessionTimeout(req),
 		},
 	})
 	if err != nil {

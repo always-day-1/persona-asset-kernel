@@ -54,10 +54,10 @@ flowchart TB
 
 | 组件 | 包路径 | 职责与硬不变量 |
 |---|---|---|
-| **Sidecar MCP 服务** | `internal/mcp/server.go`, `sidecar.go`, `schema.go` | 仅注册 `list_assets` 与 `l2_worker_run`；传输层绑定 `L1`/`L2` 权限并拒绝 `caller_tier` 参数；按会话强制执行 `max_worker_calls`；入参预检拒绝原始路径/域名/凭据/原始键（`worktree`/`doc_id`/`target_path`/`repo_path`）；出站双重兜底（`OutboundRedactionGate` + `leaksToL1`） |
+| **Sidecar MCP 服务** | `internal/mcp/server.go`, `sidecar.go`, `schema.go` | 仅注册 `list_assets` 与 `l2_worker_run`；传输层绑定 `L1`/`L2` 权限并拒绝 `caller_tier` 参数；按会话强制执行 `max_worker_calls`；入参预检拒绝原始路径/域名/凭据/原始键（`worktree`/`doc_id`/`target_path`/`repo_path`），`l2_worker_run` 任一入参含前导 `/` 路径时返回可恢复的 `PLAN_A_ABS_PATH_DENIED`（`reason=LEADING_SLASH_PATH`，`field` 指明入参，不回显原值；`mcp-bridge` 本地同口径预检）；出站双重兜底（`OutboundRedactionGate` + `leaksToL1`） |
 | **L1 Socket 桥接** | `internal/mcp/bridge.go` | 校验 `l1.sock` 为当前用户/root 所有的非符号链接 `0600` Socket 且祖先目录不可组/全局写；握手锁死 `serverInfo.name` 与精确 2 工具列表；本地拦截非法工具、`asset_ref`、`mode` 与加盐摘要策略命中；守护断连自动重连并重放 `initialize`，彻底不可达以退出码 `69` fail-closed |
-| **L2 Worker 编排** | `internal/sidecar/worker.go` | 按 `mode` 分派：`research`（只读采样源码指纹）、`doc`（导出工作区快照 -> 执行 -> 宿主机提交门禁）、`code`（执行 -> 宿主机 `HarvestWorktreeInPlace` 裁剪）；统一经 `OutboundRedactionGate.EnforceWithRewrite` 验收并保留权威 `verification` 字段不被重写篡改 |
-| **Repo 沙箱与收割** | `internal/repokernel/agent.go`, `harvest.go`, `worktree.go`, `scope.go`, `runtime.go` | `AgentLauncher` 通过 `bwrap --unshare-all --cap-drop ALL --new-session` 与 `prlimit` 隔离工作副本；`harvestAgent` / `HarvestWorktreeInPlace` 强制执行 `repo_allowed_paths` 还原越界修改、清理越界未跟踪文件与符号链接，并自动剥离 `node_modules`/`.pnpm-store`/`__pycache__` 等依赖目录 |
+| **L2 Worker 编排** | `internal/sidecar/worker.go` | 按 `mode` 分派：`research`（只读采样源码指纹）、`doc`（导出工作区快照 -> 执行 -> 宿主机提交门禁）、`code`（执行 -> 宿主机 `HarvestWorktreeInPlace` 裁剪）；统一经 `OutboundRedactionGate.EnforceWithRewrite` 验收并保留权威 `verification` 字段不被重写篡改；重写器收到按规则类别分组的 `rule_category_brief`（命中规则、字段路径与字段名、该类整改指引、每字段命中次数 `occurrences`，不含原文）；`verification` 中被门禁拒绝的回执叶子先替换为 `redacted`，避免确定性回执导致必然 fail-closed |
+| **Repo 沙箱与收割** | `internal/repokernel/agent.go`, `harvest.go`, `worktree.go`, `scope.go`, `runtime.go` | `AgentLauncher` 通过 `bwrap --unshare-all --cap-drop ALL --new-session` 与 `prlimit` 隔离工作副本；`harvestAgent` / `HarvestWorktreeInPlace` 强制执行 `repo_allowed_paths` 还原越界修改、清理越界未跟踪文件与符号链接，并自动剥离 `node_modules`/`.pnpm-store`/`__pycache__` 等依赖目录；新增的 ELF 编译产物（文件头 `\x7fELF`）与 `zz_scratch*`、`.tmp_*` 探测文件一律剥离并列入 `stripped_artifacts`，基线已有文件照常比对；按 `gates.rust_toolchain`/`rustup_home`/`cargo_home` 只读挂载 Rust 工具链与离线 registry（凭据与配置不入沙箱） |
 | **Doc 受控引擎** | `internal/dockernel/sidecar_bridge.go`, `operation.go`, `readback.go`, `skeleton.go` | `ExportWorkspace` / `CommitWorkspaceUpdates` 复用 `Kernel.Patch`：校验 `expected_revision` 乐观锁、拒绝修改保护节（含祖先/子孙越界）、写入前持久化操作日志、写后权威回读验证保护节哈希严格未变且无重复标题，并执行 `doc-craft` 门禁（首屏结论、标题 ≤3 级、表格 ≤12×6、零画板/外链、图卡数量达标） |
 | **出站脱敏门禁** | `internal/redaction/gate.go` | 检测围栏代码块、diff hunk、代码语法特征、宿主机绝对路径（中英文斜杠安全，放行 `策略/capture/fail` 等业务斜杠）、URL/邮箱/IPv4/凭据/长十六进制 ID、源码与文档逐字摘录（窗口/滑动匹配）及防偷渡规则；违规给出精确 JSON `field_path` 与 `rule_id`，以 `8192` token 预算触发 L2 自愈重写（默认最多 `2` 轮），耗尽仍违规直接返回 `OUTBOUND_REDACTION_BLOCKED` |
 
@@ -70,7 +70,7 @@ flowchart TB
 | `list_assets` | 全部已注册资产 | 只读；自动脱敏文档标题数字/路径/链接 | `assets[]`, `max_worker_calls` |
 | `l2_worker_run` (`research`) | `repo`（含只读仓） | 路由 `mode_pools.research` 或 `default_pool`；`pool` 覆写受 `mode_allowed_pools.research` 约束 | `findings[]`, `redaction_gate` |
 | `l2_worker_run` (`doc`) | `doc`（`controlled_docs` 内） | 路由 `mode_pools.doc` 或 `doc_pool`；脱敏拦截时按 `mode_fallback_pools.doc` 换池重跑 1 次 | `verification.doc_gate`（`passed`, `revision`, `protected_intact`, `readback_ok`, `craft_passed`, `card_count`） |
-| `l2_worker_run` (`code`) | 可写 `repo`（排除 `read_only_refs`） | 路由 `mode_pools.code` 或 `default_pool`；`mode_allowed_pools.code` 锁定可选池；注入 `repo_allowed_paths` | `verification`（`modified_files`, `reverted_count`, `stripped_count`, `harvest_applied`） |
+| `l2_worker_run` (`code`) | 可写 `repo`（排除 `read_only_refs`） | 路由 `mode_pools.code` 或 `default_pool`；`mode_allowed_pools.code` 锁定可选池；注入 `repo_allowed_paths` | `verification`（`modified_files`, `reverted_count`, `stripped_count`, `harvest_applied`, `diff_stat`, `test_run_summary`, `stripped_artifacts`） |
 
 ### 外部配置结构（`config.yaml`）
 
@@ -82,7 +82,9 @@ flowchart TB
 - `sidecar`：`max_worker_calls`（默认 `5`，上限 `20`）、`max_redaction_retries`（默认 `2`，上限 `3`）、`rewrite_max_tokens`（默认 `8192`）、`default_pool`、`doc_pool`、`mode_pools`、`allowed_pools`、`mode_allowed_pools`、`mode_fallback_pools`、`repo_allowed_paths`、`dependency_byproduct_dirs`。
   - `mode_allowed_pools[mode]` 非空时是该模式覆写的唯一依据：全局 `allowed_pools` 不再放行其他池，且必须包含该模式默认池（`mode_pools` → `doc_pool` → `default_pool`），越权返回 `INNER_LLM_POOL_DENIED`；未配置的模式沿用旧逻辑。
   - `mode_fallback_pools[mode]` 仅在 `OUTBOUND_REDACTION_BLOCKED`（字段级重写后仍 fail-closed）且回退池不同于当前池时触发，整单在回退池重跑 1 次并再过同一 `OutboundRedactionGate`；不额外扣 `max_worker_calls`，结果以 `pool_routing`（`pool`、`fallback_from_pool`）与 `verification.pool` 留痕，宿主 stderr 写一行 `sidecar_pool_fallback` 审计事件。回退池须在 `mode_allowed_pools[mode]` 内。重跑基于资产当前状态：`doc` 首轮提交已落盘，`code` 首轮已发布的改动保留在目标工作树。
-- `gates`：供 `bwrap` 沙箱与 `harvestAgent` 复用的受信任工具路径（`tool_paths`）、离线缓存（`modcache_dir`、`go_toolchains`）与 `byproduct_globs`。
+  - `mode_timeout_seconds[mode]`（60–3600 秒）替换该模式单次会话的池级 `agent_timeout_seconds`；`code` 未配置时取 `max(池级值, 900)`，`research`/`doc` 未配置时沿用池级值。
+  - `code` 回执固定附带机器生成、不含源码正文的 `diff_stat`（文件级增删行数，二进制只标 `binary`）与 `test_run_summary`（从会话完整工具结果解析最后一次测试/构建命令：`category`、`status`、`exit_code`、`passed`/`failed`/`skipped`，不含命令原文），会话超时截断时同样保留并供轨迹合成使用。
+- `gates`：供 `bwrap` 沙箱与 `harvestAgent` 复用的受信任工具路径（`tool_paths`）、离线缓存（`modcache_dir`、`go_toolchains`）、可选 Rust 工具链（`rust_toolchain` 或 `rustup_home` 的默认工具链挂在 `/rust/toolchain` 并加入 `PATH`；`cargo_home` 仅只读挂 `registry`、`git` 缓存；`CARGO_HOME`、`CARGO_TARGET_DIR` 落在沙箱 tmpfs，保持 `--unshare-all` 断网）与 `byproduct_globs`。
 
 ## 双宿主集成（对宿主本体零改动）
 
@@ -107,7 +109,7 @@ sequenceDiagram
 
 *图 2：Persona 与 BotMux 复用同一常驻 `l1.sock` 协议面，宿主本体无需改动代码。*
 
-- **Persona 扩展**：[persona-extension.json](persona-extension.json)（`0.3.4`）直接声明 `persona-asset-kernel mcp-bridge --socket-env ASSET_KERNEL_L1_SOCKET` 与 `allow: ["list_assets", "l2_worker_run"]`，通过 [prompts/instructions.md](prompts/instructions.md) 与 [skills/asset-kernel/SKILL.md](skills/asset-kernel/SKILL.md) 约束调用习惯。
+- **Persona 扩展**：[persona-extension.json](persona-extension.json)（`0.3.5`）直接声明 `persona-asset-kernel mcp-bridge --socket-env ASSET_KERNEL_L1_SOCKET` 与 `allow: ["list_assets", "l2_worker_run"]`，通过 [prompts/instructions.md](prompts/instructions.md) 与 [skills/asset-kernel/SKILL.md](skills/asset-kernel/SKILL.md) 约束调用习惯。
 - **BotMux 插件**：[integrations/botmux/index.mjs](integrations/botmux/index.mjs) 在 `beforeAgentSpawn` 中为 `claude-code`、`codex`、`antigravity`、`pi` 构造 `bwrap --dev-bind / / --unshare-pid --proc /proc --die-with-parent` 精确遮罩（隐藏受控路径、受控凭据、受控环境变量、插件配置与 `l2.sock`，仅挂载 `l1.sock`），并保留全部 BotMux PR #5143 护栏（`PROTECTED_BOTMUX_ENV_KEYS`、内容寻址快照校验与宿主冲突 fail-closed 自检）。
 
 ## 统计口径与复核边界

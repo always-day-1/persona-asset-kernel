@@ -20,6 +20,11 @@ type HarvestScopeResult struct {
 	RevertedCount      int      `json:"reverted_count"`
 	StrippedCount      int      `json:"stripped_count"`
 	AllowedPaths       []string `json:"allowed_paths,omitempty"`
+	// StrippedArtifacts lists new compiled executables and scratch probe
+	// files removed from the delta.
+	StrippedArtifacts []string `json:"stripped_artifacts,omitempty"`
+	// DiffStat summarises the harvested delta per file as line counts only.
+	DiffStat *DiffStat `json:"diff_stat,omitempty"`
 }
 
 // SnapshotWorktree captures a read-only baseline snapshot of a controlled git
@@ -112,11 +117,14 @@ func (k *Kernel) HarvestCopyResult(
 		modified = append(modified, ch.Path)
 	}
 	sort.Strings(modified)
+	sort.Strings(turn.strippedArtifacts)
 	return HarvestScopeResult{
-		ModifiedFiles: modified,
-		RevertedCount: turn.reverted,
-		StrippedCount: turn.strippedByproducts,
-		AllowedPaths:  allowedNorm,
+		ModifiedFiles:     modified,
+		RevertedCount:     turn.reverted,
+		StrippedCount:     turn.strippedByproducts,
+		AllowedPaths:      allowedNorm,
+		StrippedArtifacts: turn.strippedArtifacts,
+		DiffStat:          diffStatOf(changes),
 	}, nil
 }
 
@@ -186,6 +194,7 @@ func (k *Kernel) HarvestWorktreeInPlace(
 
 	var revertedPaths []string
 	var strippedPaths []string
+	var strippedArtifacts []string
 	revertedSet := map[string]bool{}
 	strippedSet := map[string]bool{}
 	noteStripped := func(p string) {
@@ -238,6 +247,14 @@ func (k *Kernel) HarvestWorktreeInPlace(
 		if isDependencyPath(rel, depDirs, allowedNorm) || matchesAnyGlob(globs, rel) {
 			removeTargets = append(removeTargets, rel)
 			noteStripped(rel)
+			return nil
+		}
+		if entry.Type().IsRegular() && (isScratchProbe(rel) || hasELFMagic(full)) {
+			removeTargets = append(removeTargets, rel)
+			noteStripped(rel)
+			if len(strippedArtifacts) < maxStrippedArtifacts {
+				strippedArtifacts = append(strippedArtifacts, rel)
+			}
 			return nil
 		}
 		if entry.Type()&fs.ModeSymlink != 0 || !entry.Type().IsRegular() || !isInScope(rel) {
@@ -305,6 +322,7 @@ func (k *Kernel) HarvestWorktreeInPlace(
 	sort.Strings(modified)
 	sort.Strings(revertedPaths)
 	sort.Strings(strippedPaths)
+	sort.Strings(strippedArtifacts)
 
 	return HarvestScopeResult{
 		ModifiedFiles:      modified,
@@ -313,6 +331,7 @@ func (k *Kernel) HarvestWorktreeInPlace(
 		RevertedCount:      len(revertedPaths),
 		StrippedCount:      len(strippedPaths),
 		AllowedPaths:       allowedNorm,
+		StrippedArtifacts:  strippedArtifacts,
 	}, nil
 }
 

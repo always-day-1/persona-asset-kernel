@@ -72,7 +72,10 @@ type CompletionResponse struct {
 	// prose text before hitting max_turns or deadline. Never written to trace
 	// logs or returned to L1.
 	AgentToolNotes []string `json:"-"`
-	proofs         []attemptProof
+	// AgentTestRuns holds content-free receipts of the last test and build
+	// commands a worktree_agent session ran, oldest first.
+	AgentTestRuns []TestRunSummary `json:"-"`
+	proofs        []attemptProof
 }
 
 // AttemptTally accumulates the attempts (HTTP retries included) made by the
@@ -180,6 +183,9 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 			return CompletionResponse{}, errors.New("POLICY_DENIED: pool does not run worktree agents")
 		}
 		timeout = time.Duration(pool.AgentTimeoutSeconds) * time.Second
+		if req.Agent.SessionTimeoutSeconds > 0 {
+			timeout = time.Duration(req.Agent.SessionTimeoutSeconds) * time.Second
+		}
 		if req.Agent.TimeoutSeconds > 0 {
 			capTimeout := time.Duration(req.Agent.TimeoutSeconds) * time.Second
 			if timeout <= 0 || capTimeout < timeout {

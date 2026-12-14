@@ -31,7 +31,8 @@ flowchart LR
 关键约束：
 1. **传输层绑定权限**：调用层由 Unix Socket（`l1.sock` / `l2.sock`，模式 `0600`，父目录 `0700`，Linux `SO_PEERCRED` 校验同 UID）决定，请求参数中出现 `caller_tier`/`tier` 直接返回 `-32002`。
 2. **固定 2 工具契约**：服务端、Go `mcp-bridge`、Persona 清单与 BotMux `mcp.mjs` 四处白名单由跨语言单测锁死，仅暴露 `list_assets` 与 `l2_worker_run`。
-3. **会话预算与池白名单**：单会话默认硬上限 `5` 次 `l2_worker_run`（硬顶 `20` 次），引导 L1 合并子问题；模型池由 `sidecar.mode_pools` / `default_pool` / `doc_pool` 路由，仅允许覆盖至 `allowed_pools`；配置 `mode_allowed_pools[mode]` 后该模式只认自身白名单（如 `code` 锁单池）。`mode_fallback_pools[mode]` 在出站脱敏 fail-closed 时换池重跑 1 次，同过脱敏门禁、不额外扣预算，结果带 `pool_routing` 留痕。
+3. **会话预算与池白名单**：单会话默认硬上限 `5` 次 `l2_worker_run`（硬顶 `20` 次），引导 L1 合并子问题；模型池由 `sidecar.mode_pools` / `default_pool` / `doc_pool` 路由，仅允许覆盖至 `allowed_pools`；配置 `mode_allowed_pools[mode]` 后该模式只认自身白名单（如 `code` 锁单池）。`mode_fallback_pools[mode]` 在出站脱敏 fail-closed 时换池重跑 1 次，同过脱敏门禁、不额外扣预算，结果带 `pool_routing` 留痕。`mode_timeout_seconds[mode]` 按模式设置单次会话时长，`code` 默认不低于 900 秒。
+4. **可验证回执**：`code` 结果固定附带 `diff_stat`（文件级增删行数）、`test_run_summary`（最后一次测试/构建命令的类别、退出码与通过/失败/跳过计数）与 `stripped_artifacts`（被剥离的新编译产物与探测文件），均不含源码或命令原文，超时截断也不丢失。
 
 ## L1 MCP 工具契约
 
@@ -44,10 +45,11 @@ flowchart LR
 
 | 模块 | 实现位置 | 核心保障 |
 |---|---|---|
-| **范围与依赖剥离** | `internal/repokernel/harvest.go`、`agent.go` | `harvestAgent` 按 `repo_allowed_paths` 还原越界修改、删除越界未跟踪文件/符号链接，并剥离 `node_modules`/`.pnpm-store`/`__pycache__` 等依赖产物目录 |
+| **范围与依赖剥离** | `internal/repokernel/harvest.go`、`agent.go` | `harvestAgent` 按 `repo_allowed_paths` 还原越界修改、删除越界未跟踪文件/符号链接，并剥离 `node_modules`/`.pnpm-store`/`__pycache__` 等依赖产物目录，以及新增的 ELF 编译产物与 `zz_scratch*`、`.tmp_*` 探测文件 |
+| **Rust 工具链** | `internal/config/gates.go`、`internal/repokernel/agent.go` | `gates.rust_toolchain` / `rustup_home` / `cargo_home` 只读挂入写模式沙箱：工具链在 `/rust/toolchain`，只挂 cargo 的 `registry`、`git` 缓存，凭据与配置不入沙箱，离线执行 `cargo test --offline` |
 | **文档受控提交** | `internal/dockernel/sidecar_bridge.go`、`operation.go`、`readback.go`、`skeleton.go` | 乐观锁（`expected_revision`）、保护节哈希不可变校验、提交后权威回读与 `doc-craft` 结构门禁（标题深度 ≤3、表格 ≤12 行 × 6 列、首屏结论、零原生画板/外链） |
 | **出站脱敏门禁** | `internal/redaction/gate.go` | 字段级违规归因、单轮 `8192` token 预算重写（默认最多 `2` 轮）、中英文斜杠区分、精确代码语法/diff/凭据/源码原文防偷渡检测，复审仍违规直接 `OUTBOUND_REDACTION_BLOCKED`（fail-closed） |
-| **沙箱与桥接** | `internal/repokernel/agent.go`、`internal/mcp/bridge.go`、`integrations/botmux/` | `bwrap` 隔离（`--unshare-all --cap-drop ALL` / BotMux `L1 ⊂ L2` 精确遮罩），`mcp-bridge` / `mcp.mjs` 强制校验 2 工具白名单、原始路径/域名/凭据与 `asset_ref`/`mode` 预检，守护不可达退出码 `69` |
+| **沙箱与桥接** | `internal/repokernel/agent.go`、`internal/mcp/bridge.go`、`integrations/botmux/` | `bwrap` 隔离（`--unshare-all --cap-drop ALL` / BotMux `L1 ⊂ L2` 精确遮罩），`mcp-bridge` / `mcp.mjs` 强制校验 2 工具白名单、原始路径/域名/凭据与 `asset_ref`/`mode` 预检；`l2_worker_run` 入参含前导 `/` 路径时返回可恢复的 `PLAN_A_ABS_PATH_DENIED`（不回显原值）；守护不可达退出码 `69` |
 
 ## 构建、配置与验证
 
@@ -88,7 +90,7 @@ persona-asset-kernel harvest-scope --worktree /path/to/worktree --allowed script
 
 ### 3. 双宿主接入
 
-- **Persona 扩展**：[persona-extension.json](persona-extension.json)（`v0.3.4`）声明 `mcp-bridge` 入口与 `["list_assets", "l2_worker_run"]` 白名单，配套 [prompts/instructions.md](prompts/instructions.md) 与 [skills/asset-kernel/SKILL.md](skills/asset-kernel/SKILL.md)。
+- **Persona 扩展**：[persona-extension.json](persona-extension.json)（`v0.3.5`）声明 `mcp-bridge` 入口与 `["list_assets", "l2_worker_run"]` 白名单，配套 [prompts/instructions.md](prompts/instructions.md) 与 [skills/asset-kernel/SKILL.md](skills/asset-kernel/SKILL.md)。
 - **BotMux 插件**：[integrations/botmux/index.mjs](integrations/botmux/index.mjs) 通过 `BOTMUX_RUNTIME_PLUGIN` 为 `claude-code`、`codex`、`antigravity`、`pi` 注入 `bwrap` 精确遮罩与 `mcp.mjs` 2 工具桥接，完整兼容 BotMux PR #5143（保护环境变量、内容寻址快照与宿主冲突自检）。
 
 ## 统计口径与复核边界

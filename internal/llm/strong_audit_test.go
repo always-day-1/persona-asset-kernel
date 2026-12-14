@@ -238,6 +238,11 @@ func TestStrongAuditConcurrentSameTag(t *testing.T) {
 func TestStrongAuditBindsAcrossFailedPriorTurnTag(t *testing.T) {
 	var calls atomic.Int32
 	router, trace := strongRouter(t, func(writer http.ResponseWriter, request *http.Request) {
+		// Only completion POSTs count; a host port probe must not shift turns.
+		if request.Method != http.MethodPost {
+			writer.WriteHeader(http.StatusNotFound)
+			return
+		}
 		if calls.Add(1) <= 3 {
 			// Turn 1 exhausts all attempts (simulating a failed/timed-out session turn).
 			writer.WriteHeader(http.StatusBadGateway)

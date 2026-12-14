@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/always-day-1/persona-asset-kernel/internal/redaction"
 	"github.com/always-day-1/persona-asset-kernel/internal/tier"
 )
 
@@ -83,13 +84,28 @@ func TestL1PreflightBeforeDispatch(t *testing.T) {
 			t.Fatalf("preflight %q: %s", unsafe, payload)
 		}
 	}
-	for index, brief := range cases.Allow {
+	// Allowed briefs never trip the raw-identifier preflight. Those holding a
+	// leading-slash segment such as a route name get the recoverable
+	// PLAN_A_ABS_PATH_DENIED instead, without dispatch or echo.
+	dispatched := 0
+	for _, brief := range cases.Allow {
 		reply := callTool(t, srv, tier.L1, "l2_worker_run", map[string]any{
 			"mode": "research", "asset_ref": "main", "task_brief": brief,
 		})
-		if reply.isError || calls != index+1 {
+		if redaction.HasLeadingSlashPath(brief) {
+			if !reply.isError || !strings.Contains(reply.raw, "PLAN_A_ABS_PATH_DENIED") || strings.Contains(reply.raw, "ASSET_RAW_IDENTIFIER_DENIED") ||
+				!strings.Contains(reply.raw, `"field":"task_brief"`) || strings.Contains(reply.raw, brief) || calls != dispatched {
+				t.Fatalf("leading-slash brief %q: %+v calls=%d", brief, reply, calls)
+			}
+			continue
+		}
+		dispatched++
+		if reply.isError || calls != dispatched {
 			t.Fatalf("false positive on %q: %+v calls=%d", brief, reply, calls)
 		}
+	}
+	if dispatched == 0 {
+		t.Fatal("no allowed brief was dispatched")
 	}
 }
 
