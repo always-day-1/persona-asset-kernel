@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
@@ -834,6 +835,7 @@ func (w *Worker) buildGate(sourceFiles, dataFiles, docParagraphs []string, req m
 	return redaction.New(redaction.Config{
 		SourceFiles:             sourceFiles,
 		DataFiles:               dataFiles,
+		RepoRoot:                req.TargetPath,
 		CustomPatterns:          w.cfg.Sidecar.CustomRedactionPatterns,
 		DocParagraphs:           docParagraphs,
 		ForbiddenHosts:          hosts,
@@ -842,38 +844,224 @@ func (w *Worker) buildGate(sourceFiles, dataFiles, docParagraphs []string, req m
 	})
 }
 
+type jsonPathSegment struct {
+	key     string
+	index   int
+	isIndex bool
+}
+
+func parseJSONFieldPath(path string) ([]jsonPathSegment, bool) {
+	if path == "" || path == "$" {
+		return nil, false
+	}
+	var segs []jsonPathSegment
+	for i := 0; i < len(path); {
+		if path[i] == '.' {
+			i++
+			continue
+		}
+		if path[i] == '[' {
+			closeIdx := strings.IndexByte(path[i:], ']')
+			if closeIdx <= 1 {
+				return nil, false
+			}
+			idx, err := strconv.Atoi(path[i+1 : i+closeIdx])
+			if err != nil || idx < 0 {
+				return nil, false
+			}
+			segs = append(segs, jsonPathSegment{index: idx, isIndex: true})
+			i += closeIdx + 1
+			continue
+		}
+		end := i
+		for end < len(path) && path[end] != '.' && path[end] != '[' {
+			end++
+		}
+		if end == i {
+			return nil, false
+		}
+		segs = append(segs, jsonPathSegment{key: path[i:end]})
+		i = end
+	}
+	return segs, len(segs) > 0
+}
+
+func getJSONFieldString(root map[string]any, path string) (string, bool) {
+	segs, ok := parseJSONFieldPath(path)
+	if !ok {
+		return "", false
+	}
+	var cur any = root
+	for _, seg := range segs {
+		if seg.isIndex {
+			arr, ok := cur.([]any)
+			if !ok || seg.index >= len(arr) {
+				return "", false
+			}
+			cur = arr[seg.index]
+		} else {
+			obj, ok := cur.(map[string]any)
+			if !ok {
+				return "", false
+			}
+			val, exists := obj[seg.key]
+			if !exists {
+				return "", false
+			}
+			cur = val
+		}
+	}
+	s, ok := cur.(string)
+	return s, ok
+}
+
+func setJSONFieldString(root map[string]any, path, value string) bool {
+	segs, ok := parseJSONFieldPath(path)
+	if !ok {
+		return false
+	}
+	var cur any = root
+	for i, seg := range segs {
+		isLast := i == len(segs)-1
+		if seg.isIndex {
+			arr, ok := cur.([]any)
+			if !ok || seg.index >= len(arr) {
+				return false
+			}
+			if isLast {
+				arr[seg.index] = value
+				return true
+			}
+			cur = arr[seg.index]
+		} else {
+			obj, ok := cur.(map[string]any)
+			if !ok {
+				return false
+			}
+			if isLast {
+				obj[seg.key] = value
+				return true
+			}
+			next, exists := obj[seg.key]
+			if !exists {
+				return false
+			}
+			cur = next
+		}
+	}
+	return false
+}
+
+func cloneJSONMap(src map[string]any) (map[string]any, error) {
+	raw, err := json.Marshal(src)
+	if err != nil {
+		return nil, err
+	}
+	var dst map[string]any
+	if err := json.Unmarshal(raw, &dst); err != nil {
+		return nil, err
+	}
+	return dst, nil
+}
+
+// collectPatchableFields returns the offending field_path -> current string
+// map when every violation targets a concrete string leaf (never "$",
+// FORBIDDEN_RAW_FIELD, or an array container). Field-patch mode avoids forcing
+// the rewriter to re-emit a 20KB full draft just to fix 1-3 fields.
+func collectPatchableFields(draft map[string]any, feedback []redaction.RewriteFeedbackItem) (map[string]string, bool) {
+	if len(feedback) == 0 || draft == nil {
+		return nil, false
+	}
+	// Normalize typed Go slices (e.g. []string) to generic JSON containers first.
+	normalized, err := cloneJSONMap(draft)
+	if err != nil {
+		return nil, false
+	}
+	fields := make(map[string]string, len(feedback))
+	for _, item := range feedback {
+		if item.FieldPath == "" || item.FieldPath == "$" || item.RuleID == "FORBIDDEN_RAW_FIELD" {
+			return nil, false
+		}
+		if _, exists := fields[item.FieldPath]; exists {
+			continue
+		}
+		val, ok := getJSONFieldString(normalized, item.FieldPath)
+		if !ok {
+			return nil, false
+		}
+		fields[item.FieldPath] = val
+	}
+	return fields, len(fields) > 0
+}
+
+func applyFieldPatches(draft map[string]any, patches map[string]any) (map[string]any, bool) {
+	cloned, err := cloneJSONMap(draft)
+	if err != nil {
+		return nil, false
+	}
+	applied := 0
+	for path, rawVal := range patches {
+		strVal, ok := rawVal.(string)
+		if !ok {
+			continue
+		}
+		if setJSONFieldString(cloned, path, strVal) {
+			applied++
+		}
+	}
+	if applied == 0 {
+		return nil, false
+	}
+	return cloned, true
+}
+
 func (w *Worker) rewriteBlockedPayload(ctx context.Context, pool string, rw redaction.RewriteRequest) (map[string]any, error) {
+	patchFields, usePatchMode := collectPatchableFields(rw.Draft, rw.Feedback)
+
 	system := "You are an L2 Redaction Compliance Rewriter. Your previous structured JSON report " +
 		"triggered deterministic OutboundRedactionGate violations and was BLOCKED before reaching L1. " +
 		"Fix EVERY listed violation at the exact JSON field_path while preserving all accurate " +
 		"architectural conclusions, repo-relative paths, symbol names, line numbers, quantitative metrics, " +
 		"and deterministic verification results. " +
-		"Output ONLY ONE valid JSON object (no markdown fences). " +
+		"Output ONLY ONE valid JSON object (no markdown fences, no prose before or after JSON). " +
 		"ZERO fenced code blocks, ZERO diff hunks, ZERO verbatim code/doc excerpts, ZERO host/sandbox absolute paths, " +
 		"ZERO URLs, ZERO internal hostnames, ZERO IPv4, ZERO emails, ZERO credentials, ZERO long raw hex IDs. " +
 		"For PLAN_A_ABS_PATH_DENIED on slash-joined words (such as mixed CJK/ASCII terms like wordA/wordB/wordC) or leading-slash route prefixes (such as '/@fs/' or '/api/'), " +
 		"replace '/' between words with '、' or spaces and write route names without leading or trailing slashes (e.g. '@fs route', 'api route'), keeping '/' ONLY inside clean repo-relative file paths."
 	system += " TARGETED RULE BRIEF: rule_category_brief groups the violations by rule category with the exact field paths and a remediation for that category. " +
 		"Apply each category's remediation to exactly its listed fields, remove every reported occurrence (occurrences counts the matches inside a field, so fix all of them, not only the first), " +
-		"and leave unlisted fields unchanged. Never reintroduce removed content elsewhere. " +
+		"and never reintroduce removed content elsewhere. " +
 		"BOUNDARY: KEEP abstract architecture and mechanism conclusions (which module or symbol does what, call order, state transitions, causal chains, risks and decisions), " +
 		"repo-relative paths, symbol names, metrics, counts, rates and verification results, because none of them is protected content. " +
 		"REMOVE only the matched material: verbatim source lines or statements, raw trace or data records and their key-value sequences, copied document sentences, " +
 		"business or entity IDs, versioned resource keys, secret-like tokens and host-registered internal names (replace these with anonymous labels such as tool A or item_01). " +
 		"Replace the offending span inside a finding instead of deleting the finding, and never drop a verified conclusion because it describes a sensitive mechanism."
-	if rw.Round > 1 {
-		system += " RETRY ESCALATION: Your previous rewrite attempt STILL triggered the listed violation(s). " +
-			"For every listed field_path, aggressively shorten and replace the field value with a single concise plain-language sentence " +
-			"containing ZERO code syntax, ZERO leading slashes, ZERO slash-joined terms, ZERO hostnames, and ZERO literal source phrasing, while leaving all non-violating fields untouched."
-	}
 
-	userBytes, err := json.Marshal(map[string]any{
+	reqBody := map[string]any{
 		"rewrite_round":       rw.Round,
 		"max_tokens":          rw.MaxTokens,
 		"rule_category_brief": redaction.BriefByCategory(rw.Feedback),
 		"violations_to_fix":   rw.Feedback,
-		"previous_draft_json": rw.Draft,
-	})
+	}
+	if usePatchMode {
+		system += " FIELD PATCH OUTPUT MODE (CRITICAL): Only the fields in violating_fields failed the gate; all other fields already passed and will be preserved verbatim by the host. " +
+			"Return ONLY a compact JSON object of the form {\"patches\": {\"<exact_field_path>\": \"<clean rewritten string>\"}} containing EVERY key in violating_fields and NO other top-level keys. " +
+			"Ensure every string is valid JSON with double quotes properly escaped."
+		reqBody["rewrite_mode"] = "field_patch"
+		reqBody["violating_fields"] = patchFields
+	} else {
+		system += " FULL DRAFT MODE: Leave unlisted fields unchanged and return the complete repaired JSON object."
+		reqBody["rewrite_mode"] = "full_draft"
+		reqBody["previous_draft_json"] = rw.Draft
+	}
+	if rw.Round > 1 {
+		system += " RETRY ESCALATION (FINAL ATTEMPT): Your previous rewrite STILL triggered the listed violation(s). " +
+			"For EVERY remaining listed field_path, aggressively condense the value into ONE concise plain-language sentence (<= 120 chars) " +
+			"with ZERO code syntax (no =, :=, =>, (), {}, ;), ZERO backticks, ZERO quotes/excerpts, ZERO leading slashes, ZERO slash-joined prose words, " +
+			"ZERO long digit runs, ZERO hostnames, and ZERO literal source phrasing."
+	}
+
+	userBytes, err := json.Marshal(reqBody)
 	if err != nil {
 		return nil, err
 	}
@@ -888,7 +1076,18 @@ func (w *Worker) rewriteBlockedPayload(ctx context.Context, pool string, rw reda
 	if err != nil {
 		return nil, err
 	}
-	return extractJSONObject(resp.Content)
+	parsed, err := extractJSONObject(resp.Content)
+	if err != nil {
+		return nil, err
+	}
+	if usePatchMode {
+		if rawPatches, ok := parsed["patches"].(map[string]any); ok && len(rawPatches) > 0 {
+			if merged, ok := applyFieldPatches(rw.Draft, rawPatches); ok {
+				return merged, nil
+			}
+		}
+	}
+	return parsed, nil
 }
 
 func normalizeCandidate(raw map[string]any, req mcp.SidecarWorkerRequest, deterministicMeta map[string]any) map[string]any {
@@ -985,10 +1184,88 @@ func extractJSONObject(raw string) (map[string]any, error) {
 	if err := json.Unmarshal([]byte(trimmed), &obj); err == nil && obj != nil {
 		return obj, nil
 	}
-	start := strings.Index(trimmed, "{")
-	end := strings.LastIndex(trimmed, "}")
-	if start >= 0 && end > start {
-		if err := json.Unmarshal([]byte(trimmed[start:end+1]), &obj); err == nil && obj != nil {
+	// Try fenced JSON blocks (```json ... ``` or ``` ... ```) when the model
+	// wrapped its output despite instructions.
+	for i := 0; i < len(trimmed); {
+		idx := strings.Index(trimmed[i:], "```")
+		if idx < 0 {
+			break
+		}
+		open := i + idx + 3
+		nl := strings.IndexByte(trimmed[open:], '\n')
+		if nl < 0 {
+			break
+		}
+		bodyStart := open + nl + 1
+		closeIdx := strings.Index(trimmed[bodyStart:], "```")
+		if closeIdx < 0 {
+			break
+		}
+		block := strings.TrimSpace(trimmed[bodyStart : bodyStart+closeIdx])
+		if err := json.Unmarshal([]byte(block), &obj); err == nil && obj != nil {
+			return obj, nil
+		}
+		i = bodyStart + closeIdx + 3
+	}
+	// Balanced top-level brace scan respecting JSON string literals and escapes,
+	// so surrounding prose mentioning "{field}" does not corrupt slicing.
+	var best map[string]any
+	bestLen := -1
+	inStr := false
+	escaped := false
+	depth := 0
+	start := -1
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if inStr {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			if depth > 0 {
+				inStr = true
+			}
+		case '{':
+			if depth == 0 {
+				start = i
+			}
+			depth++
+		case '}':
+			if depth > 0 {
+				depth--
+				if depth == 0 && start >= 0 {
+					cand := trimmed[start : i+1]
+					var parsed map[string]any
+					if err := json.Unmarshal([]byte(cand), &parsed); err == nil && parsed != nil {
+						if len(cand) > bestLen {
+							best = parsed
+							bestLen = len(cand)
+						}
+					}
+					start = -1
+				}
+			}
+		}
+	}
+	if best != nil {
+		return best, nil
+	}
+	// Legacy fallback for minor wrapper edge cases.
+	first := strings.Index(trimmed, "{")
+	last := strings.LastIndex(trimmed, "}")
+	if first >= 0 && last > first {
+		if err := json.Unmarshal([]byte(trimmed[first:last+1]), &obj); err == nil && obj != nil {
 			return obj, nil
 		}
 	}

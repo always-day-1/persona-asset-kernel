@@ -160,12 +160,33 @@ func tokenizeAlnumCJK(s string) []string {
 }
 
 func addNgrams(tokens []string, width, minJoined int, set *hashSet) {
+	addNgramsWeighted(tokens, width, minJoined, set, func(t string) int { return len(t) })
+}
+
+// tokenCodeWeight returns byte length for ASCII tokens and rune count (1) for
+// CJK Han tokens so 8-token code/trace windows do not inflate short Chinese
+// phrases by 3x UTF-8 byte expansion while keeping ASCII thresholds identical.
+func tokenCodeWeight(t string) int {
+	if len(t) == 0 {
+		return 0
+	}
+	if t[0] < utf8.RuneSelf {
+		return len(t)
+	}
+	return utf8.RuneCountInString(t)
+}
+
+func addCodeNgrams(tokens []string, width, minJoined int, set *hashSet) {
+	addNgramsWeighted(tokens, width, minJoined, set, tokenCodeWeight)
+}
+
+func addNgramsWeighted(tokens []string, width, minJoined int, set *hashSet, weight func(string) int) {
 	if len(tokens) < width {
 		return
 	}
 	total := 0
 	for _, t := range tokens[:width] {
-		total += len(t)
+		total += weight(t)
 	}
 	for i := 0; ; i++ {
 		if total >= minJoined {
@@ -174,8 +195,178 @@ func addNgrams(tokens []string, width, minJoined int, set *hashSet) {
 		if i+width >= len(tokens) {
 			return
 		}
-		total += len(tokens[i+width]) - len(tokens[i])
+		total += weight(tokens[i+width]) - weight(tokens[i])
 	}
+}
+
+// relPathIndex stores real repository-relative file paths (and their multi-segment
+// directory prefixes) belonging to the indexed repo. It allows token-smuggling
+// checks to collapse genuine relative paths into a single neutral token without
+// ever exempting arbitrary slash-delimited code smuggling or absolute paths.
+type relPathIndex struct {
+	byPrefix map[string][]string
+	exact    map[string]bool
+}
+
+func normalizeKnownRelPath(p string) string {
+	p = strings.TrimSpace(p)
+	p = strings.ReplaceAll(p, "\\", "/")
+	for strings.HasPrefix(p, "./") {
+		p = strings.TrimPrefix(p, "./")
+	}
+	p = strings.TrimSuffix(p, "/")
+	if len(p) < 4 || strings.HasPrefix(p, "/") || !strings.Contains(p, "/") {
+		return ""
+	}
+	if strings.Contains(p, "..") || strings.ContainsAny(p, " \t\r\n") {
+		return ""
+	}
+	return strings.ToLower(p)
+}
+
+func (x *relPathIndex) add(rel string) {
+	norm := normalizeKnownRelPath(rel)
+	if norm == "" {
+		return
+	}
+	if x.exact == nil {
+		x.exact = map[string]bool{}
+		x.byPrefix = map[string][]string{}
+	}
+	// Register the file path and every multi-segment directory prefix (must still hold '/').
+	cur := norm
+	for {
+		if !x.exact[cur] {
+			x.exact[cur] = true
+			slash := strings.IndexByte(cur, '/')
+			if slash > 0 {
+				key := cur[:slash+1]
+				x.byPrefix[key] = append(x.byPrefix[key], cur)
+			}
+		}
+		last := strings.LastIndexByte(cur, '/')
+		if last <= 0 {
+			break
+		}
+		parent := cur[:last]
+		if !strings.Contains(parent, "/") {
+			break
+		}
+		cur = parent
+	}
+}
+
+func (x *relPathIndex) freeze() {
+	for k, list := range x.byPrefix {
+		slices.SortFunc(list, func(a, b string) int {
+			if len(a) != len(b) {
+				return len(b) - len(a) // longest first
+			}
+			return strings.Compare(a, b)
+		})
+		x.byPrefix[k] = list
+	}
+}
+
+func (x *relPathIndex) isExact(s string) bool {
+	if len(x.exact) == 0 {
+		return false
+	}
+	norm := normalizeKnownRelPath(s)
+	return norm != "" && x.exact[norm]
+}
+
+func isRelPathLeftBoundary(b byte) bool {
+	return !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' ||
+		b == '_' || b == '.' || b == '-' || b == '~' || b == '/')
+}
+
+func isRelPathWordByte(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' ||
+		b == '_' || b == '-'
+}
+
+func isRelPathRightBoundary(s string, end int) bool {
+	if end >= len(s) {
+		return true
+	}
+	b := s[end]
+	if isRelPathWordByte(b) || b == '/' {
+		return false
+	}
+	if b == '.' && end+1 < len(s) && isRelPathWordByte(s[end+1]) {
+		return false
+	}
+	return true
+}
+
+// maskText replaces exact occurrences of known repository-relative paths in s
+// with a single neutral ASCII token ("repopath") so deep paths with 8+
+// slash/hyphen segments do not falsely trip token-smuggling n-gram gates.
+func (x *relPathIndex) maskText(s string) string {
+	if len(x.byPrefix) == 0 || !strings.Contains(s, "/") {
+		return s
+	}
+	var b strings.Builder
+	lastCopied := 0
+	for i := 0; i < len(s); {
+		if i > 0 && !isRelPathLeftBoundary(s[i-1]) {
+			i++
+			continue
+		}
+		c := s[i]
+		if !isRelPathWordByte(c) && c != '.' {
+			i++
+			continue
+		}
+		// Scan forward to the first '/' within one path segment.
+		slashPos := -1
+		limit := min(len(s), i+64)
+		for j := i; j < limit; j++ {
+			ch := s[j]
+			if ch == '/' {
+				slashPos = j
+				break
+			}
+			if !isRelPathWordByte(ch) && ch != '.' && ch != '@' && ch != '+' {
+				break
+			}
+		}
+		if slashPos <= i {
+			i++
+			continue
+		}
+		prefix := strings.ToLower(s[i : slashPos+1])
+		cands := x.byPrefix[prefix]
+		if len(cands) == 0 {
+			i++
+			continue
+		}
+		matchedLen := 0
+		for _, cand := range cands {
+			end := i + len(cand)
+			if end <= len(s) && strings.EqualFold(s[i:end], cand) && isRelPathRightBoundary(s, end) {
+				matchedLen = len(cand)
+				break
+			}
+		}
+		if matchedLen > 0 {
+			if lastCopied == 0 {
+				b.Grow(len(s))
+			}
+			b.WriteString(s[lastCopied:i])
+			b.WriteString("repopath")
+			i += matchedLen
+			lastCopied = i
+			continue
+		}
+		i++
+	}
+	if lastCopied == 0 {
+		return s
+	}
+	b.WriteString(s[lastCopied:])
+	return b.String()
 }
 
 func hasNgramHit(tokens []string, width int, set *hashSet) bool {
