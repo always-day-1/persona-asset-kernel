@@ -29,6 +29,9 @@ const (
 	DefaultCodeSessionTimeoutSeconds = 900
 	MinModeTimeoutSeconds            = 60
 	MaxModeTimeoutSeconds            = 3600
+
+	MinModeMaxTurns = 4
+	MaxModeMaxTurns = 100
 )
 
 var customRuleID = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,47}$`)
@@ -89,6 +92,10 @@ type SidecarConfig struct {
 	// mode, replacing the pool's agent_timeout_seconds for that mode. When code
 	// is unset it runs for max(pool limit, DefaultCodeSessionTimeoutSeconds).
 	ModeTimeoutSeconds map[string]int `json:"mode_timeout_seconds,omitempty"`
+	// ModeMaxTurns optionally overrides the default L2 turn cap per mode
+	// (keys: research | doc | code, 4..100). Pool agent_max_turns still acts as
+	// an upper bound when lower.
+	ModeMaxTurns map[string]int `json:"mode_max_turns,omitempty"`
 	// CustomRedactionPatterns maps a rule ID to a Go regular expression the
 	// OutboundRedactionGate refuses in every L2->L1 field, for business IDs,
 	// internal service or tool names and codenames the built-in rules cannot
@@ -625,6 +632,14 @@ func (c *Config) normalizeAndValidateSidecar() error {
 			return fmt.Errorf("sidecar.mode_timeout_seconds[%q] must be between %d and %d", mode, MinModeTimeoutSeconds, MaxModeTimeoutSeconds)
 		}
 	}
+	for mode, turns := range sc.ModeMaxTurns {
+		if !validModes[mode] {
+			return fmt.Errorf("sidecar.mode_max_turns has unsupported mode %q", mode)
+		}
+		if turns < MinModeMaxTurns || turns > MaxModeMaxTurns {
+			return fmt.Errorf("sidecar.mode_max_turns[%q] must be between %d and %d", mode, MinModeMaxTurns, MaxModeMaxTurns)
+		}
+	}
 	for id, pattern := range sc.CustomRedactionPatterns {
 		if !customRuleID.MatchString(id) {
 			return fmt.Errorf("sidecar.custom_redaction_patterns: rule id %q must match %s", id, customRuleID)
@@ -707,6 +722,12 @@ func (c *Config) SidecarSessionTimeout(mode, pool string) int {
 		return 0
 	}
 	return max(DefaultCodeSessionTimeoutSeconds, c.InnerLLM.Pools[pool].AgentTimeoutSeconds)
+}
+
+// SidecarModeMaxTurns returns the configured per-mode L2 turn cap, or 0 to use
+// the worker's built-in mode default.
+func (c *Config) SidecarModeMaxTurns(mode string) int {
+	return c.Sidecar.ModeMaxTurns[mode]
 }
 
 // ResolveSidecarPool selects the authorized inner LLM pool for a Sidecar L2 worker call.

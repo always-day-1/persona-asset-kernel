@@ -1,4 +1,4 @@
-# Persona Asset Kernel (0.3.6) — 2-Tool Lightweight Sidecar + L2 Native Worker Configuration
+# Persona Asset Kernel (0.3.8) — 2-Tool Lightweight Sidecar + L2 Native Worker Configuration
 # Copy to ~/.config/persona-asset-kernel/config.yaml or point ASSET_KERNEL_CONFIG here.
 # Keep private provider scripts and credentials outside this open-source repository.
 
@@ -130,6 +130,10 @@ sidecar:
   # for max(pool agent_timeout_seconds, 900); research and doc keep the pool value.
   mode_timeout_seconds:
     code: 900
+  # Optional per-mode L2 turn cap (keys: research | doc | code, 4..100).
+  # Defaults when unset: research=20, doc=18, code=36 (capped by pool agent_max_turns).
+  # mode_max_turns:
+  #   research: 20
   # Optional host-registered OutboundRedactionGate rules: rule ID -> Go regexp,
   # refused in every L2->L1 field (reported as CUSTOM_<ID>). Use them for
   # business entity ID formats, internal service and tool names, and codenames

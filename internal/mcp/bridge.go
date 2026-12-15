@@ -523,7 +523,7 @@ func CheckBridgeSocket(socketPath string) error {
 	return checkAncestorChain(resolvedParent, false)
 }
 
-var defaultBridgeInitParams = json.RawMessage(`{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"persona-asset-kernel-bridge","version":"0.3.7"}}`)
+var defaultBridgeInitParams = json.RawMessage(`{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"persona-asset-kernel-bridge","version":"0.3.8"}}`)
 
 type bridgeConn struct {
 	conn *net.UnixConn

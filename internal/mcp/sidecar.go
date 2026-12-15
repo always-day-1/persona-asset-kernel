@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -21,7 +22,7 @@ var SidecarL1Tools = []string{
 	"list_assets",
 }
 
-const sidecarInitializeInstructions = "Asset Kernel Lightweight Sidecar rules: use only list_assets and l2_worker_run with registered asset_ref handles. Consolidate all sub-questions for an asset into 1-2 l2_worker_run calls (hard session budget enforced). Never include host absolute paths, leading-slash paths (write repo-relative paths such as internal/x.go), URLs, hostnames, emails, or credentials in arguments or answers."
+const sidecarInitializeInstructions = "Asset Kernel Lightweight Sidecar rules: use only list_assets and l2_worker_run with registered asset_ref handles. Dispatch independent multi-asset research calls in parallel in the same turn, consolidate related questions per asset into 1-2 calls (hard session budget enforced), carry a concise summary of already-verified paths/modules on any follow-up call to avoid cold-start re-exploration, and require full-repo non-primary directory verification before accepting any negative claim that a script/config/check is absent. Never include host absolute paths, leading-slash paths (write repo-relative paths such as internal/x.go), URLs, hostnames, emails, or credentials in arguments or answers."
 
 // SidecarWorkerRequest is passed from the L1 Sidecar MCP surface to the L2 worker backend.
 type SidecarWorkerRequest struct {
@@ -46,7 +47,17 @@ type SidecarWorker interface {
 	Run(ctx context.Context, req SidecarWorkerRequest) (SidecarWorkerResult, error)
 }
 
-var safeAliasRX = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_-]{0,63}$`)
+var (
+	safeAliasRX       = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_-]{0,63}$`)
+	safeTopLevelDirRX = regexp.MustCompile(`^\.?[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
+	skipTopLevelDirs  = map[string]bool{
+		".git": true, "node_modules": true, "vendor": true, "target": true, "dist": true, "build": true,
+		"__pycache__": true, ".venv": true, "venv": true, ".next": true, ".cache": true,
+		".pnpm-store": true, ".pytest_cache": true,
+	}
+)
+
+const maxTopLevelDirHints = 32
 
 func safeProjectAlias(pathStr string) string {
 	name := filepath.Base(pathStr)
@@ -54,6 +65,42 @@ func safeProjectAlias(pathStr string) string {
 		return name
 	}
 	return "asset"
+}
+
+// safeTopLevelDirs returns sorted, sanitized immediate directory names under
+// repoPath so L1 can scope initial briefs without blind exploratory hops.
+// Symlinks, dependency caches, unsafe names, and any name matching the outbound
+// redaction gate are silently omitted.
+func safeTopLevelDirs(repoPath string, gate *redaction.Gate) []string {
+	if strings.TrimSpace(repoPath) == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(repoPath)
+	if err != nil {
+		return nil
+	}
+	dirs := make([]string, 0, min(len(entries), maxTopLevelDirHints))
+	for _, entry := range entries {
+		// entry.Type().IsDir() is true only for real directories (never symlinks).
+		if !entry.Type().IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if skipTopLevelDirs[name] || !safeTopLevelDirRX.MatchString(name) {
+			continue
+		}
+		if gate != nil {
+			if v := gate.InspectJSON(map[string]any{"dir": name}); !v.Passed {
+				continue
+			}
+		}
+		dirs = append(dirs, name)
+	}
+	sort.Strings(dirs)
+	if len(dirs) > maxTopLevelDirHints {
+		dirs = dirs[:maxTopLevelDirHints]
+	}
+	return dirs
 }
 
 func (s *Server) sidecarMaxWorkerCalls() int {
@@ -122,6 +169,9 @@ func (s *Server) listSidecarAssets(ctx context.Context) []map[string]any {
 		if ap := s.cfg.Sidecar.RepoAllowedPaths[ref]; len(ap) > 0 {
 			entry["allowed_paths"] = slices.Clone(ap)
 		}
+		if dirs := safeTopLevelDirs(path, s.sidecarGate); len(dirs) > 0 {
+			entry["top_level_dirs"] = dirs
+		}
 		assets = append(assets, entry)
 	}
 
@@ -186,7 +236,7 @@ func (s *Server) buildSidecarTools() []toolDef {
 			tiers: controlAndDomain,
 			spec: spec(
 				"list_assets",
-				"List registered controlled assets (asset_ref handles, safe project aliases, allowed modes, and non-sensitive document section outline). Never exposes host paths.",
+				"List registered controlled assets (asset_ref handles, safe project aliases, allowed modes, sanitized top-level repo directory hints, and non-sensitive document section outline). Never exposes host paths.",
 				obj([]string{}, map[string]any{}),
 			),
 			handler: func(ctx context.Context, _ tier.Tier, args json.RawMessage) (any, error) {
@@ -206,7 +256,7 @@ func (s *Server) buildSidecarTools() []toolDef {
 			tiers: controlAndDomain,
 			spec: spec(
 				"l2_worker_run",
-				"Dispatch a natural-language engineering brief and focus questions to an isolated L2 native worker (mode: research | doc | code) on a registered asset_ref. Consolidate sub-questions into 1-2 calls; hard session budget enforced. All outputs pass OutboundRedactionGate before returning.",
+				"Dispatch a natural-language engineering brief and focus questions to an isolated L2 native worker (mode: research | doc | code) on a registered asset_ref. Consolidate sub-questions into 1-2 calls per asset, dispatch independent multi-asset calls in parallel in one turn, and include already-verified paths/modules when following up on the same asset; hard session budget enforced. All outputs pass OutboundRedactionGate before returning.",
 				obj([]string{"mode", "asset_ref", "task_brief"}, props),
 			),
 			handler: func(ctx context.Context, _ tier.Tier, args json.RawMessage) (any, error) {
