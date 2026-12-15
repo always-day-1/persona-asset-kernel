@@ -1577,7 +1577,7 @@ func (e *defaultSessionExecutor) executeResearchAgent(ctx context.Context, req m
 	targetTurn := max(5, maxTurns-6)
 	softStopTurn := max(targetTurn+1, maxTurns-3)
 	timeoutSec := e.effectiveSessionTimeoutSeconds(req)
-	softStopSec := max(60, timeoutSec*65/100)
+	softStopSec := max(60, timeoutSec*62/100)
 
 	topDirs, topFiles := collectTopLevelLayout(req.TargetPath)
 	promptMap := map[string]any{
@@ -1609,6 +1609,9 @@ func (e *defaultSessionExecutor) executeResearchAgent(ctx context.Context, req m
 			"NEGATIVE-CLAIM VERIFICATION RULE (MANDATORY): Before asserting ANY negative conclusion that a feature, script, runner, scheduled job, workflow, config, check, or guard does not exist in this repository (or exists only externally), you MUST run at least one repo-wide Glob AND repo-wide Grep sweep across the ENTIRE repository tree—explicitly covering non-primary, operational, deployment, automation, CI, and nested subdirectories (such as scripts, ops, deploy, ci, .github, .codebase, stability, config, systemd, plus nested scripts, deploy, and systemd subdirectories, and shell, service, timer, and YAML pipeline files). "+
 			"NEVER declare something absent after inspecting only the primary source directory or a single top-level folder. "+
 			"Whenever your report includes any negative claim, record the verified search scope in negative_claim_checks (array of {claim, searched_scope, keywords, confirmed_absent}) or gaps, naming the repo-relative directories and keywords searched (using plain comma-separated names, never leading slashes or slash-joined prose words). "+
+			"DEEP AUDIT & INVARIANT DISCIPLINE: "+
+			"(1) When auditing any guard, assertion, formal invariant, or confirmation property, trace EVERY caller, state transition, callback, fallback, and return path that constructs or mutates BOTH the checked subject value AND the comparison baseline or reference value—explicitly check whether any branch can rewrite the baseline alongside the subject (making the check tautological) or whether a differential property cancels out an unperturbed term. "+
+			"(2) When auditing a coverage mapping, classification ledger, or review table against underlying source items, NEVER stop after 3 to 8 illustrative examples: systematically inspect ALL mapped entries or categories to report exact counts and every misclassified ID or pattern, AND inspect review provenance and version notes (checking whether prior-round or auto-generated reviews were carried over without fresh verification against current requirements). "+
 			"Check exact line numbers, symbol/config-key names, and clearly separate verified facts from unverified gaps; never fabricate unseen code or contacts. "+
 			"STRICT FINAL JSON CONTRACT: Your final response MUST begin with '{' and end with '}' as ONLY one valid JSON object (ZERO markdown fences, ZERO prose before or after JSON) with fields: "+
 			"status (OK or PARTIAL), summary, findings (array of {path, lines, symbol, claim, verified}), recommendations, gaps, and optional negative_claim_checks (required whenever claiming something is absent from the repo). "+

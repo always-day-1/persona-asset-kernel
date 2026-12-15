@@ -14,30 +14,41 @@ import (
 
 func TestBuildRelayBudgetNoticeStages(t *testing.T) {
 	// Early turn with plenty of time produces no notice.
-	if msg, soft := buildRelayBudgetNotice(3, 20, 30*time.Second, 480*time.Second, false); msg != "" || soft {
-		t.Fatalf("early turn should not emit notice, got msg=%q soft=%v", msg, soft)
+	if msg, soft := buildRelayBudgetNotice(3, 20, 30*time.Second, 480*time.Second, 20*time.Second, 0); msg != "" || soft != 0 {
+		t.Fatalf("early turn should not emit notice, got msg=%q soft=%d", msg, soft)
 	}
 	// maxTurns-2 emits soft wrap-up.
-	msg, soft := buildRelayBudgetNotice(18, 20, 60*time.Second, 480*time.Second, false)
-	if !strings.Contains(msg, "BUDGET WRAP-UP") || !strings.Contains(msg, "turn 18 of 20") || !soft {
-		t.Fatalf("expected soft wrap-up at maxTurns-2, got msg=%q soft=%v", msg, soft)
+	msg, soft := buildRelayBudgetNotice(18, 20, 60*time.Second, 480*time.Second, 20*time.Second, 0)
+	if !strings.Contains(msg, "BUDGET WRAP-UP") || !strings.Contains(msg, "turn 18 of 20") || soft != 18 {
+		t.Fatalf("expected soft wrap-up at maxTurns-2, got msg=%q soft=%d", msg, soft)
 	}
 	// maxTurns-1 emits hard final-turn warning.
-	msg, soft = buildRelayBudgetNotice(19, 20, 60*time.Second, 480*time.Second, soft)
-	if !strings.Contains(msg, "FINAL TURN WARNING") || !strings.Contains(msg, "Do NOT invoke any tools") || !soft {
-		t.Fatalf("expected final turn warning at maxTurns-1, got msg=%q soft=%v", msg, soft)
+	msg, soft = buildRelayBudgetNotice(19, 20, 60*time.Second, 480*time.Second, 20*time.Second, soft)
+	if !strings.Contains(msg, "FINAL TURN WARNING") || !strings.Contains(msg, "Do NOT invoke any tools") || soft != 18 {
+		t.Fatalf("expected final turn warning at maxTurns-1, got msg=%q soft=%d", msg, soft)
 	}
-	// Wall-clock 68% triggers soft notice once, then 82% triggers hard notice.
-	msg, soft = buildRelayBudgetNotice(5, 36, 620*time.Second, 900*time.Second, false)
-	if !strings.Contains(msg, "BUDGET WRAP-UP") || !soft {
-		t.Fatalf("expected wall-clock soft notice at 68%%, got msg=%q soft=%v", msg, soft)
+	// Long 900s session: stays quiet at 620s (280s left > 210s reserve), fires soft wrap-up at 700s,
+	// and NEVER goes silent on the next turn (immediately escalates to FINAL TURN WARNING).
+	if msg, soft = buildRelayBudgetNotice(5, 36, 620*time.Second, 900*time.Second, 30*time.Second, 0); msg != "" || soft != 0 {
+		t.Fatalf("900s session should still have headroom at 620s, got msg=%q soft=%d", msg, soft)
 	}
-	if repeat, _ := buildRelayBudgetNotice(6, 36, 640*time.Second, 900*time.Second, soft); repeat != "" {
-		t.Fatalf("soft wall-clock notice should fire at most once before 82%%, got %q", repeat)
+	msg, soft = buildRelayBudgetNotice(6, 36, 700*time.Second, 900*time.Second, 30*time.Second, 0)
+	if !strings.Contains(msg, "BUDGET WRAP-UP") || soft != 6 {
+		t.Fatalf("expected wall-clock soft notice at 700s/900s, got msg=%q soft=%d", msg, soft)
 	}
-	msg, _ = buildRelayBudgetNotice(7, 36, 750*time.Second, 900*time.Second, soft)
+	msg, soft = buildRelayBudgetNotice(7, 36, 725*time.Second, 900*time.Second, 30*time.Second, soft)
+	if !strings.Contains(msg, "FINAL TURN WARNING") || soft != 6 {
+		t.Fatalf("turn after soft wrap-up must escalate to FINAL TURN WARNING (zero blind gap), got msg=%q soft=%d", msg, soft)
+	}
+	// Slow-pool adaptive headroom: 65s/req on 480s timeout triggers wrap-up at 290s (190s left <= 195s adaptive soft reserve)
+	// and hard final warning at 355s (125s left <= 130s adaptive hard reserve).
+	msg, soft = buildRelayBudgetNotice(5, 20, 290*time.Second, 480*time.Second, 65*time.Second, 0)
+	if !strings.Contains(msg, "BUDGET WRAP-UP") || soft != 5 {
+		t.Fatalf("expected adaptive soft wrap-up for slow pool at 290s/480s, got msg=%q soft=%d", msg, soft)
+	}
+	msg, _ = buildRelayBudgetNotice(5, 20, 355*time.Second, 480*time.Second, 65*time.Second, 0)
 	if !strings.Contains(msg, "FINAL TURN WARNING") {
-		t.Fatalf("expected wall-clock final warning at 82%%, got %q", msg)
+		t.Fatalf("expected adaptive final warning for slow pool at 355s/480s, got %q", msg)
 	}
 }
 

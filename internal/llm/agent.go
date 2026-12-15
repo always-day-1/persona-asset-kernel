@@ -419,11 +419,12 @@ type modelRelay struct {
 	sessionTimeout time.Duration
 	thinking       map[string]any
 
-	mu          sync.Mutex
-	requests    int
-	msgTurns    int
-	softNoticed bool
-	violations  int
+	mu              sync.Mutex
+	requests        int
+	msgTurns        int
+	softNoticedTurn int
+	maxReqDur       time.Duration
+	violations      int
 }
 
 func (relay *modelRelay) deny(w http.ResponseWriter, status int) {
@@ -436,30 +437,64 @@ func (relay *modelRelay) deny(w http.ResponseWriter, status int) {
 // buildRelayBudgetNotice returns a compact turn/wall-clock closeout reminder
 // when a worktree_agent session approaches its hard max-turns or wall-clock
 // deadline, so models stop calling tools in time to emit a valid JSON report
-// rather than terminating empty-handed with error_max_turns.
-func buildRelayBudgetNotice(msgTurn, maxTurns int, elapsed, timeout time.Duration, softNoticed bool) (string, bool) {
+// rather than terminating empty-handed with error_max_turns or timeout.
+// Once soft wrap-up fires on a turn, every subsequent turn escalates directly
+// to FINAL TURN WARNING so slow pools never drift silently into a hard timeout.
+func buildRelayBudgetNotice(msgTurn, maxTurns int, elapsed, timeout, maxReqDur time.Duration, softNoticedTurn int) (string, int) {
 	if maxTurns < 4 || msgTurn <= 0 {
-		return "", softNoticed
+		return "", softNoticedTurn
 	}
 	timePart := ""
+	nearHardWall := false
+	nearSoftWall := false
 	if timeout >= 60*time.Second {
 		timePart = fmt.Sprintf(", elapsed %ds/%ds", int(elapsed.Seconds()), int(timeout.Seconds()))
+		remaining := timeout - elapsed
+		baseHard := timeout * 25 / 100
+		if baseHard > 150*time.Second {
+			baseHard = 150 * time.Second
+		}
+		hardCap := timeout * 42 / 100
+		hardReserve := baseHard
+		if adaptive := maxReqDur * 2; adaptive > hardReserve {
+			hardReserve = adaptive
+		}
+		if hardReserve > hardCap {
+			hardReserve = hardCap
+		}
+		baseSoft := timeout * 38 / 100
+		if baseSoft > 210*time.Second {
+			baseSoft = 210 * time.Second
+		}
+		softCap := timeout * 52 / 100
+		softReserve := baseSoft
+		if adaptive := hardReserve + maxReqDur; adaptive > softReserve {
+			softReserve = adaptive
+		}
+		if softReserve > softCap {
+			softReserve = softCap
+		}
+		nearHardWall = remaining <= hardReserve
+		nearSoftWall = softNoticedTurn == 0 && remaining <= softReserve
 	}
-	nearHardWall := timeout >= 60*time.Second && elapsed >= timeout*82/100
-	if msgTurn >= maxTurns-1 || nearHardWall {
+	afterSoftTurn := softNoticedTurn > 0 && msgTurn > softNoticedTurn
+	if msgTurn >= maxTurns-1 || nearHardWall || afterSoftTurn {
+		nextSoft := softNoticedTurn
+		if nextSoft == 0 {
+			nextSoft = msgTurn
+		}
 		return fmt.Sprintf(
 			"<budget-notice>FINAL TURN WARNING (turn %d of %d%s): Do NOT invoke any tools on this turn—calling a tool will trigger error_max_turns or timeout and discard your report. Output ONLY one complete, valid, redaction-compliant raw JSON object now (starting with '{' and ending with '}', zero markdown fences, zero surrounding prose).</budget-notice>",
 			msgTurn, maxTurns, timePart,
-		), true
+		), nextSoft
 	}
-	nearSoftWall := timeout >= 60*time.Second && elapsed >= timeout*68/100 && !softNoticed
-	if msgTurn == maxTurns-2 || nearSoftWall {
+	if (msgTurn == maxTurns-2 && softNoticedTurn == 0) || nearSoftWall {
 		return fmt.Sprintf(
 			"<budget-notice>BUDGET WRAP-UP (turn %d of %d%s): Stop new exploration. Finish your final verification step now (if coding, run your final verbose test command now and make no further edits) so your very next response emits ONLY the complete raw JSON object with zero tool calls.</budget-notice>",
 			msgTurn, maxTurns, timePart,
-		), true
+		), msgTurn
 	}
-	return "", softNoticed
+	return "", softNoticedTurn
 }
 
 // appendUserBudgetNotice appends notice to the trailing user message of an
@@ -551,12 +586,23 @@ func (relay *modelRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if !relay.startedAt.IsZero() {
 				elapsed = time.Since(relay.startedAt)
 			}
-			notice, relay.softNoticed = buildRelayBudgetNotice(relay.msgTurns, relay.maxTurns, elapsed, relay.sessionTimeout, relay.softNoticed)
+			notice, relay.softNoticedTurn = buildRelayBudgetNotice(relay.msgTurns, relay.maxTurns, elapsed, relay.sessionTimeout, relay.maxReqDur, relay.softNoticedTurn)
 		}
 	}
 	relay.mu.Unlock()
 	if r.URL.Path == "/v1/messages" && (notice != "" || relay.thinking != nil) {
 		body = transformRelayMessagesBody(body, notice, relay.thinking)
+	}
+	reqStart := time.Now()
+	if r.URL.Path == "/v1/messages" {
+		defer func() {
+			dur := time.Since(reqStart)
+			relay.mu.Lock()
+			if dur > relay.maxReqDur {
+				relay.maxReqDur = dur
+			}
+			relay.mu.Unlock()
+		}()
 	}
 	target := *relay.upstream
 	target.Path = strings.TrimSuffix(target.Path, "/") + r.URL.Path

@@ -149,6 +149,9 @@ func TestResearchDocAndSynthPromptsFrontLoadRedactionAndBatching(t *testing.T) {
 	resSys := stub.reqs[0].SystemPrompt
 	for _, must := range []string{
 		"NEVER waste turns calling only 1 Read/Grep/Glob per turn",
+		"DEEP AUDIT & INVARIANT DISCIPLINE",
+		"rewrite the baseline alongside the subject",
+		"NEVER stop after 3 to 8 illustrative examples",
 		"STRICT FINAL JSON CONTRACT",
 		"OUTBOUND REDACTION & ABSTRACTION RULES",
 		"ZERO raw JSON/YAML/CSV/log/trace records",
