@@ -27,7 +27,7 @@ const (
 	maxSynthesisNoteRunes   = 28000
 	maxL2TopLevelDirs       = 48
 	maxL2TopLevelFiles      = 32
-	maxRecentTestRuns       = 4
+	maxRecentTestRuns       = 6
 
 	// l2OutboundRedactionGuidance front-loads the verified OutboundRedactionGate
 	// compliance boundary into L2 first-round and trajectory-synthesis prompts so
@@ -1775,7 +1775,8 @@ func (e *defaultSessionExecutor) runCodeAgentInCopy(ctx context.Context, req mcp
 			"(1) Discover first (Turns 1-3): use top_level_dirs and top_level_files directly (skip blind root LS) to inspect build/test manifests (go.mod, Cargo.toml, package.json, Makefile), target implementation files, existing test files/conventions, and exact type or component prop definitions in parallel—never guess external or UI component props without checking repo types/usages first. "+
 			"(2) Minimal, complete edits: apply clean minimal fixes strictly inside allowed_paths covering EVERY requested edge condition, error/fallback branch, and caller entry point, with zero out-of-scope churn. "+
 			"(3) Persistent regression tests and authoritative final test run: add deterministic regression tests matching the repository's existing test layout (when the repo uses dedicated test files, add tests there alongside any inline tests; NEVER substitute ad-hoc inline scripts for real repository or suite tests). "+
-			"Run static checks or builds (such as go vet, tsc, cargo check) BEFORE your final verbose test command, then run the targeted verbose test suite and any available offline repo test scripts LAST (for example `go test -v -race`, `cargo test --offline`, `node --test`) so the final command emits exact countable pass/fail/skip receipts with exit code 0. Do NOT edit files after that final green run. "+
+			"Run static checks, builds (such as go vet, tsc, cargo check), and any broad or repository-wide offline suites FIRST (if unrelated sibling packages fail due to sandbox environment limits such as loopback-only networking, note them transparently in gaps). "+
+			"ALWAYS run the targeted verbose test suite covering all modified packages or modules LAST (for example `go test -v -race ./<modified-pkg>/...`, `cargo test --offline -p <crate>`, `node --test <target-tests>`), WITHOUT piping output through `tail`, `head`, `grep -c`, or `wc -l` that strips test-runner summary lines, so the final test command emits exact countable pass/fail/skip receipts with exit code 0. Do NOT edit files after that final green run. "+
 			"(4) Clean closeout before budget wall: delete any scratch probe files you created (such as zz_scratch* or .tmp_* files) and never leave compiled binaries in the working copy. "+
 			"As soon as tests pass with exit code 0, 0 failures, and 0 skips—OR upon approaching turn %d or %ds elapsed or receiving any <budget-notice> final-turn warning—STOP calling tools immediately and emit your final JSON response. "+
 			"STRICT FINAL JSON CONTRACT: Your final response MUST begin with '{' and end with '}' as ONLY one valid JSON object (ZERO markdown fences, ZERO prose before or after JSON) with fields: "+

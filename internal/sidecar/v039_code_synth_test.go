@@ -49,6 +49,8 @@ func TestSelectAuthoritativeTestRunPreservesCountsAcrossTrailingVet(t *testing.T
 	many := []llm.TestRunSummary{
 		{Category: "go_build", Status: "passed"},
 		{Category: "go_test", Status: "failed", ExitCode: 1, Failed: 1, CountUnit: "tests", Stale: true},
+		{Category: "go_test", Status: "failed", ExitCode: 1, Failed: 2, CountUnit: "tests", Stale: true},
+		{Category: "go_vet", Status: "passed"},
 		{Category: "go_test", Status: "passed", Passed: 8, CountUnit: "tests"},
 		{Category: "go_vet", Status: "passed"},
 		{Category: "tsc", Status: "passed"},
@@ -114,6 +116,8 @@ func TestCodeAgentPromptIncludesLayoutBudgetWorkflowAndFrontLoadedRedaction(t *t
 		"ZERO raw JSON/YAML/CSV/log/trace records",
 		"ZERO labeled entity IDs",
 		"ZERO versioned resource keys",
+		"ALWAYS run the targeted verbose test suite covering all modified packages or modules LAST",
+		"WITHOUT piping output through",
 	} {
 		if !strings.Contains(req.SystemPrompt, must) {
 			t.Fatalf("code system prompt missing %q", must)

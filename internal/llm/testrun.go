@@ -55,8 +55,10 @@ func classifyTestCommand(command string) string {
 }
 
 var (
+	ansiEscapeRX   = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
 	exitCodeLine   = regexp.MustCompile(`(?m)^(?:Error:\s*)?Exit code:?\s*(-?\d+)`)
 	goTestCase     = regexp.MustCompile(`(?m)^\s*--- (PASS|FAIL|SKIP):`)
+	goTestJSONCase = regexp.MustCompile(`"Action"\s*:\s*"(pass|fail|skip)"[^}\n]*"Test"\s*:\s*"[^"]+"|"Test"\s*:\s*"[^"]+"[^}\n]*"Action"\s*:\s*"(pass|fail|skip)"`)
 	goPackageOK    = regexp.MustCompile(`(?m)^ok\s+\S+`)
 	goPackageFail  = regexp.MustCompile(`(?m)^FAIL\s+\S+`)
 	cargoResult    = regexp.MustCompile(`test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored`)
@@ -73,13 +75,14 @@ var (
 // summarizeTestRun builds the receipt for one finished test or build command
 // from its full tool result text.
 func summarizeTestRun(category, output string, isError bool) TestRunSummary {
+	clean := ansiEscapeRX.ReplaceAllString(output, "")
 	run := TestRunSummary{Category: category}
-	if match := exitCodeLine.FindStringSubmatch(output); match != nil {
+	if match := exitCodeLine.FindStringSubmatch(clean); match != nil {
 		run.ExitCode, _ = strconv.Atoi(match[1])
 	} else if isError {
 		run.ExitCode = 1
 	}
-	parseTestCounts(&run, output)
+	parseTestCounts(&run, clean)
 	switch {
 	case run.ExitCode != 0 || run.Failed > 0:
 		run.Status = "failed"
@@ -110,6 +113,24 @@ func parseTestCounts(run *TestRunSummary, output string) {
 			case "FAIL":
 				run.Failed++
 			case "SKIP":
+				run.Skipped++
+			}
+		}
+		run.CountUnit = "tests"
+		return
+	}
+	if jcases := goTestJSONCase.FindAllStringSubmatch(output, -1); jcases != nil {
+		for _, m := range jcases {
+			act := m[1]
+			if act == "" {
+				act = m[2]
+			}
+			switch act {
+			case "pass":
+				run.Passed++
+			case "fail":
+				run.Failed++
+			case "skip":
 				run.Skipped++
 			}
 		}

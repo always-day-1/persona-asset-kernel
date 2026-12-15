@@ -208,3 +208,23 @@ func TestClassifyMakeUTAndStaleMarkingAfterEdit(t *testing.T) {
 		t.Fatalf("test run after Edit must not be Stale, got %+v", stream.TestRuns[1])
 	}
 }
+
+func TestSummarizeTestRunStripsANSIAndParsesGoTestJSON(t *testing.T) {
+	ansiOut := "\x1b[32m--- PASS: TestAlpha (0.01s)\x1b[0m\n\x1b[32m--- PASS: TestBeta (0.02s)\x1b[0m\n"
+	got := summarizeTestRun("go_test", ansiOut, false)
+	if got.Status != "passed" || got.Passed != 2 || got.Failed != 0 || got.CountUnit != "tests" {
+		t.Fatalf("ANSI go test output not parsed: %+v", got)
+	}
+
+	jsonOut := strings.Join([]string{
+		`{"Action":"run","Package":"demo/pkg","Test":"TestOne"}`,
+		`{"Action":"pass","Package":"demo/pkg","Test":"TestOne","Elapsed":0.01}`,
+		`{"Action":"pass","Package":"demo/pkg","Test":"TestTwo","Elapsed":0.01}`,
+		`{"Action":"skip","Package":"demo/pkg","Test":"TestThree","Elapsed":0.00}`,
+		`{"Action":"pass","Package":"demo/pkg","Elapsed":0.02}`,
+	}, "\n")
+	gotJSON := summarizeTestRun("go_test", jsonOut, false)
+	if gotJSON.Status != "passed" || gotJSON.Passed != 2 || gotJSON.Skipped != 1 || gotJSON.CountUnit != "tests" {
+		t.Fatalf("go test -json output not parsed: %+v", gotJSON)
+	}
+}
