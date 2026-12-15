@@ -32,6 +32,7 @@ const node = realpathSync(process.execPath);
 const EXPECTED_L1_TOOLS = ['l2_worker_run', 'list_assets'];
 const cases = JSON.parse(readFileSync(join(here, 'preflight-cases.json'), 'utf8'));
 
+const isDarwin = process.platform === 'darwin';
 function findBwrap() {
   const candidates = [process.env.BOTMUX_TEST_BWRAP, join(process.env.HOME ?? '', '.local/bin/bwrap'), ...(process.env.PATH ?? '').split(delimiter).map(dir => join(dir, 'bwrap'))];
   for (const candidate of candidates) {
@@ -39,6 +40,10 @@ function findBwrap() {
   }
 }
 const bwrap = findBwrap();
+const sandboxExec = isDarwin && existsSync('/usr/bin/sandbox-exec') ? '/usr/bin/sandbox-exec' : undefined;
+const sandboxBin = isDarwin ? sandboxExec : bwrap;
+const sandboxSkip = !sandboxBin && (isDarwin ? 'sandbox-exec not installed' : 'bwrap not installed');
+const sandboxConfigField = () => (isDarwin ? { sandbox_exec: sandboxExec } : { bwrap });
 
 /** A line-delimited mock kernel on a 0600 socket that records traffic. */
 function startKernel(path, { serverName = 'persona-asset-kernel', tools = EXPECTED_L1_TOOLS, mode = 0o600 } = {}) {
@@ -91,7 +96,8 @@ function startKernel(path, { serverName = 'persona-asset-kernel', tools = EXPECT
 }
 
 function fixture() {
-  const dir = mkdtempSync(join(tmpdir(), 'botmux-plugin-test-'));
+  const base = isDarwin && tmpdir().length > 40 ? '/private/tmp' : tmpdir();
+  const dir = mkdtempSync(join(base, 'bm-test-'));
   const sockDir = join(dir, 'private');
   mkdirSync(sockDir, { mode: 0o700 });
   return { dir, socket: join(sockDir, 'l1.sock'), l2: join(sockDir, 'l2.sock') };
@@ -332,6 +338,12 @@ test('trust chain checks parent directory write bits and dependency trees', t =>
   const file = join(shared, 'tool');
   writeFileSync(file, '', { mode: 0o755 });
   assert.equal(checkedFile(file), file);
+  const userLink = join(shared, 'tool-link');
+  symlinkSync(file, userLink);
+  assert.throws(() => checkedFile(userLink), /Unsafe runtime path/);
+  const dirLink = join(dir, 'shared-link');
+  symlinkSync(shared, dirLink);
+  assert.throws(() => checkSnapshotDirectory(dirLink), /Unsafe plugin directory/);
   chmodSync(shared, 0o777);
   assert.throws(() => checkedFile(file), /Untrusted runtime directory/);
   chmodSync(shared, 0o755);
@@ -397,18 +409,21 @@ async function sandboxFixture(t) {
   writeFileSync(join(dir, 'git-credentials'), 'controlled');
   writeFileSync(join(home, '.claude', 'settings.json'), '{"hooks":{"PreToolUse":[]}}');
   writeFileSync(join(work, 'notes.md'), 'open work');
+  const credSockPath = join(creds, 'cred.sock');
+  const credSock = await startKernel(credSockPath);
+  t.after(() => credSock.close());
   const configPath = writeConfig(dir, {
-    socket, bwrap, node,
+    socket, ...sandboxConfigField(), node,
     controlled_paths: [join(dir, 'controlled')],
     controlled_credential_paths: ['~/.config/docs-cli', join(dir, 'git-credentials'), '~/.absent-cli'],
     controlled_env_keys: ['CONTROLLED_TOKEN'],
     controlled_domains: ['docs.controlled.example'],
     secrets: ['rawDocToken42'],
   });
-  return { dir, socket, l2, kernel, inner, home, controlled: join(dir, 'controlled'), repo, creds, work, configPath };
+  return { dir, socket, l2, kernel, inner, credSock, credSockPath, home, controlled: join(dir, 'controlled'), repo, creds, work, configPath };
 }
 
-test('beforeAgentSpawn fails closed on unsupported, remote, controlled-cwd and unsafe-socket launches', { skip: !bwrap && 'bwrap not installed' }, async t => {
+test('beforeAgentSpawn fails closed on unsupported, remote, controlled-cwd and unsafe-socket launches', { skip: sandboxSkip }, async t => {
   const f = await sandboxFixture(t);
   const launch = { cliId: 'codex', bin: '/bin/true', args: [], cwd: f.work, env: { HOME: f.home }, backendType: 'pty' };
   const spawnWith = (overrides, options = { configPath: f.configPath }) => beforeAgentSpawn({ ...launch, ...overrides }, options);
@@ -421,27 +436,31 @@ test('beforeAgentSpawn fails closed on unsupported, remote, controlled-cwd and u
   await assert.rejects(spawnWith({}), /L1 socket unavailable/);
   chmodSync(f.socket, 0o600);
   const plan = await spawnWith({});
-  assert.equal(plan.bin, bwrap);
+  assert.equal(plan.bin, sandboxBin);
   assert.equal(plan.cwd, f.work);
   for (const banned of ['--unshare-all', '--clearenv', '--unshare-net', '--setting-sources', '--new-session']) assert.ok(!plan.args.includes(banned), banned);
 });
 
-test('real bwrap: controlled assets are hidden, everything else stays reachable and the 2-tool L1 bridge round-trips', { skip: !bwrap && 'bwrap not installed' }, async t => {
+test('real sandbox: controlled assets are hidden, everything else stays reachable and the 2-tool L1 bridge round-trips', { skip: sandboxSkip }, async t => {
   const f = await sandboxFixture(t);
   const loopback = createServer(conn => conn.end('loopback-ok'));
   await new Promise(resolve => loopback.listen(0, '127.0.0.1', resolve));
   t.after(() => loopback.close());
   const probe = join(f.dir, 'probe.mjs');
   writeFileSync(probe, `
-import { readFileSync, readdirSync, writeFileSync, readlinkSync } from 'node:fs';
+import { existsSync, linkSync, readFileSync, readdirSync, writeFileSync, readlinkSync, renameSync, rmSync } from 'node:fs';
 import { connect } from 'node:net';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 const [,, ...argv] = process.argv;
 const spec = JSON.parse(argv[argv.indexOf('--mcp-config') + 1]).mcpServers.asset_kernel;
 const input = JSON.parse(process.env.PROBE_INPUT);
 const read = path => { try { return readFileSync(path, 'utf8'); } catch (err) { return 'ERR:' + err.code; } };
 const list = path => { try { return readdirSync(path); } catch (err) { return 'ERR:' + err.code; } };
 const write = path => { try { writeFileSync(path, 'x'); return 'written'; } catch (err) { return 'ERR:' + err.code; } };
+const tryRename = (src, dst) => { try { renameSync(src, dst); return 'renamed'; } catch (err) { return 'ERR:' + err.code; } };
+const tryLink = (src, dst) => { try { linkSync(src, dst); return 'linked'; } catch (err) { return 'ERR:' + err.code; } };
+const trySiblingCycle = path => { try { writeFileSync(path, 'ok'); rmSync(path); return 'ok'; } catch (err) { return 'ERR:' + err.code; } };
+const tryExec = (cmd, args) => { const r = spawnSync(cmd, args, { encoding: 'utf8' }); return r.error ? 'ERR:' + r.error.code : 'RC:' + r.status; };
 const dial = (target, port) => new Promise(resolve => {
   const socket = port ? connect(port, target) : connect(target);
   let data = '';
@@ -450,15 +469,29 @@ const dial = (target, port) => new Promise(resolve => {
   socket.on('connect', () => { if (!port) { socket.destroy(); resolve('connected'); } });
   socket.on('error', err => resolve('ERR:' + err.code));
 });
+const isMac = process.platform === 'darwin';
 const out = {
   argv,
   repoFile: read(input.repoFile), repoDir: list(input.repoDir), repoWrite: write(input.repoDir + '/new.go'),
   credFile: read(input.credFile), credDir: list(input.credDir), gitCredentials: read(input.gitCredentials),
+  credSock: await dial(input.credSock),
+  renameRootParent: isMac ? tryRename(input.rootDir, input.rootDir + '_moved') : null,
+  renameCredParent: isMac ? tryRename(input.credParent, input.credParent + '_moved') : null,
+  hardlinkL2: isMac ? tryLink(input.l2, input.workDir + '/hl_l2.sock') : null,
+  hardlinkRepo: isMac ? tryLink(input.repoFile, input.workDir + '/hl_repo.go') : null,
+  hardlinkConfig: isMac ? tryLink(input.configPath, input.workDir + '/hl_cfg.json') : null,
+  repoExists: isMac ? existsSync(input.repoFile) : null,
+  parentPsLeaked: isMac ? (spawnSync('/bin/ps', ['eww', String(process.ppid)], { encoding: 'utf8' }).stdout ?? '').includes('PARENT_ONLY_CANARY') : null,
+  launchctlExec: isMac ? tryExec('/bin/launchctl', ['help']) : null,
+  osascriptExec: isMac ? tryExec('/usr/bin/osascript', ['-e', 'return 1']) : null,
+  mdfindExec: isMac ? tryExec('/usr/bin/mdfind', ['-count', 'test']) : null,
+  siblingWorkCycle: trySiblingCycle(input.workSibling),
   pluginConfig: read(input.configPath),
   hookConfig: read(input.hookConfig), workFile: read(input.workFile),
   env: { controlled: process.env.CONTROLLED_TOKEN ?? null, normal: process.env.NORMAL_KEY ?? null, plugin: process.env.BOTMUX_RUNTIME_PLUGIN ?? null, home: process.env.HOME },
   socketDir: list(input.socketDir), l2: await dial(input.l2), loopback: await dial('127.0.0.1', input.port),
-  pids: readdirSync('/proc').filter(name => /^\\d+$/.test(name)).length, netns: readlinkSync('/proc/self/ns/net'),
+  pids: process.platform === 'linux' ? readdirSync('/proc').filter(name => /^\\d+$/.test(name)).length : null,
+  netns: process.platform === 'linux' ? readlinkSync('/proc/self/ns/net') : null,
   cwd: process.cwd(),
 };
 const bridge = spawn(spec.command, spec.args, { stdio: ['pipe', 'pipe', 'inherit'] });
@@ -494,12 +527,19 @@ process.stdout.write(JSON.stringify(out));
       HOME: f.home, PATH: process.env.PATH, NORMAL_KEY: 'kept', CONTROLLED_TOKEN: 'secret', BOTMUX_RUNTIME_PLUGIN: join(here, 'index.mjs'),
       PROBE_INPUT: JSON.stringify({
         repoFile: join(f.repo, 'main.go'), repoDir: f.controlled, credFile: join(f.creds, 'token.json'), credDir: f.creds,
+        credSock: f.credSockPath, rootDir: f.dir, credParent: dirname(f.creds), workDir: f.work, workSibling: join(f.work, 'ephemeral.txt'),
         gitCredentials: join(f.dir, 'git-credentials'), configPath: f.configPath, hookConfig: join(f.home, '.claude', 'settings.json'),
         workFile: join(f.work, 'notes.md'), socketDir: dirname(f.socket), l2: f.l2, port: loopback.address().port,
       }),
     },
     backendType: 'tmux',
   }, { configPath: f.configPath });
+  const savedCanary = process.env.PARENT_ONLY_CANARY;
+  process.env.PARENT_ONLY_CANARY = 'secret-parent-env';
+  t.after(() => {
+    if (savedCanary === undefined) delete process.env.PARENT_ONLY_CANARY;
+    else process.env.PARENT_ONLY_CANARY = savedCanary;
+  });
   const child = spawn(plan.bin, plan.args, { cwd: plan.cwd, env: plan.env });
   let stdout = '';
   let stderr = '';
@@ -511,22 +551,43 @@ process.stdout.write(JSON.stringify(out));
   t.diagnostic(JSON.stringify({ ...out, argv: out.argv.map(arg => arg.length > 40 ? arg.slice(0, 40) + '…' : arg) }));
 
   assert.equal(out.argv.at(-1), '-starts with a dash');
-  assert.deepEqual(out.repoDir, []);
-  assert.equal(out.repoFile, 'ERR:ENOENT');
-  assert.equal(out.repoWrite, 'ERR:EROFS');
-  assert.deepEqual(out.credDir, []);
+  if (isDarwin) {
+    assert.match(out.repoDir, /^ERR:(EPERM|EACCES)$/);
+    assert.match(out.repoFile, /^ERR:(EPERM|EACCES)$/);
+    assert.match(out.repoWrite, /^ERR:(EPERM|EACCES|EROFS)$/);
+    assert.match(out.credDir, /^ERR:(EPERM|EACCES)$/);
+    assert.match(out.socketDir, /^ERR:(EPERM|EACCES)$/);
+    assert.match(out.renameRootParent, /^ERR:(EPERM|EACCES)$/);
+    assert.match(out.renameCredParent, /^ERR:(EPERM|EACCES)$/);
+    assert.match(out.hardlinkL2, /^ERR:(EPERM|EACCES)$/);
+    assert.match(out.hardlinkRepo, /^ERR:(EPERM|EACCES)$/);
+    assert.match(out.hardlinkConfig, /^ERR:(EPERM|EACCES)$/);
+    assert.equal(out.repoExists, false);
+    assert.equal(out.parentPsLeaked, false);
+    assert.match(out.launchctlExec, /^ERR:(EPERM|EACCES)$/);
+    assert.match(out.osascriptExec, /^ERR:(EPERM|EACCES)$/);
+    assert.match(out.mdfindExec, /^ERR:(EPERM|EACCES)$/);
+  } else {
+    assert.deepEqual(out.repoDir, []);
+    assert.equal(out.repoFile, 'ERR:ENOENT');
+    assert.equal(out.repoWrite, 'ERR:EROFS');
+    assert.deepEqual(out.credDir, []);
+    assert.deepEqual(out.socketDir, ['l1.sock']);
+    assert.ok(out.pids < 10, 'host processes must not be visible');
+    assert.equal(out.netns, (await import('node:fs')).readlinkSync('/proc/self/ns/net'), 'host network namespace kept');
+  }
+  assert.equal(out.siblingWorkCycle, 'ok');
+  assert.match(out.credSock, /^ERR:/);
+  assert.equal(f.credSock.connections, 0, 'controlled credential socket never reached');
   assert.match(out.credFile, /^ERR:/);
   assert.ok(!out.gitCredentials.includes('controlled'));
   assert.ok(!out.pluginConfig.includes('rawDocToken42') && !out.pluginConfig.includes('docs.controlled'));
   assert.equal(out.hookConfig, '{"hooks":{"PreToolUse":[]}}');
   assert.equal(out.workFile, 'open work');
-  assert.equal(out.cwd, f.work);
+  assert.equal(realpathSync(out.cwd), realpathSync(f.work));
   assert.deepEqual(out.env, { controlled: null, normal: 'kept', plugin: null, home: f.home });
-  assert.deepEqual(out.socketDir, ['l1.sock']);
   assert.match(out.l2, /^ERR:/);
   assert.equal(out.loopback, 'loopback-ok');
-  assert.ok(out.pids < 10, 'host processes must not be visible');
-  assert.equal(out.netns, (await import('node:fs')).readlinkSync('/proc/self/ns/net'), 'host network namespace kept');
 
   assert.equal(out.mcp[1].result.serverInfo.name, 'persona-asset-kernel');
   assert.deepEqual(out.mcp[2].result.tools.map(tool => tool.name).sort(), EXPECTED_L1_TOOLS);
@@ -540,7 +601,7 @@ process.stdout.write(JSON.stringify(out));
 const REAL_CLIS = { 'claude-code': 'claude', codex: 'codex', antigravity: 'agy', pi: 'pi' };
 for (const [cliId, command] of Object.entries(REAL_CLIS)) {
   const found = (process.env.PATH ?? '').split(delimiter).map(dir => join(dir, command)).find(path => existsSync(path));
-  test(`real bwrap: ${cliId} starts with its own HOME, PATH and injected kernel MCP`, { skip: (!bwrap || !found) && `${command} or bwrap not installed` }, async t => {
+  test(`real sandbox: ${cliId} starts with its own HOME, PATH and injected kernel MCP`, { skip: (!sandboxBin || !found) && `${command} or sandbox not installed` }, async t => {
     const f = await sandboxFixture(t);
     const plan = await beforeAgentSpawn(
       { cliId, bin: realpathSync(found), args: ['--version'], cwd: f.work, env: { ...process.env }, backendType: 'pty' },
@@ -689,7 +750,7 @@ test('controlled_env_keys rejects required BotMux PR #5143 channel, lifecycle an
   assert.deepEqual(ok.controlled_env_keys, ['APP_SECRET_TOKEN']);
 });
 
-test('beforeAgentSpawn enforces host conflicts, preserves BotMux channel keys and meets PR #5143 return guards', { skip: !bwrap && 'bwrap not installed' }, async t => {
+test('beforeAgentSpawn enforces host conflicts, preserves BotMux channel keys and meets PR #5143 return guards', { skip: sandboxSkip }, async t => {
   const f = await sandboxFixture(t);
   const botmuxHome = join(f.home, '.botmux');
   mkdirSync(botmuxHome, { recursive: true });
@@ -746,7 +807,7 @@ test('beforeAgentSpawn enforces host conflicts, preserves BotMux channel keys an
   );
 });
 
-test('PR #5143 snapshot binding: plugin runs from content-addressed snapshot filename and checks dir writability', { skip: !bwrap && 'bwrap not installed' }, async t => {
+test('PR #5143 snapshot binding: plugin runs from content-addressed snapshot filename and checks dir writability', { skip: sandboxSkip }, async t => {
   const f = await sandboxFixture(t);
   const snapDir = join(f.dir, 'plugin-snap-test');
   mkdirSync(snapDir, { mode: 0o700 });
@@ -761,7 +822,7 @@ test('PR #5143 snapshot binding: plugin runs from content-addressed snapshot fil
     { cliId: 'codex', bin: '/bin/true', args: [], cwd: f.work, env: { HOME: f.home }, backendType: 'pty' },
     { configPath: f.configPath },
   );
-  assert.equal(plan.bin, bwrap);
+  assert.equal(plan.bin, sandboxBin);
 
   assert.equal(checkSnapshotDirectory(snapDir), snapDir);
   try {
@@ -774,7 +835,7 @@ test('PR #5143 snapshot binding: plugin runs from content-addressed snapshot fil
   }
 });
 
-test('L1 Sidecar guidance injects cleanly for claude-code and pi without clobbering BotMux prompts or codex/antigravity', { skip: !bwrap && 'bwrap not installed' }, async t => {
+test('L1 Sidecar guidance injects cleanly for claude-code and pi without clobbering BotMux prompts or codex/antigravity', { skip: sandboxSkip }, async t => {
   const merged = withL1Instructions(
     'claude-code',
     ['--dangerously-skip-permissions', '--append-system-prompt', 'botmux routing', '--', '--append-system-prompt', 'user text'],
@@ -797,7 +858,7 @@ test('L1 Sidecar guidance injects cleanly for claude-code and pi without clobber
 
   const f = await sandboxFixture(t);
   const guidanceConfig = writeConfig(f.dir, {
-    socket: f.socket, bwrap, node,
+    socket: f.socket, ...sandboxConfigField(), node,
     controlled_paths: [f.controlled],
   });
 
@@ -821,7 +882,7 @@ test('L1 Sidecar guidance injects cleanly for claude-code and pi without clobber
   }
 
   const disabledConfig = writeConfig(f.dir, {
-    socket: f.socket, bwrap, node,
+    socket: f.socket, ...sandboxConfigField(), node,
     controlled_paths: [f.controlled],
     l1_path_guidance: false,
   });
@@ -834,7 +895,7 @@ test('L1 Sidecar guidance injects cleanly for claude-code and pi without clobber
   const instPath = join(f.dir, 'instructions.md');
   writeFileSync(instPath, 'Rule 1: call list_assets before l2_worker_run.\n', { mode: 0o600 });
   const fileConfig = writeConfig(f.dir, {
-    socket: f.socket, bwrap, node,
+    socket: f.socket, ...sandboxConfigField(), node,
     controlled_paths: [f.controlled],
     instructions_file: instPath,
   });
@@ -885,7 +946,7 @@ test('Pi extension appends ASSET_KERNEL_L1_INSTRUCTIONS on before_agent_start', 
   assert.deepEqual(ok.details.echo, { mode: 'research', asset_ref: 'demo', task_brief: 'inspect' });
 });
 
-test('preflight CLI (--check) reports clean and conflicting host layouts accurately', { skip: !bwrap && 'bwrap not installed' }, async t => {
+test('preflight CLI (--check) reports clean and conflicting host layouts accurately', { skip: sandboxSkip }, async t => {
   const f = await sandboxFixture(t);
   const botmuxHome = join(f.home, '.botmux');
   mkdirSync(botmuxHome, { recursive: true });

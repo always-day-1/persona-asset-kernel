@@ -67,6 +67,11 @@ func (k *Kernel) snapshotPaths(ctx context.Context, root string, targets []strin
 	if err != nil || !info.IsDir() {
 		return nil, errScope
 	}
+	realRoot, err := canonicalDir(root)
+	if err != nil {
+		return nil, err
+	}
+	root = realRoot
 	args := []string{"--literal-pathspecs", "ls-files", "-z", "--stage", "--cached", "--others", "--exclude-standard", "--"}
 	requested := map[string]bool{}
 	for _, rel := range targets {
@@ -194,6 +199,9 @@ func replaceObject(snap *wtSnapshot, rel string, expected, target fileState, cre
 	defer parent.Close()
 	var tempPath string
 	if target.exists {
+		if err := verifyPinnedParent(parent, full); err != nil {
+			return err
+		}
 		temp, err := os.CreateTemp(filepath.Dir(full), ".repo-edit-*")
 		if err != nil {
 			return err
@@ -216,6 +224,9 @@ func replaceObject(snap *wtSnapshot, rel string, expected, target fileState, cre
 		if err != nil || !regularFile(info) {
 			return errScope
 		}
+	}
+	if err := verifyPinnedParent(parent, full); err != nil {
+		return err
 	}
 	if !target.exists {
 		return os.Remove(full)
@@ -241,7 +252,9 @@ func restorePaths(before, after *wtSnapshot, paths, created []string) error {
 			failed = true
 			continue
 		}
-		if info, err := os.Lstat(path); err != nil || !info.IsDir() || os.Remove(path) != nil {
+		if err := verifyPinnedParent(parent, path); err != nil {
+			failed = true
+		} else if info, err := os.Lstat(path); err != nil || !info.IsDir() || os.Remove(path) != nil {
 			failed = true
 		}
 		parent.Close()
@@ -301,6 +314,11 @@ func forceRemoveAll(root string) error {
 }
 
 func (snap *wtSnapshot) materialize(root string) error {
+	realRoot, err := canonicalDir(root)
+	if err != nil {
+		return err
+	}
+	root = realRoot
 	for rel, state := range snap.files {
 		full, err := safeJoin(root, rel)
 		if err != nil {

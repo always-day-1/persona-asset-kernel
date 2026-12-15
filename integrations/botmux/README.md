@@ -7,7 +7,10 @@ This directory ships the BotMux runtime plugin for `persona-asset-kernel`. Its L
 Assets declared controlled go through the 2-tool Sidecar; everything else stays reachable by default. When mounted through BotMux's `BOTMUX_RUNTIME_PLUGIN` hook (`beforeAgentSpawn`), the plugin wraps the unchanged CLI command (`codex`, `claude-code`, `antigravity`, `pi`) in:
 
 ```
+# Linux:
 bwrap --dev-bind / / --unshare-pid --proc /proc --die-with-parent <masks> -- <original bin> <original args + kernel MCP>
+# macOS:
+/usr/bin/sandbox-exec -p <seatbelt profile> -- <original bin> <original args + kernel MCP>
 ```
 
 Kept: host network and DNS/TLS files, the real `HOME` (official security hooks, BotMux lifecycle hooks, transcripts and replies), BotMux MCP, model credentials, `PATH`, the working directory and every original argument (`--dangerously-*`, `--resume`, Pi extensions, Antigravity protocol flags, prompts starting with `-`).
@@ -56,7 +59,7 @@ BotMux's runtime-plugin contract (`BOTMUX_RUNTIME_PLUGIN`) is **mutually exclusi
 
 ## Setup
 
-1. Linux `bwrap` and Node.js >= 20 at non-symlinked paths whose file and parent directories are not group- or world-writable (sticky directories excepted); the direct parent must belong to root or the current user. Keep `integrations/botmux/` user-writable (e.g. mode `0700` or `0755`) so BotMux can create immutable load snapshots.
+1. Linux `bwrap` (or macOS `/usr/bin/sandbox-exec`, optional `sandbox_exec` config key) and Node.js >= 20 at non-symlinked paths whose file and parent directories are not group- or world-writable (sticky directories and macOS Homebrew admin dirs excepted); the direct parent must belong to root or the current user. Keep `integrations/botmux/` user-writable (e.g. mode `0700` or `0755`) so BotMux can create immutable load snapshots.
 2. A running kernel listening on `l1.sock` in a `0700` directory owned by the current user, for example `persona-asset-kernel mcp-serve --l1-socket /run/asset-kernel/private/l1.sock`.
 3. Copy [`config.example.json`](config.example.json) to `integrations/botmux/config.json` (mode `0600`, gitignored). Unknown keys are rejected so a typo cannot silently drop a mask. `node` defaults to the BotMux daemon's Node.js.
 4. Run the preflight conflict check before enabling the plugin:
@@ -77,7 +80,7 @@ Unset, empty, or `off` keeps BotMux's direct launch.
 ## Verification
 
 ```bash
-# Unit tests plus real bwrap smoke tests (uses ~/.local/bin/bwrap or bwrap on PATH)
+# Unit tests plus real sandbox smoke tests (bwrap on Linux; /usr/bin/sandbox-exec on macOS)
 node --test integrations/botmux/integration.test.mjs
 
 # Cross-language sync with the Go server registration and shared preflight cases

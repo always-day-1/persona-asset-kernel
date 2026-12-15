@@ -355,19 +355,10 @@ func TestDefaultExecutorPreValidatesGitAndWiresWorktreeAgent(t *testing.T) {
 					Agent:   &llm.AgentRun{Turns: 2, ModelRequests: 2, Subtype: "success"},
 				}, nil
 			}
-			// In code mode, find the bound copy path from the launcher command args and edit inside it.
-			cmd, err := req.Agent.Launch(context.Background(), nil, []string{"/bin/true"}, nil)
-			if err != nil {
-				t.Fatalf("launch build failed: %v", err)
-			}
-			var copyPath string
-			for i := 0; i+2 < len(cmd.Args); i++ {
-				if cmd.Args[i] == "--bind" && cmd.Args[i+2] == "/work" {
-					copyPath = cmd.Args[i+1]
-					break
-				}
-			}
-			if copyPath == "" || copyPath == repoDir {
+			// In code mode, find the isolated copy path from the launcher command and edit inside it.
+			copyPath := copyPathFromLaunch(t, req.Agent)
+			realRepo, _ := filepath.EvalSymlinks(repoDir)
+			if copyPath == "" || copyPath == repoDir || copyPath == realRepo {
 				t.Fatalf("expected isolated copy bind path different from repoDir, got %q", copyPath)
 			}
 			_ = os.WriteFile(filepath.Join(copyPath, "scripts", "app.mjs"), []byte("export const a = 99;\n"), 0o644)
@@ -677,17 +668,7 @@ func TestWorkerCodeTimeoutHarvestsCopyBeforeCleanupAndStrictLegacySlash(t *testi
 		agentPool: true,
 		fn: func(req llm.CompletionRequest) (llm.CompletionResponse, error) {
 			if req.Agent != nil {
-				cmd, err := req.Agent.Launch(context.Background(), nil, []string{"/bin/true"}, nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				var copyPath string
-				for i := 0; i+2 < len(cmd.Args); i++ {
-					if cmd.Args[i] == "--bind" && cmd.Args[i+2] == "/work" {
-						copyPath = cmd.Args[i+1]
-						break
-					}
-				}
+				copyPath := copyPathFromLaunch(t, req.Agent)
 				// Edit in-scope file inside isolated copy, then hit DeadlineExceeded!
 				_ = os.WriteFile(filepath.Join(copyPath, "scripts", "shot.mjs"), []byte("export const wait = true;\n"), 0o644)
 				return llm.CompletionResponse{
@@ -855,17 +836,7 @@ func TestWorkerSynthesizesFromToolTrajectoryWhenAssistantNotesEmpty(t *testing.T
 		agentPool: true,
 		fn: func(req llm.CompletionRequest) (llm.CompletionResponse, error) {
 			if req.Agent != nil {
-				cmd, err := req.Agent.Launch(context.Background(), nil, []string{"/bin/true"}, nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				var copyPath string
-				for i := 0; i+2 < len(cmd.Args); i++ {
-					if cmd.Args[i] == "--bind" && cmd.Args[i+2] == "/work" {
-						copyPath = cmd.Args[i+1]
-						break
-					}
-				}
+				copyPath := copyPathFromLaunch(t, req.Agent)
 				_ = os.WriteFile(filepath.Join(copyPath, "scripts", "entry.mjs"), []byte("export const ready = true;\n"), 0o644)
 				return llm.CompletionResponse{
 					FinishReason: "error_max_turns",

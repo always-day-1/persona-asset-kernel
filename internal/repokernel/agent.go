@@ -72,125 +72,6 @@ const (
 	sandboxCargoTarget   = "/tmp/cargo-target"
 )
 
-func (k *Kernel) agentLauncherWithMode(work, workdir string, readOnly bool) func(context.Context, []llm.AgentMount, []string, []string) (*exec.Cmd, error) {
-	return func(ctx context.Context, mounts []llm.AgentMount, argv, env []string) (*exec.Cmd, error) {
-		launcher, err := k.executable("bwrap")
-		if err != nil {
-			return nil, err
-		}
-		limiter, err := trustedExecutable("prlimit")
-		if err != nil {
-			return nil, err
-		}
-		args := []string{
-			"--fsize=" + gateFileSizeLimit + ":" + gateFileSizeLimit, "--nofile=" + gateOpenFilesLimit + ":" + gateOpenFilesLimit,
-			"--core=0:0", "--", launcher,
-			"--die-with-parent", "--new-session", "--unshare-all", "--cap-drop", "ALL", "--dev", "/dev", "--proc", "/proc",
-		}
-		if launcherSupports(launcher, "--size") {
-			args = append(args, "--size", gateTmpfsBytes)
-		}
-		args = append(args, "--tmpfs", "/tmp", "--ro-bind", "/usr", "/usr")
-		for _, dir := range []string{"/bin", "/sbin", "/lib", "/lib64"} {
-			if target, err := os.Readlink(dir); err == nil {
-				args = append(args, "--symlink", target, dir)
-			} else if _, err := os.Stat(dir); err == nil {
-				args = append(args, "--ro-bind", dir, dir)
-			}
-		}
-		for _, file := range []string{"/etc/passwd", "/etc/group", "/etc/ld.so.cache", "/etc/localtime"} {
-			if _, err := os.Stat(file); err == nil {
-				args = append(args, "--ro-bind", file, file)
-			}
-		}
-		var workOverlayMounts []llm.AgentMount
-		for _, mount := range mounts {
-			if strings.HasPrefix(mount.Target, "/work/") {
-				workOverlayMounts = append(workOverlayMounts, mount)
-				continue
-			}
-			bind := "--ro-bind"
-			if mount.Writable {
-				bind = "--bind"
-			}
-			args = append(args, bind, mount.Source, mount.Target)
-		}
-		pathDirs := []string{"/sdk/bin", "/opt/node/bin"}
-		if sdk, err := k.goSDK(work, workdir); err == nil && k.runtimeDir(sdk) == nil {
-			args = append(args, "--ro-bind", sdk, "/sdk")
-			env = append(env, "GOROOT=/sdk", "GOCACHE=/tmp/gocache", "GOPATH=/tmp/gopath", "GOTOOLCHAIN=local",
-				"GOENV=off", "GOWORK=off", "GOPROXY=off", "GOSUMDB=off", "GONOSUMDB=*", "GOTELEMETRY=off",
-				"GOFLAGS=-buildvcs=false -mod=readonly")
-			for _, candidate := range k.cfg.Gates.ModCacheDir {
-				if k.runtimeDir(filepath.Join(candidate, "cache", "download")) == nil {
-					args = append(args, "--ro-bind", candidate, "/modules")
-					env = append(env, "GOMODCACHE=/modules")
-					break
-				}
-			}
-		}
-		if nodeBin, err := k.cfg.Gates.ConfiguredTool("node", k.cfg.Domains.ControlledPaths); err == nil && nodeBin != "" {
-			args = append(args, "--ro-bind", nodeBin, "/opt/node/bin/node")
-		}
-		if !readOnly {
-			if strings.TrimSpace(k.cfg.Gates.BrowserBinary) != "" {
-				if realBrowser, err := config.TrustedBrowserBinary(k.cfg.Gates.BrowserBinary, k.cfg.Domains.ControlledPaths); err == nil {
-					args = append(args, "--ro-bind", filepath.Dir(realBrowser), "/browser")
-					if _, err := os.Stat("/etc/fonts"); err == nil {
-						args = append(args, "--ro-bind", "/etc/fonts", "/etc/fonts")
-					}
-					args = append(args, "--dir", "/dev/shm")
-					env = append(env, "CHROME=/browser/"+filepath.Base(realBrowser))
-				}
-			}
-			for target, src := range k.cfg.Gates.ExtraROMounts {
-				if realSrc, err := config.TrustedExtraROMount(src, target, k.cfg.Domains.ControlledPaths); err == nil {
-					args = append(args, "--ro-bind", realSrc, target)
-				}
-			}
-			if toolchain, cargoHome := k.rustRuntime(); toolchain != "" {
-				args = append(args, "--ro-bind", toolchain, sandboxRustToolchain)
-				// Only the offline source caches cross; credentials.toml,
-				// config.toml and installed binaries of the host CARGO_HOME stay out.
-				for _, cache := range []string{"registry", "git"} {
-					if cargoHome == "" {
-						break
-					}
-					if real, err := config.TrustedRuntimeDir(filepath.Join(cargoHome, cache), k.cfg.Domains.ControlledPaths); err == nil {
-						args = append(args, "--ro-bind", real, sandboxCargoHome+"/"+cache)
-					}
-				}
-				// The default linker cc resolves through the alternatives
-				// symlink farm on Debian-family hosts.
-				if info, err := os.Stat("/etc/alternatives"); err == nil && info.IsDir() {
-					args = append(args, "--ro-bind", "/etc/alternatives", "/etc/alternatives")
-				}
-				pathDirs = append(pathDirs, sandboxRustToolchain+"/bin")
-				env = append(env, "CARGO_HOME="+sandboxCargoHome, "CARGO_TARGET_DIR="+sandboxCargoTarget,
-					"CARGO_NET_OFFLINE=true", "RUSTC="+sandboxRustToolchain+"/bin/rustc",
-					"RUSTDOC="+sandboxRustToolchain+"/bin/rustdoc")
-			}
-		}
-		env = append(env, "PATH="+strings.Join(append(pathDirs, "/usr/local/bin", "/usr/bin", "/bin"), ":"))
-		workBind := "--bind"
-		if readOnly {
-			workBind = "--ro-bind"
-		}
-		args = append(args, workBind, work, "/work")
-		for _, mount := range workOverlayMounts {
-			bind := "--ro-bind"
-			if mount.Writable {
-				bind = "--bind"
-			}
-			args = append(args, bind, mount.Source, mount.Target)
-		}
-		args = append(args, "--chdir", "/work", "--")
-		cmd := exec.CommandContext(ctx, limiter, append(args, argv...)...)
-		cmd.Dir, cmd.Env = "/", env
-		return cmd, nil
-	}
-}
-
 // agentTurn is the harvested result of one session.
 type agentTurn struct {
 	next               *wtSnapshot
@@ -215,10 +96,12 @@ func isScratchProbe(rel string) bool {
 	return matchesAnyGlob(config.DefaultScratchProbeGlobs, rel)
 }
 
-// hasELFMagic reports whether the regular file at full starts with the ELF
-// header, i.e. is a compiled executable or object rather than source.
-func hasELFMagic(full string) bool {
-	file, err := os.OpenFile(full, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+// hasCompiledBinaryMagic reports whether the regular file at full starts with
+// an ELF or Mach-O executable/object magic header rather than source text.
+// Note: 0xCAFEBABE is shared by Mach-O universal fat binaries and Java .class
+// bytecode; stripping newly created compiled .class files is also intended.
+func hasCompiledBinaryMagic(full string) bool {
+	file, err := os.OpenFile(full, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return false
 	}
@@ -227,7 +110,15 @@ func hasELFMagic(full string) bool {
 	if _, err := io.ReadFull(file, head); err != nil {
 		return false
 	}
-	return bytes.Equal(head, []byte("\x7fELF"))
+	return bytes.Equal(head, []byte("\x7fELF")) ||
+		bytes.Equal(head, []byte{0xcf, 0xfa, 0xed, 0xfe}) || // Mach-O 64-bit LE (arm64/x86_64)
+		bytes.Equal(head, []byte{0xfe, 0xed, 0xfa, 0xcf}) || // Mach-O 64-bit BE
+		bytes.Equal(head, []byte{0xce, 0xfa, 0xed, 0xfe}) || // Mach-O 32-bit LE
+		bytes.Equal(head, []byte{0xfe, 0xed, 0xfa, 0xce}) || // Mach-O 32-bit BE
+		bytes.Equal(head, []byte{0xca, 0xfe, 0xba, 0xbe}) || // Mach-O universal fat 32-bit BE / Java .class
+		bytes.Equal(head, []byte{0xbe, 0xba, 0xfe, 0xca}) || // Mach-O universal fat 32-bit LE
+		bytes.Equal(head, []byte{0xca, 0xfe, 0xba, 0xbf}) || // Mach-O universal fat 64-bit BE
+		bytes.Equal(head, []byte{0xbf, 0xba, 0xfe, 0xca}) // Mach-O universal fat 64-bit LE
 }
 
 // isDependencyDir reports whether dirName is a configured dependency/cache
@@ -274,6 +165,11 @@ func (k *Kernel) harvestAgent(work string, base *wtSnapshot, allowed []string) (
 }
 
 func (k *Kernel) harvestAgentWithDeps(work string, base *wtSnapshot, allowed, depDirsOverride []string) (agentTurn, error) {
+	realWork, err := canonicalDir(work)
+	if err != nil {
+		return agentTurn{}, err
+	}
+	work = realWork
 	next := base.edit()
 	turn := agentTurn{next: next}
 	globs := k.cfg.Gates.ByproductGlobs
@@ -286,7 +182,7 @@ func (k *Kernel) harvestAgentWithDeps(work string, base *wtSnapshot, allowed, de
 	}
 	seen := map[string]bool{}
 	remaining := int64(maxTreeBytes)
-	err := filepath.WalkDir(work, func(full string, entry fs.DirEntry, err error) error {
+	err = filepath.WalkDir(work, func(full string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -333,7 +229,7 @@ func (k *Kernel) harvestAgentWithDeps(work string, base *wtSnapshot, allowed, de
 		}
 		// New compiled executables and scratch probes never become changes;
 		// files the base snapshot already holds are compared as usual.
-		if !before.exists && (isScratchProbe(rel) || hasELFMagic(full)) {
+		if !before.exists && (isScratchProbe(rel) || hasCompiledBinaryMagic(full)) {
 			turn.stripArtifact(rel)
 			return nil
 		}

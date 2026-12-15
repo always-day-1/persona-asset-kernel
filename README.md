@@ -47,11 +47,11 @@ flowchart LR
 
 | 模块 | 实现位置 | 核心保障 |
 |---|---|---|
-| **范围与依赖剥离** | `internal/repokernel/harvest.go`、`agent.go` | `harvestAgent` 按 `repo_allowed_paths` 还原越界修改、删除越界未跟踪文件/符号链接，并剥离 `node_modules`/`.pnpm-store`/`__pycache__` 等依赖产物目录，以及新增的 ELF 编译产物与 `zz_scratch*`、`.tmp_*` 探测文件 |
+| **范围与依赖剥离** | `internal/repokernel/harvest.go`、`agent.go` | `harvestAgent` 按 `repo_allowed_paths` 还原越界修改、删除越界未跟踪文件/符号链接，并剥离 `node_modules`/`.pnpm-store`/`__pycache__` 等依赖产物目录，以及新增的 ELF/Mach-O 编译产物与 `zz_scratch*`、`.tmp_*` 探测文件 |
 | **Rust 工具链** | `internal/config/gates.go`、`internal/repokernel/agent.go` | `gates.rust_toolchain` / `rustup_home` / `cargo_home` 只读挂入写模式沙箱：工具链在 `/rust/toolchain`，只挂 cargo 的 `registry`、`git` 缓存，凭据与配置不入沙箱，离线执行 `cargo test --offline` |
 | **文档受控提交** | `internal/dockernel/sidecar_bridge.go`、`operation.go`、`readback.go`、`skeleton.go` | 乐观锁（`expected_revision`）、保护节哈希不可变校验、提交后权威回读与 `doc-craft` 结构门禁（标题深度 ≤3、表格 ≤12 行 × 6 列、首屏结论、零原生画板/外链） |
 | **出站脱敏门禁** | `internal/redaction/gate.go` | 字段级违规归因、单轮 `8192` token 预算重写（默认最多 `2` 轮）、中英文斜杠区分、精确代码语法/diff/凭据/源码原文防偷渡检测，复审仍违规直接 `OUTBOUND_REDACTION_BLOCKED`（fail-closed） |
-| **沙箱与桥接** | `internal/repokernel/agent.go`、`internal/mcp/bridge.go`、`integrations/botmux/` | `bwrap` 隔离（`--unshare-all --cap-drop ALL` / BotMux `L1 ⊂ L2` 精确遮罩），`mcp-bridge` / `mcp.mjs` 强制校验 2 工具白名单、原始路径/域名/凭据与 `asset_ref`/`mode` 预检；`l2_worker_run` 入参含前导 `/` 路径时返回可恢复的 `PLAN_A_ABS_PATH_DENIED`（不回显原值）；守护不可达退出码 `69` |
+| **沙箱与桥接** | `internal/repokernel/agent_linux.go`、`agent_darwin.go`、`internal/mcp/bridge.go`、`integrations/botmux/` | Linux `bwrap`（`--unshare-all --cap-drop ALL`）与 macOS Seatbelt `/usr/bin/sandbox-exec`（默认拒绝 + 单会话回环端口绑定 / BotMux `L1 ⊂ L2` 精确遮罩），`mcp-bridge` / `mcp.mjs` 强制校验 2 工具白名单、原始路径/域名/凭据与 `asset_ref`/`mode` 预检；`l2_worker_run` 入参含前导 `/` 路径时返回可恢复的 `PLAN_A_ABS_PATH_DENIED`（不回显原值）；守护不可达退出码 `69` |
 
 ## 构建、配置与验证
 
@@ -98,5 +98,5 @@ persona-asset-kernel harvest-scope --worktree /path/to/worktree --allowed script
 ## 统计口径与复核边界
 
 - 本仓库为纯公开通用内核实现，零第三方 Go 依赖，不含任何组织内网域名、凭据或业务脚本。
-- 文档所述能力均对应当前分支已落地并通过自动化单测的代码路径；真实 `bwrap` 隔离测试依赖宿主机允许非特权 user namespace。
+- 文档所述能力均对应当前分支已落地并通过自动化单测的代码路径；Linux 真实 `bwrap` 隔离测试依赖宿主机允许非特权 user namespace，macOS 自动使用 `/usr/bin/sandbox-exec` Seatbelt 隔离（Unix Socket 路径受 Darwin `104` B 上限约束，建议 `--runtime-dir` 使用短路径）。
 - 面向 `main` 的 PR 需通过 GitHub Actions 的 `privacy-check`、`go-test` 与 `botmux-test` 三项门禁。

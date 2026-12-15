@@ -97,7 +97,7 @@ func (c *sockClient) tool(name string, args map[string]any) (struct {
 
 func startDualSockets(t *testing.T, srv *Server) (string, string, func()) {
 	t.Helper()
-	dir := filepath.Join(t.TempDir(), "run")
+	dir := filepath.Join(shortSocketDir(t), "run")
 	l1Path := filepath.Join(dir, "l1.sock")
 	l2Path := filepath.Join(dir, "l2.sock")
 	l1, err := ListenUnix(l1Path, tier.L1)
@@ -200,7 +200,7 @@ func TestMCPStdioLifecycleAndPureTwoToolSurface(t *testing.T) {
 }
 
 func TestListenUnixRefusesNonSocketAndSharedPath(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "run")
+	dir := filepath.Join(shortSocketDir(t), "run")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}

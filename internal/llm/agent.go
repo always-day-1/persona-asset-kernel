@@ -3,17 +3,22 @@ package llm
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -81,6 +86,15 @@ type AgentSpec struct {
 	TimeoutSeconds int
 	ExtraMounts    []AgentMount
 	ExtraEnv       []string
+	// HostLoopbackRelay binds the model relay directly on an ephemeral host
+	// IPv4 loopback port with a per-session random bearer token instead of
+	// running an in-sandbox Unix-socket relay (used on macOS Seatbelt where
+	// host loopback is shared and no network-bind permission is granted).
+	HostLoopbackRelay bool
+	// WorkDir is the real host working directory when the sandbox does not
+	// remap /work via a mount namespace (macOS), so trajectory notes strip
+	// host paths before entering synthesis or redaction gates.
+	WorkDir string
 }
 
 // AgentRun summarises one session for the kernel; it never carries model text.
@@ -122,10 +136,22 @@ func (stream *agentStream) note(model string) {
 // synthesis recovery on max_turns or deadline termination. Nothing captured
 // here is ever written to trace logs or returned raw to L1.
 func parseAgentStream(raw []byte) agentStream {
+	return parseAgentStreamWithWorkDir(raw, "")
+}
+
+func parseAgentStreamWithWorkDir(raw []byte, workDir string) agentStream {
 	var stream agentStream
 	toolLabels := make(map[string]string)
 	testCommands := make(map[string]string)
 	editTools := make(map[string]bool)
+	workPrefix := ""
+	if trimmed := strings.TrimSpace(workDir); trimmed != "" {
+		if real, err := filepath.EvalSymlinks(trimmed); err == nil && real != "" {
+			workPrefix = filepath.Clean(real)
+		} else {
+			workPrefix = filepath.Clean(trimmed)
+		}
+	}
 	lines := bytes.Split(raw, []byte("\n"))
 	// A pretty-printed single object spans several lines, so a multi-line
 	// buffer is also offered whole. Valid NDJSON fails that parse and is then
@@ -190,7 +216,7 @@ func parseAgentStream(raw []byte) agentStream {
 						}
 					}
 				case "tool_use":
-					label := summarizeToolUse(blk.Name, blk.Input)
+					label := summarizeToolUse(blk.Name, blk.Input, workPrefix)
 					if blk.ID != "" {
 						toolLabels[blk.ID] = label
 						if category := bashTestCategory(blk.Name, blk.Input); category != "" {
@@ -220,7 +246,7 @@ func parseAgentStream(raw []byte) agentStream {
 				if category := testCommands[blk.ToolUseID]; category != "" {
 					stream.TestRuns = appendTestRun(stream.TestRuns, summarizeTestRun(category, full, blk.IsError))
 				}
-				body := stripSandboxWorkPrefix(full)
+				body := stripSandboxWorkPrefix(full, workPrefix)
 				body = compactHeadTail(strings.TrimSpace(body), 1400)
 				if body == "" {
 					continue
@@ -273,12 +299,16 @@ func bashTestCategory(name string, rawInput json.RawMessage) string {
 	return classifyTestCommand(input.Command)
 }
 
-func stripSandboxWorkPrefix(s string) string {
+func stripSandboxWorkPrefix(s, workDir string) string {
 	s = strings.ReplaceAll(s, agentWorkDir+"/", "")
+	if workDir != "" && workDir != "/" {
+		s = strings.ReplaceAll(s, workDir+"/", "")
+		s = strings.ReplaceAll(s, workDir, ".")
+	}
 	return s
 }
 
-func summarizeToolUse(name string, rawInput json.RawMessage) string {
+func summarizeToolUse(name string, rawInput json.RawMessage, workDir string) string {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		name = "Tool"
@@ -293,7 +323,7 @@ func summarizeToolUse(name string, rawInput json.RawMessage) string {
 	strField := func(keys ...string) string {
 		for _, k := range keys {
 			if v, ok := m[k].(string); ok {
-				v = strings.TrimSpace(stripSandboxWorkPrefix(v))
+				v = strings.TrimSpace(stripSandboxWorkPrefix(v, workDir))
 				if v != "" {
 					return compactHeadTail(v, 160)
 				}
@@ -419,6 +449,7 @@ type modelRelay struct {
 	upstream       *url.URL
 	key            string
 	models         []string
+	expectedToken  string
 	client         *http.Client
 	maxTurns       int
 	startedAt      time.Time
@@ -718,7 +749,39 @@ func transformRelayMessagesBody(body []byte, notice string, thinking map[string]
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
 }
 
+func (relay *modelRelay) validSessionToken(r *http.Request) bool {
+	if relay.expectedToken == "" {
+		return true
+	}
+	want := []byte(relay.expectedToken)
+	if k := strings.TrimSpace(r.Header.Get("X-Api-Key")); k != "" &&
+		subtle.ConstantTimeCompare([]byte(k), want) == 1 {
+		return true
+	}
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		tok := strings.TrimSpace(auth[7:])
+		if subtle.ConstantTimeCompare([]byte(tok), want) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
 func (relay *modelRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodHead && r.URL.Path == "/" && r.URL.RawQuery == "" && !r.URL.ForceQuery {
+		// Newer Claude Code builds send a bare HEAD / liveness probe to
+		// ANTHROPIC_BASE_URL during multi-turn sessions; answer locally without
+		// forwarding upstream or flagging a model-whitelist violation.
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if !relay.validSessionToken(r) {
+		// Reject unauthenticated probes on shared loopback without tripping
+		// relay.violations so foreign same-user processes cannot DoS the
+		// active L2 session or hijack the upstream credential.
+		http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
+		return
+	}
 	if r.Method != http.MethodPost || r.URL.Path != "/v1/messages" && r.URL.Path != "/v1/messages/count_tokens" {
 		relay.deny(w, http.StatusForbidden)
 		return
@@ -836,9 +899,19 @@ func (relay *modelRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func agentEnv(pool config.LLMPoolConfig, maxTokens int) []string {
+	return agentEnvWithRelay(pool, maxTokens, "", "")
+}
+
+func agentEnvWithRelay(pool config.LLMPoolConfig, maxTokens int, baseURL, sessionToken string) []string {
+	if baseURL == "" {
+		baseURL = "http://" + agentListen
+	}
+	if sessionToken == "" {
+		sessionToken = "sandbox"
+	}
 	env := []string{
 		"HOME=" + agentHome, "TMPDIR=/tmp", "USER=agent", "LANG=C.UTF-8", "LC_ALL=C.UTF-8", "SHELL=/bin/bash",
-		"ANTHROPIC_BASE_URL=http://" + agentListen, "ANTHROPIC_API_KEY=sandbox", "ANTHROPIC_AUTH_TOKEN=sandbox",
+		"ANTHROPIC_BASE_URL=" + baseURL, "ANTHROPIC_API_KEY=" + sessionToken, "ANTHROPIC_AUTH_TOKEN=" + sessionToken,
 		"API_TIMEOUT_MS=" + strconv.Itoa(pool.TimeoutSeconds*1000),
 		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "DISABLE_AUTOUPDATER=1", "DISABLE_TELEMETRY=1",
 		"DISABLE_ERROR_REPORTING=1", "DISABLE_BUG_COMMAND=1", "CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1",
@@ -878,7 +951,7 @@ func effectiveAgentMaxTurns(pool config.LLMPoolConfig, spec *AgentSpec) int {
 	return turns
 }
 
-func agentArgs(pool config.LLMPoolConfig, readOnly bool, maxTurns int) []string {
+func agentArgs(pool config.LLMPoolConfig, readOnly bool, maxTurns int, hostLoopback bool) []string {
 	// stream-json emits one event per turn as it happens, so a session the
 	// deadline cuts short still leaves its turns, token usage and model names
 	// on stdout. --verbose is mandatory for this format under --print.
@@ -888,17 +961,63 @@ func agentArgs(pool config.LLMPoolConfig, readOnly bool, maxTurns int) []string 
 		allowedTools = "Read,Glob,Grep,LS"
 		disallowedTools = "Edit,MultiEdit,Write,Bash,WebFetch,WebSearch,Task,NotebookEdit"
 	}
-	args := []string{agentKernel, AgentRelayCommand, "--listen", agentListen, "--socket", agentRunDir + "/llm.sock", "--",
+	var args []string
+	if hostLoopback {
+		args = []string{agentKernel, AgentRelayCommand, "--no-relay", "--"}
+	} else {
+		args = []string{agentKernel, AgentRelayCommand, "--listen", agentListen, "--socket", agentRunDir + "/llm.sock", "--"}
+	}
+	args = append(args,
 		agentCLI, "-p", "--output-format", "stream-json", "--verbose",
 		"--model", pool.Model, "--max-turns", strconv.Itoa(maxTurns),
 		"--setting-sources", "", "--strict-mcp-config", "--mcp-config", `{"mcpServers":{}}`,
 		"--no-session-persistence", "--permission-mode", "bypassPermissions",
 		"--allowedTools", allowedTools,
-		"--disallowedTools", disallowedTools}
+		"--disallowedTools", disallowedTools)
 	if pool.AgentSettings != "" {
 		args = append(args, "--settings", agentSettings)
 	}
 	return args
+}
+
+func randomSessionToken() (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(raw[:]), nil
+}
+
+// forceRemoveAll restores owner access to subdirectories before removing root
+// so a sandboxed worker that creates 0500 directories cannot pin scratch data.
+func forceRemoveAll(root string) error {
+	_ = filepath.WalkDir(root, func(p string, entry fs.DirEntry, err error) error {
+		if err == nil && entry.IsDir() {
+			_ = os.Chmod(p, 0o700)
+		} else if err != nil && p != root {
+			if info, statErr := os.Lstat(p); statErr == nil && info.IsDir() {
+				_ = os.Chmod(p, 0o700)
+			}
+		}
+		return nil
+	})
+	return os.RemoveAll(root)
+}
+
+func darwinScratchBase() string {
+	if runtime.GOOS != "darwin" {
+		return ""
+	}
+	tmp := os.TempDir()
+	if real, err := filepath.EvalSymlinks(tmp); err == nil && real != "" {
+		tmp = real
+	}
+	// macOS sockaddr_un.sun_path limit is 104 bytes (103 + NUL). Keep ample room
+	// for ak-agent-<12>/run/llm.sock (36 bytes).
+	if len(filepath.Join(tmp, "ak-agent-000000000000", "run", "llm.sock")) >= 104 {
+		return "/private/tmp"
+	}
+	return ""
 }
 
 // callAgent runs one bounded Claude Code session in the sandbox the spec
@@ -938,20 +1057,26 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 			return resp, denied
 		}
 	}
-	scratch, err := os.MkdirTemp("", "asset-kernel-agent-")
+	scratch, err := os.MkdirTemp(darwinScratchBase(), "ak-agent-")
 	if err != nil {
 		return resp, err
 	}
-	defer os.RemoveAll(scratch)
+	defer forceRemoveAll(scratch)
+	if real, rerr := filepath.EvalSymlinks(scratch); rerr == nil {
+		scratch = real
+	}
 	run, home := filepath.Join(scratch, "run"), filepath.Join(scratch, "home")
 	for _, dir := range []string{run, home} {
 		if err := os.Mkdir(dir, 0o700); err != nil {
 			return resp, err
 		}
 	}
-	listener, err := net.Listen("unix", filepath.Join(run, "llm.sock"))
-	if err != nil {
-		return resp, err
+	var darwinTmp string
+	if runtime.GOOS == "darwin" {
+		darwinTmp = filepath.Join(scratch, "tmp")
+		if err := os.Mkdir(darwinTmp, 0o700); err != nil {
+			return resp, err
+		}
 	}
 	maxTurns := effectiveAgentMaxTurns(pool, req.Agent)
 	var sessionTimeout time.Duration
@@ -960,10 +1085,32 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 			sessionTimeout = rem
 		}
 	}
+	var (
+		listener     net.Listener
+		baseURL      string
+		sessionToken string
+	)
+	if req.Agent.HostLoopbackRelay {
+		sessionToken, err = randomSessionToken()
+		if err != nil {
+			return resp, err
+		}
+		listener, err = net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			return resp, err
+		}
+		baseURL = "http://" + listener.Addr().String()
+	} else {
+		listener, err = net.Listen("unix", filepath.Join(run, "llm.sock"))
+		if err != nil {
+			return resp, err
+		}
+	}
 	relay := &modelRelay{
 		upstream:       upstream,
 		key:            key,
 		models:         models,
+		expectedToken:  sessionToken,
 		maxTurns:       maxTurns,
 		startedAt:      time.Now(),
 		sessionTimeout: sessionTimeout,
@@ -991,7 +1138,13 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 
 	mounts := []AgentMount{
 		{Source: self, Target: agentKernel}, {Source: binary, Target: agentCLI},
-		{Source: run, Target: agentRunDir, Writable: true}, {Source: home, Target: agentHome, Writable: true},
+		{Source: home, Target: agentHome, Writable: true},
+	}
+	if !req.Agent.HostLoopbackRelay {
+		mounts = append(mounts, AgentMount{Source: run, Target: agentRunDir, Writable: true})
+	}
+	if darwinTmp != "" {
+		mounts = append(mounts, AgentMount{Source: darwinTmp, Target: "/tmp", Writable: true})
 	}
 	if pool.AgentSettings != "" {
 		mounts = append(mounts, AgentMount{Source: pool.AgentSettings, Target: agentSettings})
@@ -999,14 +1152,14 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 	if len(req.Agent.ExtraMounts) > 0 {
 		mounts = append(mounts, req.Agent.ExtraMounts...)
 	}
-	env := agentEnv(pool, maxTokens)
+	env := agentEnvWithRelay(pool, maxTokens, baseURL, sessionToken)
 	if idleMode && !req.Agent.ReadOnly {
 		env = append(env, agentBashTimeoutEnv(pool.AgentIdleTimeout())...)
 	}
 	if len(req.Agent.ExtraEnv) > 0 {
 		env = append(env, req.Agent.ExtraEnv...)
 	}
-	cmd, err := req.Agent.Launch(sessionCtx, mounts, agentArgs(pool, req.Agent.ReadOnly, maxTurns), env)
+	cmd, err := req.Agent.Launch(sessionCtx, mounts, agentArgs(pool, req.Agent.ReadOnly, maxTurns, req.Agent.HostLoopbackRelay), env)
 	if err != nil {
 		return resp, fmt.Errorf("POLICY_DENIED: agent sandbox unavailable")
 	}
@@ -1045,7 +1198,7 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 	relay.mu.Lock()
 	requests, violations, relayUsage := relay.requests, relay.violations, relay.usage
 	relay.mu.Unlock()
-	stream := parseAgentStream(raw)
+	stream := parseAgentStreamWithWorkDir(raw, req.Agent.WorkDir)
 	// Partial counters and in-domain assistant notes are attached before any
 	// failure path returns, so a terminated session reports the turns/tokens it
 	// really used and enables trajectory synthesis when permitted. When the
@@ -1125,43 +1278,48 @@ func agentBashTimeoutEnv(idleSeconds int) []string {
 	}
 }
 
-// RelayMain runs inside the sandbox: it forwards loopback TCP connections to
-// the kernel relay socket, runs the agent command and returns its exit code.
+// RelayMain runs inside the sandbox: it optionally forwards loopback TCP
+// connections to the kernel relay socket, runs the agent command and returns
+// its exit code. Resource limits are applied by cmd/persona-asset-kernel before
+// invoking RelayMain so in-process unit tests do not mutate the test host.
 func RelayMain(args []string) int {
 	fs := flag.NewFlagSet(AgentRelayCommand, flag.ContinueOnError)
 	listen := fs.String("listen", agentListen, "loopback address")
 	socket := fs.String("socket", agentRunDir+"/llm.sock", "relay socket")
+	noRelay := fs.Bool("no-relay", false, "skip local relay listener (host-bound loopback relay)")
 	if fs.Parse(args) != nil || fs.NArg() == 0 {
 		return 2
 	}
-	host, _, err := net.SplitHostPort(*listen)
-	if err != nil || host != "127.0.0.1" {
-		return 2
-	}
-	ln, err := net.Listen("tcp", *listen)
-	if err != nil {
-		return 2
-	}
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(conn net.Conn) {
-				defer conn.Close()
-				upstream, err := net.Dial("unix", *socket)
+	if !*noRelay {
+		host, _, err := net.SplitHostPort(*listen)
+		if err != nil || host != "127.0.0.1" {
+			return 2
+		}
+		ln, err := net.Listen("tcp4", *listen)
+		if err != nil {
+			return 2
+		}
+		go func() {
+			for {
+				conn, err := ln.Accept()
 				if err != nil {
 					return
 				}
-				defer upstream.Close()
-				done := make(chan struct{}, 2)
-				go func() { _, _ = io.Copy(upstream, conn); done <- struct{}{} }()
-				go func() { _, _ = io.Copy(conn, upstream); done <- struct{}{} }()
-				<-done
-			}(conn)
-		}
-	}()
+				go func(conn net.Conn) {
+					defer conn.Close()
+					upstream, err := net.Dial("unix", *socket)
+					if err != nil {
+						return
+					}
+					defer upstream.Close()
+					done := make(chan struct{}, 2)
+					go func() { _, _ = io.Copy(upstream, conn); done <- struct{}{} }()
+					go func() { _, _ = io.Copy(conn, upstream); done <- struct{}{} }()
+					<-done
+				}(conn)
+			}
+		}()
+	}
 	cmd := exec.Command(fs.Arg(0), fs.Args()[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {

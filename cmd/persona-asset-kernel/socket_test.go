@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/llm"
@@ -30,8 +31,21 @@ func TestStrongAuditBlocksStartupBeforeBinding(t *testing.T) {
 	}
 }
 
+func shortTestDir(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS == "darwin" && len(os.TempDir()) > 40 {
+		dir, err := os.MkdirTemp("/private/tmp", "ak-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		return dir
+	}
+	return t.TempDir()
+}
+
 func TestDualSocketPartialStartupReleasesFirstLock(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "run")
+	dir := filepath.Join(shortTestDir(t), "run")
 	bindings, err := resolveBindings(serveFlags{runtimeDir: dir}, os.Getenv)
 	if err != nil {
 		t.Fatal(err)

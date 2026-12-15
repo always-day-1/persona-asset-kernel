@@ -302,6 +302,9 @@ func ListenUnix(socketPath string, bound tier.Tier) (*TierListener, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := validateUnixSocketPath(socketPath); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(filepath.Dir(socketPath), 0o700); err != nil {
 		return nil, fmt.Errorf("create socket dir: %w", err)
 	}

@@ -23,6 +23,9 @@ func fakeToolchain(t *testing.T, dir string) {
 
 func TestRustRuntimeResolvesToolchainAndCargoHome(t *testing.T) {
 	base := t.TempDir()
+	if real, err := filepath.EvalSymlinks(base); err == nil {
+		base = real
+	}
 	rustup := filepath.Join(base, "rustup")
 	fakeToolchain(t, filepath.Join(rustup, "toolchains", "stable-x86_64-unknown-linux-gnu"))
 	if err := os.WriteFile(filepath.Join(rustup, "settings.toml"), []byte("version = \"12\"\ndefault_toolchain = \"stable-x86_64-unknown-linux-gnu\"\nprofile = \"minimal\"\n"), 0o644); err != nil {

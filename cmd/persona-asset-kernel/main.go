@@ -38,6 +38,7 @@ func main() {
 		}
 	case llm.AgentRelayCommand:
 		// Runs only inside the worktree agent sandbox.
+		llm.ApplySandboxResourceLimits()
 		os.Exit(llm.RelayMain(os.Args[2:]))
 	case "harvest-scope":
 		if err := runHarvestScope(os.Args[2:], os.Stdout); err != nil {

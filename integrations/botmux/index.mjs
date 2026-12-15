@@ -11,9 +11,11 @@ const LOCAL_BACKENDS = ['pty', 'tmux'];
 const SERVER_NAME = 'asset_kernel';
 const LIST_KEYS = ['controlled_paths', 'controlled_credential_paths', 'controlled_env_keys', 'controlled_domains', 'secrets'];
 const CONFIG_KEYS = new Set([
-  'socket', 'bwrap', 'node', 'call_timeout_seconds', 'enforce_levels',
+  'socket', 'bwrap', 'sandbox_exec', 'node', 'call_timeout_seconds', 'enforce_levels',
   'instructions_file', 'l1_path_guidance', ...LIST_KEYS,
 ]);
+const IS_DARWIN = process.platform === 'darwin';
+const DEFAULT_DARWIN_SANDBOX_EXEC = '/usr/bin/sandbox-exec';
 const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 // BotMux PR #5143 required channel, lifecycle, and host-routing env keys.
@@ -69,13 +71,45 @@ const inside = (path, dir) => path === dir || path.startsWith(dir === sep ? dir 
 const hasNul = value => typeof value === 'string' && value.includes('\0');
 const validEnvKey = key => typeof key === 'string' && key.length > 0 && !key.includes('=') && !hasNul(key);
 
+function isDarwinSystemAlias(path, real) {
+  if (!IS_DARWIN) return false;
+  // macOS maps /var, /tmp, and /etc to /private/{var,tmp,etc} via SIP-protected root symlinks.
+  return real === `/private${path}`
+    && (path === '/var' || path.startsWith('/var/')
+      || path === '/tmp' || path.startsWith('/tmp/')
+      || path === '/etc' || path.startsWith('/etc/'));
+}
+
+function checkedCanonicalPath(path, errMessage) {
+  if (typeof path !== 'string' || !isAbsolute(path) || hasNul(path)) {
+    throw Error(errMessage);
+  }
+  const real = realpathSync(path);
+  if (real !== path && !isDarwinSystemAlias(path, real)) {
+    throw Error(errMessage);
+  }
+  return real;
+}
+
+function isTrustedDarwinPackageDir(dir, info) {
+  if (!IS_DARWIN) return false;
+  // Homebrew on macOS creates /opt/homebrew and /usr/local subdirectories with
+  // mode 0775 owned by root/current user and group wheel (0) or admin (80).
+  return trustedOwner(info)
+    && (info.gid === 0 || info.gid === 80)
+    && !(info.mode & 0o002)
+    && (dir === '/opt/homebrew' || dir.startsWith('/opt/homebrew/')
+      || dir === '/usr/local' || dir.startsWith('/usr/local/'));
+}
+
 // No directory on the way to a runtime file may be writable by other users
 // (sticky directories such as /tmp excepted), so no entry can be swapped; the
 // direct parent must also belong to root or the current user.
 function checkedAncestors(path) {
   for (let dir = dirname(path), direct = true; ; dir = dirname(dir), direct = false) {
     const info = lstatSync(dir);
-    if (!info.isDirectory() || ((info.mode & 0o022) && !(info.mode & 0o1000)) || (direct && !trustedOwner(info))) {
+    const unsafeWriteBits = (info.mode & 0o022) && !(info.mode & 0o1000) && !isTrustedDarwinPackageDir(dir, info);
+    if (!info.isDirectory() || unsafeWriteBits || (direct && !trustedOwner(info))) {
       throw Error('Untrusted runtime directory');
     }
     if (dir === sep) return;
@@ -83,14 +117,12 @@ function checkedAncestors(path) {
 }
 
 export function checkedFile(path) {
-  if (typeof path !== 'string' || !isAbsolute(path) || hasNul(path) || realpathSync(path) !== path) {
-    throw Error('Unsafe runtime path');
-  }
-  const info = lstatSync(path);
+  const real = checkedCanonicalPath(path, 'Unsafe runtime path');
+  const info = lstatSync(real);
   if (!info.isFile() || (info.mode & 0o022) || !trustedOwner(info)) {
     throw Error('Untrusted runtime file');
   }
-  checkedAncestors(path);
+  checkedAncestors(real);
   return path;
 }
 
@@ -101,13 +133,14 @@ export function checkedTree(top) {
   } catch {
     return;
   }
-  checkedAncestors(top);
-  const pending = [top];
+  const realTop = checkedCanonicalPath(top, 'Untrusted runtime tree');
+  checkedAncestors(realTop);
+  const pending = [realTop];
   while (pending.length) {
     const path = pending.pop();
     const info = lstatSync(path);
     if (info.isSymbolicLink()) {
-      if (!inside(realpathSync(path), top)) throw Error('Untrusted runtime tree');
+      if (!inside(realpathSync(path), realTop)) throw Error('Untrusted runtime tree');
       continue;
     }
     if (!trustedOwner(info) || (info.mode & 0o022)) throw Error('Untrusted runtime tree');
@@ -121,16 +154,14 @@ export function checkedTree(top) {
  * the current user so BotMux can atomically write .<base>.botmux-snap-<hash>.mjs.
  */
 export function checkSnapshotDirectory(dir = root) {
-  if (typeof dir !== 'string' || !isAbsolute(dir) || hasNul(dir) || realpathSync(dir) !== dir) {
-    throw Error('Unsafe plugin directory');
-  }
-  const info = lstatSync(dir);
+  const real = checkedCanonicalPath(dir, 'Unsafe plugin directory');
+  const info = lstatSync(real);
   if (!info.isDirectory() || !trustedOwner(info) || (info.mode & 0o022)) {
     throw Error('Untrusted plugin directory');
   }
-  checkedAncestors(dir);
+  checkedAncestors(real);
   try {
-    accessSync(dir, fsConstants.W_OK);
+    accessSync(real, fsConstants.W_OK);
   } catch (cause) {
     throw Error(
       `Plugin directory is not writable by current user (${dir}); BotMux fails closed when it cannot write immutable load snapshots`,
@@ -469,9 +500,14 @@ export function assertNoHostConflicts(options = {}) {
 export function loadConfig(configPath = join(root, 'config.json')) {
   const raw = JSON.parse(readFileSync(checkedFile(configPath), 'utf8'));
   const levels = raw?.enforce_levels;
+  const validSandboxField = IS_DARWIN
+    ? (raw?.bwrap === undefined || typeof raw.bwrap === 'string')
+      && (raw?.sandbox_exec === undefined || (typeof raw.sandbox_exec === 'string' && raw.sandbox_exec.trim().length > 0))
+    : (typeof raw?.bwrap === 'string' && raw.bwrap.trim().length > 0)
+      && (raw?.sandbox_exec === undefined || typeof raw.sandbox_exec === 'string');
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)
     || Object.keys(raw).some(key => !CONFIG_KEYS.has(key) && !key.startsWith('_'))
-    || typeof raw.socket !== 'string' || typeof raw.bwrap !== 'string'
+    || typeof raw.socket !== 'string' || !validSandboxField
     || (raw.node !== undefined && typeof raw.node !== 'string')
     || (raw.call_timeout_seconds !== undefined && (!Number.isInteger(raw.call_timeout_seconds) || raw.call_timeout_seconds <= 0))
     || (raw.instructions_file !== undefined && (typeof raw.instructions_file !== 'string' || !raw.instructions_file.trim() || hasNul(raw.instructions_file)))
@@ -484,6 +520,7 @@ export function loadConfig(configPath = join(root, 'config.json')) {
     path: configPath,
     socket: raw.socket,
     bwrap: raw.bwrap,
+    sandboxExec: raw.sandbox_exec ?? (IS_DARWIN ? DEFAULT_DARWIN_SANDBOX_EXEC : undefined),
     node: raw.node ?? realpathSync(process.execPath),
     callTimeoutMs: raw.call_timeout_seconds ? raw.call_timeout_seconds * 1000 : DEFAULT_CALL_TIMEOUT_MS,
     instructionsFile: raw.instructions_file?.trim(),
@@ -510,7 +547,7 @@ export function loadConfig(configPath = join(root, 'config.json')) {
 
 function expand(path, home) {
   const full = path === '~' ? home : path.startsWith('~/') ? join(home, path.slice(2)) : path;
-  if (!isAbsolute(full) || hasNul(full)) throw Error('Controlled paths must be absolute');
+  if (!isAbsolute(full) || hasNul(full) || /[\r\n]/.test(full)) throw Error('Controlled paths must be absolute');
   return full;
 }
 
@@ -613,6 +650,96 @@ function sanitizeEnv(source) {
   return clean;
 }
 
+function verifyL1SocketPath(socket) {
+  if (typeof socket !== 'string' || !isAbsolute(socket) || hasNul(socket) || basename(socket) !== 'l1.sock') {
+    throw Error('L1 socket path must be a canonical absolute path ending in l1.sock');
+  }
+  const realSocket = realpathSync(socket);
+  if (realSocket !== socket && !isDarwinSystemAlias(socket, realSocket)) {
+    throw Error('L1 socket path must be a canonical absolute path ending in l1.sock');
+  }
+  const directory = lstatSync(dirname(realSocket));
+  if (directory.uid !== process.getuid() || (directory.mode & 0o077)) {
+    throw Error('L1 socket parent directory must be owned by current user with mode 0700');
+  }
+  return realSocket;
+}
+
+function seatbeltQuote(value) {
+  const text = String(value);
+  if (/[\0\r\n]/.test(text)) {
+    throw Error('Unsafe path for Seatbelt profile');
+  }
+  return `"${text.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
+/**
+ * Builds a macOS Seatbelt profile for L1 isolation matching Linux bwrap's
+ * semantics: host network, HOME, hooks and non-controlled workspace stay
+ * accessible while configured controlled paths, credentials, plugin config and
+ * everything in the private socket directory other than l1.sock are denied.
+ * Ancestor directories of every hidden path and the socket directory deny
+ * file-write-unlink so parent-directory renames cannot unmask denied paths.
+ */
+export function buildDarwinSeatbeltProfile(hidden, realSocket) {
+  const realSocketDir = dirname(realSocket);
+  const lines = [
+    '(version 1)',
+    '(allow default)',
+    // Prevent reading stripped env vars from parent/sibling host processes.
+    '(deny process-info*)',
+    '(allow process-info* (target same-sandbox))',
+    // Block unsandboxed host job/app launching and Spotlight indexing.
+    '(deny job-creation)',
+    '(deny lsopen)',
+    '(deny appleevent-send)',
+    '(deny process-exec',
+    '  (literal "/bin/launchctl")',
+    '  (literal "/usr/bin/open")',
+    '  (literal "/usr/bin/osascript")',
+    '  (literal "/usr/bin/mdfind")',
+    ')',
+    '(deny mach-lookup',
+    '  (global-name-prefix "com.apple.metadata.mds")',
+    '  (global-name-prefix "com.apple.corespotlight")',
+    '  (global-name-prefix "com.apple.lsd.")',
+    '  (global-name "com.apple.coreservices.launchservicesd")',
+    '  (global-name "com.apple.coreservices.appleevents")',
+    ')',
+  ];
+  const renameProtectedAncestors = new Set();
+  const protectAncestors = target => {
+    for (let anc = dirname(target); anc && anc !== sep; anc = dirname(anc)) {
+      renameProtectedAncestors.add(anc);
+    }
+  };
+  for (const { path, dir } of hidden) {
+    const matcher = dir ? `(subpath ${seatbeltQuote(path)})` : `(literal ${seatbeltQuote(path)})`;
+    // Deny file*, file-clone, file-link, and file-test-existence explicitly
+    // because libsandbox exempts clone/link/existence checks from file-read*/file-write*.
+    lines.push(`(deny file* file-clone file-link file-test-existence ${matcher})`);
+    lines.push(`(deny process-exec file-map-executable ${matcher})`);
+    lines.push(`(deny network-outbound (remote unix-socket ${matcher}))`);
+    lines.push(`(deny network-inbound (local unix-socket ${matcher}))`);
+    lines.push(`(deny network-bind (local unix-socket ${matcher}))`);
+    protectAncestors(path);
+  }
+  protectAncestors(realSocketDir);
+  for (const anc of [...renameProtectedAncestors].sort()) {
+    lines.push(`(deny file-write-unlink (literal ${seatbeltQuote(anc)}))`);
+  }
+  // Hide the entire private socket directory (including l2.sock and lock files),
+  // then re-open only l1.sock for metadata stat and Unix socket connect.
+  lines.push(`(deny file* file-clone file-link file-test-existence (subpath ${seatbeltQuote(realSocketDir)}))`);
+  lines.push(`(deny network-outbound (remote unix-socket (subpath ${seatbeltQuote(realSocketDir)})))`);
+  lines.push(`(deny network-inbound (local unix-socket (subpath ${seatbeltQuote(realSocketDir)})))`);
+  lines.push(`(deny network-bind (local unix-socket (subpath ${seatbeltQuote(realSocketDir)})))`);
+  lines.push(`(allow file-read-metadata (literal ${seatbeltQuote(realSocketDir)}))`);
+  lines.push(`(allow file-read-metadata file-test-existence (literal ${seatbeltQuote(realSocket)}))`);
+  lines.push(`(allow network-outbound (remote unix-socket (literal ${seatbeltQuote(realSocket)})))`);
+  return lines.join('\n') + '\n';
+}
+
 /**
  * BotMux beforeAgentSpawn hook (L1 ⊂ L2): the CLI keeps the host network,
  * HOME, hooks, BotMux MCP, credentials and its exact arguments; only the
@@ -643,7 +770,8 @@ export async function beforeAgentSpawn(launch, { configPath, home, botmuxHome, b
   // content-addressed snapshot such as .index.botmux-snap-<hash>.mjs).
   checkedFile(entryFile);
   checkedTree(join(root, 'node_modules'));
-  const runtime = [root, checkedFile(config.node), checkedFile(config.bwrap)];
+  const sandboxBin = IS_DARWIN ? config.sandboxExec : config.bwrap;
+  const runtime = [root, checkedFile(config.node), checkedFile(sandboxBin)];
 
   const rawEnv = launch.env ?? process.env;
   const effectiveHome = home ?? rawEnv.HOME ?? homedir();
@@ -656,20 +784,19 @@ export async function beforeAgentSpawn(launch, { configPath, home, botmuxHome, b
   });
 
   const socket = config.socket;
+  let realSocket;
   try {
-    if (!isAbsolute(socket) || hasNul(socket) || basename(socket) !== 'l1.sock' || realpathSync(socket) !== socket) throw Error();
-    const directory = lstatSync(dirname(socket));
-    if (directory.uid !== process.getuid() || (directory.mode & 0o077)) throw Error();
-    await inspectKernel(socket, undefined, { policy: undefined });
+    realSocket = verifyL1SocketPath(socket);
+    await inspectKernel(realSocket, undefined, { policy: undefined });
   } catch (cause) {
     throw Error('L1 socket unavailable or invalid; agent launch denied', { cause });
   }
-  const socketDir = dirname(socket);
+  const socketDir = dirname(realSocket);
 
   const env = sanitizeEnv(rawEnv);
   const hidden = masks(config, effectiveHome);
   const covered = path => hidden.some(mask => (mask.dir ? inside(path, mask.path) : path === mask.path));
-  if ([...runtime, socketDir].some(covered)) throw Error('Runtime files must stay outside controlled paths');
+  if ([...runtime.map(p => realpathSync(p)), socketDir].some(covered)) throw Error('Runtime files must stay outside controlled paths');
   if (covered(realpathSync(cwd))) throw Error('Agent working directory is a controlled path; launch denied');
 
   const instructions = loadInstructions(config, effectiveHome);
@@ -677,7 +804,7 @@ export async function beforeAgentSpawn(launch, { configPath, home, botmuxHome, b
   const unset = [...new Set([...config.controlled_env_keys, 'BOTMUX_RUNTIME_PLUGIN'])];
   for (const key of unset) delete env[key];
   Object.assign(env, {
-    ASSET_KERNEL_L1_SOCKET: socket,
+    ASSET_KERNEL_L1_SOCKET: realSocket,
     ASSET_KERNEL_L1_POLICY: policy,
     ASSET_KERNEL_L1_CALL_TIMEOUT_MS: String(config.callTimeoutMs),
   });
@@ -688,11 +815,16 @@ export async function beforeAgentSpawn(launch, { configPath, home, botmuxHome, b
   }
   const server = {
     command: config.node,
-    args: [bridge, '--socket', socket, '--policy', policy],
+    args: [bridge, '--socket', realSocket, '--policy', policy],
     extension: bridge,
     timeoutMs: config.callTimeoutMs,
   };
   const wrappedCliArgs = withL1Instructions(cliId, withKernelMcp(cliId, original, server), instructions);
+  if (IS_DARWIN) {
+    const profile = buildDarwinSeatbeltProfile(hidden, realSocket);
+    const args = ['-p', profile, '--', bin, ...wrappedCliArgs];
+    return { bin: sandboxBin, args, cwd, env };
+  }
   const args = [
     '--dev-bind', '/', '/',
     // A fresh PID namespace and /proc: /proc/<pid>/root and /cwd of host
@@ -700,12 +832,12 @@ export async function beforeAgentSpawn(launch, { configPath, home, botmuxHome, b
     '--unshare-pid', '--proc', '/proc',
     '--die-with-parent',
     ...hidden.flatMap(({ path, dir }) => (dir ? ['--tmpfs', path, '--remount-ro', path] : ['--ro-bind', '/dev/null', path])),
-    '--tmpfs', socketDir, '--ro-bind', socket, socket, '--remount-ro', socketDir,
+    '--tmpfs', socketDir, '--ro-bind', realSocket, realSocket, '--remount-ro', socketDir,
     ...unset.flatMap(key => ['--unsetenv', key]),
     '--chdir', cwd,
     '--', bin, ...wrappedCliArgs,
   ];
-  return { bin: config.bwrap, args, cwd, env };
+  return { bin: sandboxBin, args, cwd, env };
 }
 
 /**
@@ -744,7 +876,7 @@ export async function runPreflightCheck({
   try {
     config = loadConfig(configPath);
     checkedFile(config.node);
-    checkedFile(config.bwrap);
+    checkedFile(IS_DARWIN ? config.sandboxExec : config.bwrap);
     loadInstructions(config, effectiveHome);
   } catch (err) {
     errors.push(err.message);
@@ -760,15 +892,8 @@ export async function runPreflightCheck({
 
   if (checkSocket && config) {
     try {
-      if (!isAbsolute(config.socket) || hasNul(config.socket) || basename(config.socket) !== 'l1.sock'
-        || realpathSync(config.socket) !== config.socket) {
-        throw Error('L1 socket path must be a canonical absolute path ending in l1.sock');
-      }
-      const directory = lstatSync(dirname(config.socket));
-      if (directory.uid !== process.getuid() || (directory.mode & 0o077)) {
-        throw Error('L1 socket parent directory must be owned by current user with mode 0700');
-      }
-      await inspectKernel(config.socket, undefined, { policy: undefined });
+      const realSocket = verifyL1SocketPath(config.socket);
+      await inspectKernel(realSocket, undefined, { policy: undefined });
     } catch (err) {
       errors.push(`L1 socket check failed: ${err.message}`);
     }

@@ -7,6 +7,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -17,14 +18,35 @@ func trustedOwner(info os.FileInfo) bool {
 	return ok && (stat.Uid == 0 || stat.Uid == uint32(os.Geteuid())) && info.Mode().Perm()&0o022 == 0
 }
 
+func isTrustedDarwinPackageDir(dir string, info os.FileInfo) bool {
+	if runtime.GOOS != "darwin" {
+		return false
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || info.Mode().Perm()&0o002 != 0 {
+		return false
+	}
+	if stat.Uid != 0 && stat.Uid != uint32(os.Geteuid()) {
+		return false
+	}
+	if stat.Gid != 0 && stat.Gid != 80 {
+		return false
+	}
+	return dir == "/opt/homebrew" || strings.HasPrefix(dir, "/opt/homebrew/") ||
+		dir == "/usr/local" || strings.HasPrefix(dir, "/usr/local/")
+}
+
 func trustedToolDir(dir string) bool {
 	info, err := os.Stat(dir)
-	if err != nil || !info.IsDir() || !trustedOwner(info) {
+	if err != nil || !info.IsDir() || (!trustedOwner(info) && !isTrustedDarwinPackageDir(dir, info)) {
 		return false
 	}
 	for parent := filepath.Dir(dir); parent != "/"; parent = filepath.Dir(parent) {
 		info, err := os.Stat(parent)
-		if err != nil || info.Mode().Perm()&0o022 != 0 && info.Mode()&os.ModeSticky == 0 {
+		if err != nil {
+			return false
+		}
+		if info.Mode().Perm()&0o022 != 0 && info.Mode()&os.ModeSticky == 0 && !isTrustedDarwinPackageDir(parent, info) {
 			return false
 		}
 	}
@@ -37,7 +59,7 @@ func (gates GatesConfig) ConfiguredTool(name string, roots []string) (string, er
 		return "", nil
 	}
 	switch name {
-	case "bwrap", "git", "go", "python3", "node", "tsc", "cargo", "rustc", "rustdoc", "openssl", "curl", "claude":
+	case "bwrap", "sandbox-exec", "git", "go", "python3", "node", "tsc", "cargo", "rustc", "rustdoc", "openssl", "curl", "claude":
 	default:
 		return "", fmt.Errorf("gates.tool_paths: unsupported tool %q", name)
 	}

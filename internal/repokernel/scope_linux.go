@@ -1,0 +1,113 @@
+//go:build linux
+
+package repokernel
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+)
+
+func verifyPinnedParent(_ *os.File, _ string) error { return nil }
+
+func pinParent(root, rel string, created *[]string) (*os.File, string, error) {
+	full, err := safeJoin(root, rel)
+	if err != nil || full == root {
+		return nil, "", errScope
+	}
+	dir, err := pinDir(root, filepath.Dir(filepath.Clean(rel)), created)
+	if err != nil {
+		return nil, "", err
+	}
+	parent := fmt.Sprintf("/proc/self/fd/%d", dir.Fd())
+	real, err := os.Readlink(parent)
+	if err != nil || real != filepath.Dir(full) {
+		dir.Close()
+		return nil, "", errScope
+	}
+	return dir, filepath.Join(parent, filepath.Base(full)), nil
+}
+
+// pinDir opens dirRel below root one component at a time without following
+// links, optionally creating missing components.
+func pinDir(root, dirRel string, created *[]string) (*os.File, error) {
+	const flags = os.O_RDONLY | syscall.O_CLOEXEC | syscall.O_DIRECTORY | syscall.O_NOFOLLOW
+	dir, err := os.OpenFile(root, flags, 0)
+	if err != nil {
+		return nil, err
+	}
+	var relative string
+	for _, part := range strings.Split(dirRel, "/") {
+		if part == "." {
+			continue
+		}
+		child := fmt.Sprintf("/proc/self/fd/%d/%s", dir.Fd(), part)
+		if created != nil {
+			relative = filepath.Join(relative, part)
+			if err := os.Mkdir(child, 0o755); err == nil {
+				*created = append(*created, relative)
+			} else if !os.IsExist(err) {
+				dir.Close()
+				return nil, err
+			}
+		}
+		next, err := os.OpenFile(child, flags, 0)
+		dir.Close()
+		if err != nil {
+			return nil, err
+		}
+		dir = next
+	}
+	return dir, nil
+}
+
+// readLinkObject returns the target of a symbolic link inside root without
+// following it. Any other object type is out of scope.
+func readLinkObject(root, rel string) (string, error) {
+	if !filepath.IsLocal(rel) || strings.EqualFold(filepath.Base(rel), ".git") || strings.ContainsAny(rel, "\\\x00\r\n") {
+		return "", errScope
+	}
+	if _, err := safeJoin(root, filepath.Dir(rel)); err != nil {
+		return "", errScope
+	}
+	dir, err := pinDir(root, filepath.Dir(rel), nil)
+	if err != nil {
+		return "", err
+	}
+	defer dir.Close()
+	link := fmt.Sprintf("/proc/self/fd/%d/%s", dir.Fd(), filepath.Base(rel))
+	info, err := os.Lstat(link)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		return "", errScope
+	}
+	return os.Readlink(link)
+}
+
+func readObject(root, rel string, limit int64) (fileState, error) {
+	parent, path, err := pinParent(root, rel, nil)
+	if err != nil {
+		return fileState{}, err
+	}
+	defer parent.Close()
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return fileState{}, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return fileState{}, errScope
+	}
+	if info.Size() > limit {
+		return fileState{}, errors.New("SLICE_FILE_TOO_LARGE")
+	}
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil || int64(len(data)) != info.Size() {
+		return fileState{}, errors.New("REPO_READ_INCOMPLETE")
+	}
+	return fileState{data: data, mode: info.Mode().Perm(), exists: true}, nil
+}

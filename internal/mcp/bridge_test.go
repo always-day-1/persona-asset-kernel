@@ -33,7 +33,7 @@ func createTestUnixSocket(t *testing.T, path string, perm os.FileMode) net.Liste
 }
 
 func TestCheckBridgeSocket(t *testing.T) {
-	base := t.TempDir()
+	base := shortSocketDir(t)
 	privDir := filepath.Join(base, "priv")
 	if err := os.Mkdir(privDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -186,7 +186,7 @@ func readJSONLine(t *testing.T, r *bufio.Reader) map[string]any {
 
 func TestBridgeRealUnixSocketRoundTripAndGuards(t *testing.T) {
 	repoRoot := t.TempDir()
-	sockPath := filepath.Join(t.TempDir(), "run", "l1.sock")
+	sockPath := filepath.Join(shortSocketDir(t), "run", "l1.sock")
 	srv, stopSrv, srvDone := startTestL1Server(t, sockPath, repoRoot)
 	defer func() {
 		stopSrv()
@@ -280,7 +280,7 @@ func TestBridgeRealUnixSocketRoundTripAndGuards(t *testing.T) {
 
 func TestBridgeRejectsWrongIdentityOrToolDriftAndReconnects(t *testing.T) {
 	// Wrong tool inventory (e.g. legacy 10-tool or extra tool) must fail closed with exit 69.
-	dir := filepath.Join(t.TempDir(), "run")
+	dir := filepath.Join(shortSocketDir(t), "run")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -319,7 +319,7 @@ func TestBridgeRejectsWrongIdentityOrToolDriftAndReconnects(t *testing.T) {
 	}
 
 	// Reconnect across daemon restart.
-	sockPath := filepath.Join(t.TempDir(), "run", "l1.sock")
+	sockPath := filepath.Join(shortSocketDir(t), "run", "l1.sock")
 	_, stop1, done1 := startTestL1Server(t, sockPath, t.TempDir())
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()

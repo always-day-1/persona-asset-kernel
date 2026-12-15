@@ -59,6 +59,9 @@ func (k *Kernel) MaterializeIsolatedCopy(ctx context.Context, targetPath string)
 	if err != nil {
 		return nil, "", nil, err
 	}
+	if real, rerr := canonicalDir(copyDir); rerr == nil {
+		copyDir = real
+	}
 	cleanup := func() { _ = forceRemoveAll(copyDir) }
 	if err := snap.materialize(copyDir); err != nil {
 		cleanup()
@@ -249,7 +252,7 @@ func (k *Kernel) HarvestWorktreeInPlace(
 			noteStripped(rel)
 			return nil
 		}
-		if entry.Type().IsRegular() && (isScratchProbe(rel) || hasELFMagic(full)) {
+		if entry.Type().IsRegular() && (isScratchProbe(rel) || hasCompiledBinaryMagic(full)) {
 			removeTargets = append(removeTargets, rel)
 			noteStripped(rel)
 			if len(strippedArtifacts) < maxStrippedArtifacts {

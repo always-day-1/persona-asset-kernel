@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -714,12 +716,29 @@ func buildDocGateMeta(commitRes dockernel.WorkspaceCommitResult, out SessionOutp
 // runDocAgentSession runs one doc worker session in an isolated workspace and
 // harvests the edited sections. It never writes the document: runOnce
 // commits the harvested updates after doc_gate and the outbound gate pass.
+func forceRemoveAll(root string) error {
+	_ = filepath.WalkDir(root, func(p string, entry fs.DirEntry, err error) error {
+		if err == nil && entry.IsDir() {
+			_ = os.Chmod(p, 0o700)
+		} else if err != nil && p != root {
+			if info, statErr := os.Lstat(p); statErr == nil && info.IsDir() {
+				_ = os.Chmod(p, 0o700)
+			}
+		}
+		return nil
+	})
+	return os.RemoveAll(root)
+}
+
 func (w *Worker) runDocAgentSession(ctx context.Context, req mcp.SidecarWorkerRequest, docSnap *dockernel.WorkspaceSnapshot) (SessionOutput, error) {
 	docWorkDir, err := os.MkdirTemp("", "asset-kernel-docwork-")
 	if err != nil {
 		return SessionOutput{}, err
 	}
-	defer os.RemoveAll(docWorkDir)
+	defer forceRemoveAll(docWorkDir)
+	if real, rerr := filepath.EvalSymlinks(docWorkDir); rerr == nil {
+		docWorkDir = real
+	}
 
 	secDir := filepath.Join(docWorkDir, "sections")
 	if err := os.Mkdir(secDir, 0o700); err != nil {
@@ -1712,8 +1731,12 @@ func (e *defaultSessionExecutor) executeResearchAgent(ctx context.Context, req m
 	if err != nil {
 		return SessionOutput{}, err
 	}
+	sandboxKind := "bwrap sandbox"
+	if runtime.GOOS == "darwin" {
+		sandboxKind = "macOS Seatbelt sandbox"
+	}
 	system := fmt.Sprintf(
-		"You are an isolated read-only L2 codebase investigator operating inside a bwrap sandbox mounted read-only at the current working directory. "+
+		"You are an isolated read-only L2 codebase investigator operating inside a %s mounted read-only at the current working directory. "+
 			"Use Read, Glob, Grep, and LS to inspect actual repository files and verify every claim before answering. "+
 			"EFFICIENCY, PARALLEL BATCHING AND SOFT-BUDGET DISCIPLINE (CRITICAL): You have a hard cap of %d turns%s. "+
 			"Target 5 to %d turns and emit your final JSON BEFORE turn %d%s so you NEVER hit error_max_turns or timeout empty-handed. "+
@@ -1732,7 +1755,7 @@ func (e *defaultSessionExecutor) executeResearchAgent(ctx context.Context, req m
 			"STRICT FINAL JSON CONTRACT: Your final response MUST begin with '{' and end with '}' as ONLY one valid JSON object (ZERO markdown fences, ZERO prose before or after JSON) with fields: "+
 			"status (OK or PARTIAL), summary, findings (array of {path, lines, symbol, claim, verified}), recommendations, gaps, and optional negative_claim_checks (required whenever claiming something is absent from the repo). "+
 			"%s",
-		maxTurns, budget.limits, targetTurn, softStopTurn, budget.before, softStopTurn, budget.approach, l2OutboundRedactionGuidance,
+		sandboxKind, maxTurns, budget.limits, targetTurn, softStopTurn, budget.before, softStopTurn, budget.approach, l2OutboundRedactionGuidance,
 	)
 	resp, err := e.llm.Complete(ctx, llm.CompletionRequest{
 		Pool:         req.Pool,
@@ -1746,6 +1769,8 @@ func (e *defaultSessionExecutor) executeResearchAgent(ctx context.Context, req m
 			MaxTurns:              maxTurns,
 			SessionTimeoutSeconds: e.sessionTimeout(req),
 			SessionCapSeconds:     e.sessionCap(req),
+			HostLoopbackRelay:     runtime.GOOS == "darwin",
+			WorkDir:               req.TargetPath,
 		},
 	})
 	if isPolicyDenied(err) {
@@ -1803,24 +1828,30 @@ func (e *defaultSessionExecutor) runDocAgentInWorkspace(
 		fixtureHint = fmt.Sprintf("Read-only reference fixture files in fixtures/: %s. Read BOTH fixtures/ and protected sections in parallel on Turn 1.", string(fixturesJSON))
 	}
 
+	// Pass the doc-check binary via env (virtual /opt/kernel/persona-asset-kernel
+	// on Linux; translated automatically to the real binary path by agent_darwin.go)
+	// so host absolute paths never appear in the system prompt.
+	docCheckCmd := `"$ASSET_KERNEL_BIN" doc-check --dir .`
+	extraEnv := []string{"ASSET_KERNEL_BIN=/opt/kernel/persona-asset-kernel"}
+
 	system := fmt.Sprintf(
 		"You are an isolated L2 native document authoring worker running inside a sandboxed document workspace at the current working directory. "+
 			"WORKSPACE LAYOUT: sections/<section_id>.md holds each document section. Section inventory: %s. "+
 			"Editable section files (MUST ALL be substantively written): %s. "+
 			"Protected sections (protected=true) are mounted READ-ONLY; NEVER modify them, read them for source data. %s "+
-			"DETERMINISTIC CHECKER: After editing sections, run `/opt/kernel/persona-asset-kernel doc-check --dir .` via Bash to verify craft_passed=true, unchanged_sections=[], has_external_links=false, and card_count>=%d. "+
+			"DETERMINISTIC CHECKER: After editing sections, run `%s` via Bash to verify craft_passed=true, unchanged_sections=[], has_external_links=false, and card_count>=%d. "+
 			"EFFICIENCY & PARALLEL BATCHING BUDGET (CRITICAL — hard cap %d turns, finish in 5 to 9 turns so you NEVER hit error_max_turns!): "+
 			"NEVER read or write sections one-by-one across 10+ sequential turns. "+
 			"Turn 1: Batch Read calls for ALL protected sections and ALL fixtures/ files in parallel in a SINGLE turn. "+
 			"Turn 2-3: Batch Write calls for ALL editable section files in parallel in 1 to 2 turns, leaving ZERO placeholder text. "+
 			"Follow doc-craft rigorously: first editable section MUST present first-screen conclusion, quantified metrics, explicit decision items (options, recommendation, trade-offs), and next steps within its first 30 lines; heading depth <= 3 (#, ##, ### ONLY — never ####); Markdown tables <= 12 data rows and <= 6 columns; ZERO boilerplate fluff phrases; ZERO native whiteboard references; embed at least %d compact self-contained <svg viewBox=\"0 0 820 320\" xmlns=\"http://www.w3.org/2000/svg\">...</svg> visual cards (~25-45 lines each) with ZERO external http/https src or href links. "+
-			"Turn 4: Run `/opt/kernel/persona-asset-kernel doc-check --dir .` via Bash; fix any reported issues in one parallel batch, re-run doc-check, and as soon as passed is true—OR upon receiving any <budget-notice> final-turn warning—STOP calling tools immediately and emit your final JSON. "+
+			"Turn 4: Run `%s` via Bash; fix any reported issues in one parallel batch, re-run doc-check, and as soon as passed is true—OR upon receiving any <budget-notice> final-turn warning—STOP calling tools immediately and emit your final JSON. "+
 			"HOST COMMIT: you only edit section files. After you return, the host checks them, runs the outbound gate on your JSON report and only then writes the sections to the document, reads them back and bumps the revision. "+
 			"You have no write-back, revision or readback channel and need none: never try to write the document yourself and never report their absence as a failure or gap; status reflects the authoring work only. "+
 			"STRICT FINAL JSON CONTRACT: Your final stdout response MUST begin with '{' and end with '}' as ONLY ONE valid JSON object (ZERO markdown fences, ZERO prose before or after JSON) with fields: "+
 			"status (OK or PARTIAL), summary, findings (array of {path, symbol, claim, verified}), metrics, decisions, recommendations, gaps. "+
 			"ZERO verbatim document paragraphs copied from protected sections or fixtures. %s",
-		string(secSummaryJSON), string(editableJSON), fixtureHint, minCards, maxTurns, minCards, l2OutboundRedactionGuidance,
+		string(secSummaryJSON), string(editableJSON), fixtureHint, docCheckCmd, minCards, maxTurns, minCards, docCheckCmd, l2OutboundRedactionGuidance,
 	)
 
 	resp, err := e.llm.Complete(ctx, llm.CompletionRequest{
@@ -1836,6 +1867,9 @@ func (e *defaultSessionExecutor) runDocAgentInWorkspace(
 			SessionTimeoutSeconds: e.sessionTimeout(req),
 			SessionCapSeconds:     e.sessionCap(req),
 			ExtraMounts:           roMounts,
+			ExtraEnv:              extraEnv,
+			HostLoopbackRelay:     runtime.GOOS == "darwin",
+			WorkDir:               docWorkDir,
 		},
 	})
 	if err != nil {
@@ -1894,8 +1928,12 @@ func (e *defaultSessionExecutor) runCodeAgentInCopy(ctx context.Context, req mcp
 		browserNote += " A read-only Rust toolchain is on PATH (cargo, rustc) with an offline read-only crate registry; CARGO_HOME and the build target directory are sandbox-temporary, so run cargo build and cargo test with --offline directly."
 	}
 
+	sandboxKind := "bwrap sandbox"
+	if runtime.GOOS == "darwin" {
+		sandboxKind = "macOS Seatbelt sandbox"
+	}
 	system := fmt.Sprintf(
-		"You are an isolated L2 software engineering worker operating inside a bwrap sandbox on an isolated working copy at the current working directory. "+
+		"You are an isolated L2 software engineering worker operating inside a %s on an isolated working copy at the current working directory. "+
 			"Implement the requested changes strictly within allowed_paths (if specified). NEVER run npm install or create dependency directories (such as node_modules); out-of-scope edits and dependency byproducts are automatically stripped.%s "+
 			"EFFICIENCY, PARALLEL BATCHING AND SOFT-BUDGET DISCIPLINE (CRITICAL): Hard cap %d turns%s; target 10 to %d turns and emit your final JSON BEFORE turn %d%s so you NEVER hit error_max_turns or timeout with unverified edits. "+
 			"NEVER waste turns reading files one-by-one—batch 3 to 8 independent Read/Grep/Glob calls per turn. "+
@@ -1911,7 +1949,7 @@ func (e *defaultSessionExecutor) runCodeAgentInCopy(ctx context.Context, req mcp
 			"status (OK, PARTIAL, or FAILED), summary, findings (array of {path, lines, symbol, claim, verified}), changes ({modified_files, symbols_changed, behavior_summary}), test_results, recommendations, gaps. "+
 			"test_results counts MUST be copied verbatim from the output of the LAST test command you ran (passed, failed, skipped, exit code), never summed across runs or counted by hand; if any test failed or did not run after your last edit, report status PARTIAL or FAILED honestly with exact observed exit code and counts. "+
 			"%s",
-		browserNote, maxTurns, budget.limits, targetTurn, softStopTurn, budget.before, largeUnitNote, softStopTurn, budget.approach, l2OutboundRedactionGuidance,
+		sandboxKind, browserNote, maxTurns, budget.limits, targetTurn, softStopTurn, budget.before, largeUnitNote, softStopTurn, budget.approach, l2OutboundRedactionGuidance,
 	)
 
 	resp, err := e.llm.Complete(ctx, llm.CompletionRequest{
@@ -1926,6 +1964,8 @@ func (e *defaultSessionExecutor) runCodeAgentInCopy(ctx context.Context, req mcp
 			MaxTurns:              maxTurns,
 			SessionTimeoutSeconds: e.sessionTimeout(req),
 			SessionCapSeconds:     e.sessionCap(req),
+			HostLoopbackRelay:     runtime.GOOS == "darwin",
+			WorkDir:               workCopy,
 		},
 	})
 	if err != nil {
