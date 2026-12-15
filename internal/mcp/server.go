@@ -26,7 +26,7 @@ import (
 
 const (
 	ServerName                  = "persona-asset-kernel"
-	ServerVersion               = "0.3.5"
+	ServerVersion               = "0.3.6"
 	ProtocolVersion             = "2024-11-05"
 	CodeControlPlaneLeakBlocked = "CONTROL_PLANE_LEAK_BLOCKED"
 )
@@ -79,6 +79,7 @@ func NewServer(cfg *config.Config, docs *dockernel.Kernel, repo *repokernel.Kern
 		sidecarGate: redaction.New(redaction.Config{
 			ForbiddenHosts:          hosts,
 			ForbiddenRawIdentifiers: slices.Clone(cfg.Domains.Secrets()),
+			CustomPatterns:          cfg.Sidecar.CustomRedactionPatterns,
 			StrictLegacySlash:       cfg.Sidecar.StrictLegacySlash,
 		}),
 	}

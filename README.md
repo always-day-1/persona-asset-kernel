@@ -31,8 +31,10 @@ flowchart LR
 关键约束：
 1. **传输层绑定权限**：调用层由 Unix Socket（`l1.sock` / `l2.sock`，模式 `0600`，父目录 `0700`，Linux `SO_PEERCRED` 校验同 UID）决定，请求参数中出现 `caller_tier`/`tier` 直接返回 `-32002`。
 2. **固定 2 工具契约**：服务端、Go `mcp-bridge`、Persona 清单与 BotMux `mcp.mjs` 四处白名单由跨语言单测锁死，仅暴露 `list_assets` 与 `l2_worker_run`。
-3. **会话预算与池白名单**：单会话默认硬上限 `5` 次 `l2_worker_run`（硬顶 `20` 次），引导 L1 合并子问题；模型池由 `sidecar.mode_pools` / `default_pool` / `doc_pool` 路由，仅允许覆盖至 `allowed_pools`；配置 `mode_allowed_pools[mode]` 后该模式只认自身白名单（如 `code` 锁单池）。`mode_fallback_pools[mode]` 在出站脱敏 fail-closed 时换池重跑 1 次，同过脱敏门禁、不额外扣预算，结果带 `pool_routing` 留痕。`mode_timeout_seconds[mode]` 按模式设置单次会话时长，`code` 默认不低于 900 秒。
+3. **会话预算与池白名单**：单会话默认硬上限 `5` 次 `l2_worker_run`（硬顶 `20` 次），引导 L1 合并子问题；模型池由 `sidecar.mode_pools` / `default_pool` / `doc_pool` 路由，仅允许覆盖至 `allowed_pools`；配置 `mode_allowed_pools[mode]` 后该模式只认自身白名单（如 `code` 锁单池）。`mode_fallback_pools[mode]` 在出站脱敏 fail-closed 或思考模型耗尽预算（`THINKING_BUDGET_EXHAUSTED`）时换池重跑 1 次，同过脱敏门禁、不额外扣预算，结果带 `pool_routing` 留痕。`mode_timeout_seconds[mode]` 按模式设置单次会话时长，`code` 默认不低于 900 秒。
 4. **可验证回执**：`code` 结果固定附带 `diff_stat`（文件级增删行数）、`test_run_summary`（最后一次测试/构建命令的类别、退出码与通过/失败/跳过计数）与 `stripped_artifacts`（被剥离的新编译产物与探测文件），均不含源码或命令原文，超时截断也不丢失。
+5. **全量出站指纹**：`research`/`code` 的源码指纹覆盖目标仓全部源码与 `.json`/`.jsonl`/`.yaml`/`.csv` 等数据和执行轨迹文件，不再按文件数截断；跳过二进制、依赖与构建目录和锁文件，读盘受单文件 4 MiB、单次 256 MiB 预算约束，`verification.source_index` 回报索引规模。内置规则拒绝带标签的实体 ID、12 位以上裸数字 ID、`name@version` 形式的点分版本化资源键与密钥形态的金丝雀令牌；内部服务名、工具名与代号由宿主在 `sidecar.custom_redaction_patterns` 注册。
+6. **先门禁后落盘**：`doc` 模式先在内存跑 doc_gate，再过 `OutboundRedactionGate`，两者都通过才写入文档，被拦截或回退的轮次不留修订；修订号因无关编辑前移时自动刷新重试，写回后以 doc_gate 校正 L2 自报状态。池配置可选 `thinking`/`reasoning_effort`，透传给思考模型。
 
 ## L1 MCP 工具契约
 
@@ -90,7 +92,7 @@ persona-asset-kernel harvest-scope --worktree /path/to/worktree --allowed script
 
 ### 3. 双宿主接入
 
-- **Persona 扩展**：[persona-extension.json](persona-extension.json)（`v0.3.5`）声明 `mcp-bridge` 入口与 `["list_assets", "l2_worker_run"]` 白名单，配套 [prompts/instructions.md](prompts/instructions.md) 与 [skills/asset-kernel/SKILL.md](skills/asset-kernel/SKILL.md)。
+- **Persona 扩展**：[persona-extension.json](persona-extension.json)（`v0.3.6`）声明 `mcp-bridge` 入口与 `["list_assets", "l2_worker_run"]` 白名单，配套 [prompts/instructions.md](prompts/instructions.md) 与 [skills/asset-kernel/SKILL.md](skills/asset-kernel/SKILL.md)。
 - **BotMux 插件**：[integrations/botmux/index.mjs](integrations/botmux/index.mjs) 通过 `BOTMUX_RUNTIME_PLUGIN` 为 `claude-code`、`codex`、`antigravity`、`pi` 注入 `bwrap` 精确遮罩与 `mcp.mjs` 2 工具桥接，完整兼容 BotMux PR #5143（保护环境变量、内容寻址快照与宿主冲突自检）。
 
 ## 统计口径与复核边界

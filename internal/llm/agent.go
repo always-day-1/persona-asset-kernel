@@ -492,6 +492,13 @@ func agentEnv(pool config.LLMPoolConfig, maxTokens int) []string {
 		"ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"} {
 		env = append(env, name+"="+pool.Model)
 	}
+	// The agent CLI reads its thinking budget from MAX_THINKING_TOKENS; 0
+	// turns thinking off. Pools without a thinking option keep the default.
+	if pool.ThinkingDisabled() {
+		env = append(env, "MAX_THINKING_TOKENS=0")
+	} else if budget := pool.ThinkingBudget(); budget > 0 {
+		env = append(env, "MAX_THINKING_TOKENS="+strconv.Itoa(budget))
+	}
 	return env
 }
 

@@ -1,4 +1,4 @@
-# Persona Asset Kernel (0.3.5) — 2-Tool Lightweight Sidecar + L2 Native Worker Configuration
+# Persona Asset Kernel (0.3.6) — 2-Tool Lightweight Sidecar + L2 Native Worker Configuration
 # Copy to ~/.config/persona-asset-kernel/config.yaml or point ASSET_KERNEL_CONFIG here.
 # Keep private provider scripts and credentials outside this open-source repository.
 
@@ -53,6 +53,14 @@ inner_llm:
       api_key_env: "ASSET_KERNEL_REASONER_API_KEY"
       max_tokens: 8192
       timeout_seconds: 600
+      # Optional, for reasoning models: sent as the request "thinking" object
+      # (and MAX_THINKING_TOKENS for worktree_agent sessions) so the model
+      # cannot spend the whole max_tokens budget thinking and answer nothing.
+      # type is enabled | disabled | auto; budget_tokens needs enabled and must
+      # stay below max_tokens. Unset keeps the provider default.
+      # thinking:
+      #   type: "disabled"
+      # reasoning_effort: "low"   # openai_compatible pools only
     kernel_worker:
       kind: "openai_compatible"
       endpoint: "http://127.0.0.1:8080/v1/chat/completions"
@@ -122,6 +130,14 @@ sidecar:
   # for max(pool agent_timeout_seconds, 900); research and doc keep the pool value.
   mode_timeout_seconds:
     code: 900
+  # Optional host-registered OutboundRedactionGate rules: rule ID -> Go regexp,
+  # refused in every L2->L1 field (reported as CUSTOM_<ID>). Use them for
+  # business entity ID formats, internal service and tool names, and codenames
+  # the built-in rules cannot know. Single quotes keep backslashes literal; a
+  # pattern that matches the empty string is rejected.
+  # custom_redaction_patterns:
+  #   INTERNAL_TOOL: '\bexample_internal_[a-z_]+\b'
+  #   CODENAME: '(?i:project[ _-]?example)'
   # Publish harvested in-scope edits back to the target writable worktree (default true).
   # Set false for zero-mutation isolated-copy validation runs.
   code_publish: true

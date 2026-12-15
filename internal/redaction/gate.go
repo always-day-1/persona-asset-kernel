@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -26,8 +25,21 @@ const (
 
 // Config configures an OutboundRedactionGate instance.
 type Config struct {
-	SourceFiles             []string
-	SourceContents          map[string]string
+	SourceFiles    []string
+	SourceContents map[string]string
+	// DataFiles are structured data and execution-trace files (.json, .jsonl,
+	// .yaml, .csv, ...). Every line is indexed, without the code punctuation
+	// filter, and a match reports the raw_trace category.
+	DataFiles    []string
+	DataContents map[string]string
+	// MaxIndexFileBytes bounds the prefix read from one indexed file and
+	// MaxIndexTotalBytes the bytes read across all of them. Defaults are
+	// DefaultMaxIndexFileBytes and DefaultMaxIndexTotalBytes.
+	MaxIndexFileBytes  int64
+	MaxIndexTotalBytes int64
+	// CustomPatterns are host-registered rules keyed by rule ID, such as
+	// internal service, tool or codename patterns. A match blocks the field.
+	CustomPatterns          map[string]string
 	DocParagraphs           []string
 	ForbiddenHosts          []string
 	ForbiddenRawIdentifiers []string
@@ -106,9 +118,16 @@ var categoryGuidance = map[string]string{
 		"and replace slash-joined prose words with '、' or spaces.",
 	"raw_source": "Code blocks, diff hunks, code statements or verbatim protected source matched. Replace each with the relative path, " +
 		"symbol name (Type.Method rather than a signature), line range and a one-sentence behavior summary; never quote statements, " +
-		"assignments, signatures or raw output fields.",
+		"assignments, signatures or raw output fields. Keep the architectural or mechanism conclusion the excerpt supported.",
+	"raw_trace": "Verbatim structured data or execution-trace records (.json, .jsonl, .yaml, .csv) matched. Report aggregates instead: counts, " +
+		"rates, distributions, latency ranges and anonymous item labels such as item_01; never copy records, key-value sequences or record IDs. " +
+		"Keep the conclusion the records support.",
 	"doc_body": "Verbatim protected document wording matched. Paraphrase into metrics, decisions and assertions in new words; " +
-		"do not copy sentences or table rows.",
+		"do not copy sentences or table rows. Keep every conclusion and number that is not itself an identifier.",
+	"business_identifier": "Platform entity IDs, long numeric IDs, versioned resource keys or secret-like tokens matched. Replace each value with " +
+		"an anonymous slot (tool A, profile #1, the merge prompt key) or its role; never print the value, a prefix of it or a partially masked copy.",
+	"custom_pattern": "A host-registered sensitive term (internal service, tool or codename) matched. Replace it with a generic role description " +
+		"such as 'an internal search tool'; never spell, abbreviate or partially mask it. The surrounding conclusion stays.",
 	"network_identifier": "IPv4 addresses or internal, controlled or document hostnames matched. Refer to the service by its logical role " +
 		"(for example 'the model gateway' or 'the document provider').",
 	"pii_or_identity": "Email addresses matched. Refer to teams or roles generically.",
@@ -197,16 +216,12 @@ func sortedKeys(m map[string]bool) []string {
 }
 
 var (
-	wsCollapseRX = regexp.MustCompile(`\s+`)
-	tokenRX      = regexp.MustCompile(`[a-z0-9_]+|[\p{Han}]`)
-
 	fencedCodeRX = regexp.MustCompile("```|~~~")
 	diffHunkRX   = regexp.MustCompile(`(?m)(?:^diff --git a/\S+ b/\S+|^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@|^--- a/\S+\r?\n\+\+\+ b/\S+)`)
 
 	inlineCodeStmtRX = regexp.MustCompile(
 		`(?m)(?:\b(?:const|let|var)\s+[A-Za-z_$]\w*\s*=|\b(?:export\s+(?:default\s+)?(?:async\s+)?)?function\s+[A-Za-z_$]\w*\s*\(|\bimport\s+\{[^}]+\}\s+from\b|\bpackage\s+[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)+(?:\s*;|\b)|^\s*package\s+[A-Za-z_]\w*\s*;|^\s*package\s+[a-z_][a-z0-9_]*[ \t]*(?://[^\n]*)?\r?\n(?:[ \t]*\r?\n)*[ \t]*(?:(?:import|func|type|const|var|class|interface|package)\b|//|/\*)|\bfunc\s+(?:\([^)]*\)\s*)?[A-Za-z_]\w*\s*\(|\bdef\s+[A-Za-z_]\w*\s*\([^)]*\)\s*:|\b[A-Za-z_]\w*\s*:=\s*[^=\s]|\breturn\s+[A-Za-z_]\w*\.[A-Za-z_]\w*\(|\s=>\s*\{)`,
 	)
-	codePunctRX = regexp.MustCompile(`(?:=|:=|=>|\(\)|\{|\}|;|\.\w+\()`)
 
 	// Credential patterns (zero-tolerance).
 	credentialPatterns = []struct {
@@ -263,13 +278,25 @@ type Gate struct {
 	docTokenWindow    int
 	strictLegacySlash bool
 
-	sourceSubstrings []string
-	docSubstrings    []string
-	codeNgrams       map[string]struct{}
-	docNgrams        map[string]struct{}
+	sourceSubstrings substringIndex
+	dataSubstrings   substringIndex
+	docSubstrings    substringIndex
+	codeNgrams       hashSet
+	dataNgrams       hashSet
+	docNgrams        hashSet
 	hostPatterns     []*regexp.Regexp
 	forbiddenIDs     []string
+	customRules      []customRule
+	stats            IndexStats
 }
+
+type customRule struct {
+	id string
+	rx *regexp.Regexp
+}
+
+// IndexStats returns the content-free summary of the files this gate indexed.
+func (g *Gate) IndexStats() IndexStats { return g.stats }
 
 // New constructs a Gate indexed against the given source files, protected document
 // paragraphs, forbidden hosts, and raw identifiers.
@@ -286,8 +313,6 @@ func New(cfg Config) *Gate {
 		codeTokenWindow:   cw,
 		docTokenWindow:    dw,
 		strictLegacySlash: cfg.StrictLegacySlash,
-		codeNgrams:        make(map[string]struct{}),
-		docNgrams:         make(map[string]struct{}),
 	}
 	seenHosts := map[string]bool{}
 	for _, h := range cfg.ForbiddenHosts {
@@ -310,52 +335,133 @@ func New(cfg Config) *Gate {
 	}
 	sort.Strings(g.forbiddenIDs)
 
-	for _, path := range cfg.SourceFiles {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			continue
-		}
-		g.indexSourceText(filepath.Base(path), string(data))
+	ruleIDs := make([]string, 0, len(cfg.CustomPatterns))
+	for id := range cfg.CustomPatterns {
+		ruleIDs = append(ruleIDs, id)
 	}
+	sort.Strings(ruleIDs)
+	for _, id := range ruleIDs {
+		// Patterns are validated when the configuration loads; one that still
+		// fails to compile is skipped rather than matching everything.
+		if rx, err := regexp.Compile(cfg.CustomPatterns[id]); err == nil {
+			g.customRules = append(g.customRules, customRule{id: CustomRuleID(id), rx: rx})
+		}
+	}
+
+	g.indexFiles(cfg)
 	for label, content := range cfg.SourceContents {
 		g.indexSourceText(label, content)
+	}
+	for label, content := range cfg.DataContents {
+		g.indexDataText(label, content)
 	}
 	for _, para := range cfg.DocParagraphs {
 		g.indexDocParagraph(para)
 	}
+	g.codeNgrams.freeze()
+	g.dataNgrams.freeze()
+	g.docNgrams.freeze()
 	return g
 }
 
+// CustomRuleID is the rule ID a custom_redaction_patterns entry reports.
+func CustomRuleID(id string) string {
+	id = strings.ToUpper(strings.TrimSpace(id))
+	if strings.HasPrefix(id, "CUSTOM_") {
+		return id
+	}
+	return "CUSTOM_" + id
+}
+
+// indexFiles reads every source and data file up to the per-file and total
+// byte budgets. Binary files are skipped; there is no file count limit.
+func (g *Gate) indexFiles(cfg Config) {
+	perFile := cfg.MaxIndexFileBytes
+	if perFile <= 0 {
+		perFile = DefaultMaxIndexFileBytes
+	}
+	remaining := cfg.MaxIndexTotalBytes
+	if remaining <= 0 {
+		remaining = DefaultMaxIndexTotalBytes
+	}
+	type entry struct {
+		path string
+		data bool
+	}
+	files := make([]entry, 0, len(cfg.SourceFiles)+len(cfg.DataFiles))
+	for _, p := range cfg.SourceFiles {
+		files = append(files, entry{p, false})
+	}
+	for _, p := range cfg.DataFiles {
+		files = append(files, entry{p, true})
+	}
+	for _, f := range files {
+		if remaining <= 0 {
+			g.stats.BudgetExhausted = true
+			return
+		}
+		limit := min(perFile, remaining)
+		data, binary, truncated, err := readIndexPrefix(f.path, limit)
+		if err != nil {
+			continue
+		}
+		if binary {
+			g.stats.SkippedBinary++
+			continue
+		}
+		if truncated {
+			g.stats.TruncatedFiles++
+		}
+		remaining -= int64(len(data))
+		g.stats.BytesIndexed += int64(len(data))
+		if f.data {
+			g.stats.DataFiles++
+			g.indexDataText(filepath.Base(f.path), string(data))
+		} else {
+			g.stats.SourceFiles++
+			g.indexSourceText(filepath.Base(f.path), string(data))
+		}
+	}
+}
+
+// normalizeLowerWS lowercases s, trims it and collapses each run of ASCII
+// whitespace (RE2 \s: tab, newline, form feed, carriage return, space) into
+// one space.
 func normalizeLowerWS(s string) string {
-	return strings.ToLower(strings.TrimSpace(wsCollapseRX.ReplaceAllString(s, " ")))
-}
-
-func tokenizeAlnumCJK(s string) []string {
-	return tokenRX.FindAllString(strings.ToLower(s), -1)
-}
-
-func addNgrams(tokens []string, width, minJoined int, bucket map[string]struct{}) {
-	if len(tokens) < width {
-		return
-	}
-	for i := 0; i <= len(tokens)-width; i++ {
-		window := tokens[i : i+width]
-		total := 0
-		for _, t := range window {
-			total += len(t)
-		}
-		if total >= minJoined {
-			bucket[strings.Join(window, "\x1f")] = struct{}{}
+	var b strings.Builder
+	b.Grow(len(s))
+	pending := false
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; c {
+		case ' ', '\t', '\n', '\f', '\r':
+			pending = b.Len() > 0
+		default:
+			if pending {
+				b.WriteByte(' ')
+				pending = false
+			}
+			b.WriteByte(c)
 		}
 	}
+	return strings.ToLower(b.String())
 }
 
-func hasNgramHit(tokens []string, width int, bucket map[string]struct{}) bool {
-	if len(bucket) == 0 || len(tokens) < width {
-		return false
+// hasCodePunct reports whether s holds code punctuation: '=', '{', '}', ';',
+// "()" or a method call such as ".name(". It is hand-written rather than a
+// regexp because indexing calls it for every line of a repository.
+func hasCodePunct(s string) bool {
+	if strings.ContainsAny(s, "={};") || strings.Contains(s, "()") {
+		return true
 	}
-	for i := 0; i <= len(tokens)-width; i++ {
-		if _, ok := bucket[strings.Join(tokens[i:i+width], "\x1f")]; ok {
+	for i := 0; i < len(s); i++ {
+		if s[i] != '.' {
+			continue
+		}
+		j := i + 1
+		for j < len(s) && (s[j] >= 'a' && s[j] <= 'z' || s[j] >= 'A' && s[j] <= 'Z' || s[j] >= '0' && s[j] <= '9' || s[j] == '_') {
+			j++
+		}
+		if j > i+1 && j < len(s) && s[j] == '(' {
 			return true
 		}
 	}
@@ -373,23 +479,17 @@ func isIgnorableCodeLine(s string) bool {
 
 func (g *Gate) indexSourceText(_ string, content string) {
 	lines := strings.Split(content, "\n")
-	addedLines := 0
 	for _, raw := range lines {
 		s := strings.TrimSpace(raw)
 		if s == "" || isIgnorableCodeLine(s) {
 			continue
 		}
 		norm := normalizeLowerWS(s)
-		if len(norm) >= 42 && codePunctRX.MatchString(s) {
-			g.sourceSubstrings = append(g.sourceSubstrings, norm)
-			addNgrams(tokenizeAlnumCJK(s), g.codeTokenWindow, 30, g.codeNgrams)
-			addedLines++
-			if addedLines >= 200 {
-				break
-			}
+		if len(norm) >= 42 && hasCodePunct(s) {
+			g.sourceSubstrings.add(norm)
+			addNgrams(tokenizeAlnumCJK(s), g.codeTokenWindow, 30, &g.codeNgrams)
 		}
 	}
-	addedWin := 0
 	for i := 0; i+1 < len(lines); i++ {
 		l1 := strings.TrimSpace(lines[i])
 		l2 := strings.TrimSpace(lines[i+1])
@@ -397,14 +497,10 @@ func (g *Gate) indexSourceText(_ string, content string) {
 			continue
 		}
 		chunk := l1 + " " + l2
-		if !codePunctRX.MatchString(chunk) {
+		if !hasCodePunct(chunk) {
 			continue
 		}
-		addNgrams(tokenizeAlnumCJK(chunk), g.codeTokenWindow, 32, g.codeNgrams)
-		addedWin++
-		if addedWin >= 250 {
-			break
-		}
+		addNgrams(tokenizeAlnumCJK(chunk), g.codeTokenWindow, 32, &g.codeNgrams)
 	}
 	// Also index 3-line windows for multi-line fingerprint coverage.
 	added3 := 0
@@ -420,11 +516,33 @@ func (g *Gate) indexSourceText(_ string, content string) {
 		}
 		norm := normalizeLowerWS(strings.Join(nonEmpty, " "))
 		if len(norm) >= 50 {
-			g.sourceSubstrings = append(g.sourceSubstrings, norm)
-			addNgrams(tokenizeAlnumCJK(norm), g.codeTokenWindow, 32, g.codeNgrams)
+			g.sourceSubstrings.add(norm)
+			addNgrams(tokenizeAlnumCJK(norm), g.codeTokenWindow, 32, &g.codeNgrams)
 			added3++
 			if added3 >= 80 {
 				break
+			}
+		}
+	}
+}
+
+// indexDataText indexes structured data and trace records. Records rarely
+// look like code, so every line counts, and adjacent lines are joined so a
+// pretty-printed JSON object is fingerprinted across its short lines.
+func (g *Gate) indexDataText(_ string, content string) {
+	lines := strings.Split(content, "\n")
+	for i, raw := range lines {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if norm := normalizeLowerWS(s); len(norm) >= 42 {
+			g.dataSubstrings.add(norm)
+		}
+		addNgrams(tokenizeAlnumCJK(s), g.codeTokenWindow, 30, &g.dataNgrams)
+		if i+1 < len(lines) {
+			if next := strings.TrimSpace(lines[i+1]); next != "" {
+				addNgrams(tokenizeAlnumCJK(s+" "+next), g.codeTokenWindow, 32, &g.dataNgrams)
 			}
 		}
 	}
@@ -446,9 +564,9 @@ func (g *Gate) indexDocParagraph(para string) {
 	}
 	norm := normalizeLowerWS(p)
 	if len(norm) >= 24 {
-		g.docSubstrings = append(g.docSubstrings, norm)
+		g.docSubstrings.add(norm)
 	}
-	addNgrams(tokenizeAlnumCJK(p), g.docTokenWindow, 20, g.docNgrams)
+	addNgrams(tokenizeAlnumCJK(p), g.docTokenWindow, 20, &g.docNgrams)
 }
 
 // HasHostAbsolutePath checks whether s contains a real host/sandbox absolute path
@@ -671,6 +789,7 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 	// 2. Per-field deterministic checks (exact JSON field path!).
 	var allTexts []string
 	codeSmuggleFields := map[string]bool{}
+	dataSmuggleFields := map[string]bool{}
 	docSmuggleFields := map[string]bool{}
 
 	for _, leaf := range leaves {
@@ -736,30 +855,44 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 				break
 			}
 		}
-		for _, sub := range g.sourceSubstrings {
-			if strings.Contains(normLower, sub) {
-				add(fp, "RAW_SOURCE_SUBSTRING_MATCH", "raw_source",
-					"Verbatim protected source code matched in this field; rewrite as abstract architectural prose without quoting code lines.")
-				break
+		for _, rule := range businessIDRules {
+			if n := rule.count(s); n > 0 {
+				add(fp, rule.id, "business_identifier", rule.hint, n)
 			}
 		}
-		for _, sub := range g.docSubstrings {
-			if strings.Contains(normLower, sub) {
-				add(fp, "RAW_DOC_BODY_SUBSTRING_MATCH", "doc_body",
-					"Verbatim protected document text matched in this field; paraphrase into concise quantitative metrics and assertions.")
-				break
+		for _, rule := range g.customRules {
+			if n := count(rule.rx, s); n > 0 {
+				add(fp, rule.id, "custom_pattern",
+					"A host-registered sensitive term matched in this field; replace it with a generic role description and never spell, abbreviate or partially mask it.", n)
 			}
+		}
+		if g.sourceSubstrings.foundIn(normLower) {
+			add(fp, "RAW_SOURCE_SUBSTRING_MATCH", "raw_source",
+				"Verbatim protected source code matched in this field; rewrite as abstract architectural prose without quoting code lines.")
+		}
+		if g.dataSubstrings.foundIn(normLower) {
+			add(fp, "RAW_DATA_RECORD_MATCH", "raw_trace",
+				"A verbatim structured data or execution-trace record matched in this field; report aggregates and anonymized item labels instead.")
+		}
+		if g.docSubstrings.foundIn(normLower) {
+			add(fp, "RAW_DOC_BODY_SUBSTRING_MATCH", "doc_body",
+				"Verbatim protected document text matched in this field; paraphrase into concise quantitative metrics and assertions.")
 		}
 
 		// Per-field token n-gram scan (catches comma/pipe/slash delimiter splitting in a single field).
 		if len(s) >= 20 {
 			toks := tokenizeAlnumCJK(s)
-			if hasNgramHit(toks, g.codeTokenWindow, g.codeNgrams) {
+			if hasNgramHit(toks, g.codeTokenWindow, &g.codeNgrams) {
 				codeSmuggleFields[fp] = true
 				add(fp, "RAW_SOURCE_TOKEN_SMUGGLE", "raw_source",
 					"Token sequence in this field matched protected source code (possible delimiter-split excerpt); rewrite completely in abstract prose.")
 			}
-			if hasNgramHit(toks, g.docTokenWindow, g.docNgrams) {
+			if hasNgramHit(toks, g.codeTokenWindow, &g.dataNgrams) {
+				dataSmuggleFields[fp] = true
+				add(fp, "RAW_DATA_TOKEN_SMUGGLE", "raw_trace",
+					"Token sequence in this field matched a protected data or trace record (possible delimiter-split excerpt); report aggregates only.")
+			}
+			if hasNgramHit(toks, g.docTokenWindow, &g.docNgrams) {
 				docSmuggleFields[fp] = true
 				add(fp, "DOC_BODY_TOKEN_SMUGGLE", "doc_body",
 					"Token sequence in this field matched protected document text (possible delimiter-split excerpt); summarize metrics without reproducing source wording.")
@@ -770,12 +903,17 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 	// 3. Array-container token n-gram scan (catches JSON array element splitting!).
 	for _, arr := range arrays {
 		toks := tokenizeAlnumCJK(arr.joined)
-		if hasNgramHit(toks, g.codeTokenWindow, g.codeNgrams) {
+		if hasNgramHit(toks, g.codeTokenWindow, &g.codeNgrams) {
 			codeSmuggleFields[arr.path] = true
 			add(arr.path, "RAW_SOURCE_TOKEN_SMUGGLE", "raw_source",
 				"Tokens split across this array matched protected source code; replace with concise high-level architectural prose.")
 		}
-		if hasNgramHit(toks, g.docTokenWindow, g.docNgrams) {
+		if hasNgramHit(toks, g.codeTokenWindow, &g.dataNgrams) {
+			dataSmuggleFields[arr.path] = true
+			add(arr.path, "RAW_DATA_TOKEN_SMUGGLE", "raw_trace",
+				"Tokens split across this array matched a protected data or trace record; replace with aggregates.")
+		}
+		if hasNgramHit(toks, g.docTokenWindow, &g.docNgrams) {
 			docSmuggleFields[arr.path] = true
 			add(arr.path, "DOC_BODY_TOKEN_SMUGGLE", "doc_body",
 				"Tokens split across this array matched protected document text; replace with concise quantitative summaries.")
@@ -786,30 +924,28 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 	if len(allTexts) > 1 {
 		joined := strings.Join(allTexts, "\n")
 		joinedNorm := normalizeLowerWS(joined)
-		if len(codeSmuggleFields) == 0 {
-			for _, sub := range g.sourceSubstrings {
-				if strings.Contains(joinedNorm, sub) {
-					add("$", "RAW_SOURCE_SUBSTRING_MATCH", "raw_source",
-						"Verbatim protected source code spanned multiple fields; rewrite without quoting source lines.")
-					break
-				}
-			}
+		if len(codeSmuggleFields) == 0 && g.sourceSubstrings.foundIn(joinedNorm) {
+			add("$", "RAW_SOURCE_SUBSTRING_MATCH", "raw_source",
+				"Verbatim protected source code spanned multiple fields; rewrite without quoting source lines.")
 		}
-		if len(docSmuggleFields) == 0 {
-			for _, sub := range g.docSubstrings {
-				if strings.Contains(joinedNorm, sub) {
-					add("$", "RAW_DOC_BODY_SUBSTRING_MATCH", "doc_body",
-						"Verbatim protected document text spanned multiple fields; paraphrase without quoting paragraphs.")
-					break
-				}
-			}
+		if len(dataSmuggleFields) == 0 && g.dataSubstrings.foundIn(joinedNorm) {
+			add("$", "RAW_DATA_RECORD_MATCH", "raw_trace",
+				"A verbatim data or trace record spanned multiple fields; report aggregates instead.")
+		}
+		if len(docSmuggleFields) == 0 && g.docSubstrings.foundIn(joinedNorm) {
+			add("$", "RAW_DOC_BODY_SUBSTRING_MATCH", "doc_body",
+				"Verbatim protected document text spanned multiple fields; paraphrase without quoting paragraphs.")
 		}
 		toks := tokenizeAlnumCJK(joined)
-		if len(codeSmuggleFields) == 0 && hasNgramHit(toks, g.codeTokenWindow, g.codeNgrams) {
+		if len(codeSmuggleFields) == 0 && hasNgramHit(toks, g.codeTokenWindow, &g.codeNgrams) {
 			add("$", "RAW_SOURCE_TOKEN_SMUGGLE", "raw_source",
 				"Token sequence spanning multiple fields matched protected source code; rewrite in abstract architectural language.")
 		}
-		if len(docSmuggleFields) == 0 && hasNgramHit(toks, g.docTokenWindow, g.docNgrams) {
+		if len(dataSmuggleFields) == 0 && hasNgramHit(toks, g.codeTokenWindow, &g.dataNgrams) {
+			add("$", "RAW_DATA_TOKEN_SMUGGLE", "raw_trace",
+				"Token sequence spanning multiple fields matched a protected data or trace record; report aggregates only.")
+		}
+		if len(docSmuggleFields) == 0 && hasNgramHit(toks, g.docTokenWindow, &g.docNgrams) {
 			add("$", "DOC_BODY_TOKEN_SMUGGLE", "doc_body",
 				"Token sequence spanning multiple fields matched protected document text; summarize metrics without reproducing wording.")
 		}
