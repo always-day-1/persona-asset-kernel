@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -29,6 +30,8 @@ const (
 	MinModeTimeoutSeconds            = 60
 	MaxModeTimeoutSeconds            = 3600
 )
+
+var customRuleID = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,47}$`)
 
 // DefaultDependencyByproductDirs lists dependency and build-cache directories
 // stripped during worktree agent harvesting unless explicitly allowed.
@@ -86,6 +89,11 @@ type SidecarConfig struct {
 	// mode, replacing the pool's agent_timeout_seconds for that mode. When code
 	// is unset it runs for max(pool limit, DefaultCodeSessionTimeoutSeconds).
 	ModeTimeoutSeconds map[string]int `json:"mode_timeout_seconds,omitempty"`
+	// CustomRedactionPatterns maps a rule ID to a Go regular expression the
+	// OutboundRedactionGate refuses in every L2->L1 field, for business IDs,
+	// internal service or tool names and codenames the built-in rules cannot
+	// know. Write patterns in single quotes so backslashes stay literal.
+	CustomRedactionPatterns map[string]string `json:"custom_redaction_patterns,omitempty"`
 }
 
 // ShouldPublishCode reports whether mode=code should publish harvested edits
@@ -154,6 +162,66 @@ type LLMPoolConfig struct {
 	// AgentSettings is an optional compliance settings file mounted read-only
 	// into the agent sandbox; host settings are never inherited.
 	AgentSettings string `json:"agent_settings,omitempty"`
+	// Thinking is sent as the request "thinking" object, for example
+	// {type: disabled} or {type: enabled, budget_tokens: 2048}, so reasoning
+	// models cannot spend the whole output budget before writing an answer.
+	// Unset keeps the provider default and the request unchanged.
+	Thinking map[string]any `json:"thinking,omitempty"`
+	// ReasoningEffort is sent as "reasoning_effort" by openai_compatible pools.
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+}
+
+// ThinkingBudget returns the configured thinking budget_tokens, or 0.
+func (pool LLMPoolConfig) ThinkingBudget() int {
+	switch v := pool.Thinking["budget_tokens"].(type) {
+	case float64:
+		return int(v)
+	case int:
+		return v
+	case int64:
+		return int(v)
+	}
+	return 0
+}
+
+// ThinkingDisabled reports whether the pool turns thinking off.
+func (pool LLMPoolConfig) ThinkingDisabled() bool {
+	t, _ := pool.Thinking["type"].(string)
+	return t == "disabled"
+}
+
+func (pool LLMPoolConfig) validateThinking(name string) error {
+	if pool.Thinking != nil {
+		for key := range pool.Thinking {
+			if key != "type" && key != "budget_tokens" {
+				return fmt.Errorf("pool %q: thinking supports only type and budget_tokens, got %q", name, key)
+			}
+		}
+		kind, _ := pool.Thinking["type"].(string)
+		switch kind {
+		case "enabled", "disabled", "auto":
+		default:
+			return fmt.Errorf("pool %q: thinking.type must be enabled, disabled or auto", name)
+		}
+		if raw, ok := pool.Thinking["budget_tokens"]; ok {
+			budget := pool.ThinkingBudget()
+			if f, isFloat := raw.(float64); isFloat && f != float64(int(f)) || budget <= 0 {
+				return fmt.Errorf("pool %q: thinking.budget_tokens must be a positive integer", name)
+			}
+			if kind != "enabled" {
+				return fmt.Errorf("pool %q: thinking.budget_tokens requires thinking.type enabled", name)
+			}
+			if budget >= pool.MaxTokens {
+				return fmt.Errorf("pool %q: thinking.budget_tokens must be below max_tokens", name)
+			}
+		}
+	}
+	switch pool.ReasoningEffort {
+	case "", "none", "minimal", "low", "medium", "high":
+	default:
+		return fmt.Errorf("pool %q: reasoning_effort must be none, minimal, low, medium or high", name)
+	}
+	return nil
 }
 
 // AgentModels returns the model whitelist of a worktree_agent pool.
@@ -441,6 +509,9 @@ func (c *Config) NormalizeAndValidate() error {
 		if pool.MaxTokens <= 0 {
 			pool.MaxTokens = 4096
 		}
+		if err := pool.validateThinking(name); err != nil {
+			return err
+		}
 		if pool.Command != "" {
 			pool.Command = expandHome(pool.Command)
 		}
@@ -552,6 +623,21 @@ func (c *Config) normalizeAndValidateSidecar() error {
 		}
 		if seconds < MinModeTimeoutSeconds || seconds > MaxModeTimeoutSeconds {
 			return fmt.Errorf("sidecar.mode_timeout_seconds[%q] must be between %d and %d", mode, MinModeTimeoutSeconds, MaxModeTimeoutSeconds)
+		}
+	}
+	for id, pattern := range sc.CustomRedactionPatterns {
+		if !customRuleID.MatchString(id) {
+			return fmt.Errorf("sidecar.custom_redaction_patterns: rule id %q must match %s", id, customRuleID)
+		}
+		if strings.TrimSpace(pattern) == "" || len(pattern) > 512 {
+			return fmt.Errorf("sidecar.custom_redaction_patterns[%q] must be a non-empty pattern of at most 512 bytes", id)
+		}
+		rx, err := regexp.Compile(pattern)
+		if err != nil {
+			return fmt.Errorf("sidecar.custom_redaction_patterns[%q]: %v", id, err)
+		}
+		if rx.MatchString("") {
+			return fmt.Errorf("sidecar.custom_redaction_patterns[%q] matches the empty string", id)
 		}
 	}
 	if sc.MinDocCards < 0 || sc.MinDocCards > 20 {

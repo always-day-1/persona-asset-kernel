@@ -355,6 +355,29 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 	return resp, err
 }
 
+// CodeThinkingExhausted reports a reasoning model that spent its whole
+// output budget on thinking and returned no answer text. It is distinct from
+// a generic failure so L1 can retry with a narrower task or another pool.
+const CodeThinkingExhausted = "THINKING_BUDGET_EXHAUSTED"
+
+func errThinkingExhausted(stopReason string) error {
+	if stopReason == "" {
+		stopReason = "none"
+	}
+	return fmt.Errorf("%s: model returned thinking output but no answer text (stop_reason=%s); set the pool thinking option or raise max_tokens", CodeThinkingExhausted, stopReason)
+}
+
+// applyReasoningOptions copies the pool's optional thinking settings into a
+// request body; pools without them send exactly the previous body.
+func applyReasoningOptions(body map[string]any, pool config.LLMPoolConfig, effort bool) {
+	if pool.Thinking != nil {
+		body["thinking"] = pool.Thinking
+	}
+	if effort && pool.ReasoningEffort != "" {
+		body["reasoning_effort"] = pool.ReasoningEffort
+	}
+}
+
 func isTransientLLMError(err error) bool {
 	if err == nil {
 		return false
@@ -552,6 +575,7 @@ func (r *Router) callOpenAICompatible(ctx context.Context, poolName string, pool
 			{"role": "user", "content": req.UserPrompt},
 		},
 	}
+	applyReasoningOptions(bodyObj, pool, true)
 	payload, err := json.Marshal(bodyObj)
 	if err != nil {
 		return CompletionResponse{}, err
@@ -601,7 +625,8 @@ func (r *Router) callOpenAICompatible(ctx context.Context, poolName string, pool
 		Choices []struct {
 			FinishReason string `json:"finish_reason"`
 			Message      struct {
-				Content string `json:"content"`
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
 			} `json:"message"`
 		} `json:"choices"`
 		Usage struct {
@@ -616,6 +641,9 @@ func (r *Router) callOpenAICompatible(ctx context.Context, poolName string, pool
 	audit.UpstreamID = parsed.ID
 	if len(parsed.Choices) == 0 {
 		return CompletionResponse{}, errors.New("inner_llm returned zero choices")
+	}
+	if msg := parsed.Choices[0].Message; msg.Content == "" && msg.ReasoningContent != "" {
+		return CompletionResponse{}, errThinkingExhausted(parsed.Choices[0].FinishReason)
 	}
 	return CompletionResponse{
 		Pool:         poolName,
@@ -636,7 +664,7 @@ func parseOpenAISSE(r io.Reader, poolName, model string, audit *CallAudit) (Comp
 	var content strings.Builder
 	var finishReason string
 	var usage TokenUsage
-	chunks := 0
+	chunks, reasoningChunks := 0, 0
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if !strings.HasPrefix(line, "data:") {
@@ -651,7 +679,8 @@ func parseOpenAISSE(r io.Reader, poolName, model string, audit *CallAudit) (Comp
 			Choices []struct {
 				FinishReason string `json:"finish_reason"`
 				Delta        struct {
-					Content string `json:"content"`
+					Content          string `json:"content"`
+					ReasoningContent string `json:"reasoning_content"`
 				} `json:"delta"`
 			} `json:"choices"`
 			Usage *struct {
@@ -678,6 +707,9 @@ func parseOpenAISSE(r io.Reader, poolName, model string, audit *CallAudit) (Comp
 			if ch.Delta.Content != "" {
 				content.WriteString(ch.Delta.Content)
 			}
+			if ch.Delta.ReasoningContent != "" {
+				reasoningChunks++
+			}
 			if ch.FinishReason != "" {
 				finishReason = ch.FinishReason
 			}
@@ -688,6 +720,9 @@ func parseOpenAISSE(r io.Reader, poolName, model string, audit *CallAudit) (Comp
 	}
 	if chunks == 0 {
 		return CompletionResponse{}, errors.New("inner_llm sse stream returned zero chunks")
+	}
+	if content.Len() == 0 && reasoningChunks > 0 {
+		return CompletionResponse{}, errThinkingExhausted(finishReason)
 	}
 	return CompletionResponse{
 		Pool:         poolName,
@@ -711,6 +746,7 @@ func (r *Router) callAnthropicMessages(ctx context.Context, poolName string, poo
 			{"role": "user", "content": req.UserPrompt},
 		},
 	}
+	applyReasoningOptions(bodyObj, pool, false)
 	payload, err := json.Marshal(bodyObj)
 	if err != nil {
 		return CompletionResponse{}, err
@@ -771,10 +807,17 @@ func (r *Router) callAnthropicMessages(ctx context.Context, poolName string, poo
 	}
 	audit.UpstreamID = parsed.ID
 	var sb strings.Builder
+	thinkingBlocks := 0
 	for _, blk := range parsed.Content {
 		if blk.Type == "text" || blk.Type == "" {
 			sb.WriteString(blk.Text)
 		}
+		if blk.Type == "thinking" || blk.Type == "redacted_thinking" {
+			thinkingBlocks++
+		}
+	}
+	if sb.Len() == 0 && thinkingBlocks > 0 {
+		return CompletionResponse{}, errThinkingExhausted(parsed.StopReason)
 	}
 	if sb.Len() == 0 {
 		return CompletionResponse{}, errors.New("inner_llm returned empty content")
@@ -794,7 +837,7 @@ func parseAnthropicSSE(r io.Reader, poolName, model string, audit *CallAudit) (C
 	var content strings.Builder
 	var stopReason string
 	var usage anthropicUsage
-	events := 0
+	events, thinkingDeltas := 0, 0
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if !strings.HasPrefix(line, "data:") {
@@ -842,6 +885,9 @@ func parseAnthropicSSE(r io.Reader, poolName, model string, audit *CallAudit) (C
 			if ev.Delta != nil && ev.Delta.Type == "text_delta" {
 				content.WriteString(ev.Delta.Text)
 			}
+			if ev.Delta != nil && ev.Delta.Type == "thinking_delta" {
+				thinkingDeltas++
+			}
 		case "message_delta":
 			if ev.Delta != nil && ev.Delta.StopReason != "" {
 				stopReason = ev.Delta.StopReason
@@ -854,6 +900,9 @@ func parseAnthropicSSE(r io.Reader, poolName, model string, audit *CallAudit) (C
 	}
 	if err := sc.Err(); err != nil {
 		return CompletionResponse{}, fmt.Errorf("read inner_llm anthropic sse: %w", err)
+	}
+	if content.Len() == 0 && thinkingDeltas > 0 {
+		return CompletionResponse{}, errThinkingExhausted(stopReason)
 	}
 	if events == 0 || content.Len() == 0 {
 		return CompletionResponse{}, errors.New("inner_llm anthropic sse returned empty content")
@@ -872,13 +921,15 @@ func (r *Router) callCommand(ctx context.Context, poolName string, pool config.L
 		return CompletionResponse{}, fmt.Errorf("pool %q missing command", poolName)
 	}
 	cmd := exec.CommandContext(ctx, pool.Command, pool.Args...)
-	inBytes, err := json.Marshal(map[string]any{
+	cmdReq := map[string]any{
 		"pool":          poolName,
 		"model":         pool.Model,
 		"system_prompt": req.SystemPrompt,
 		"user_prompt":   req.UserPrompt,
 		"max_tokens":    maxTokens,
-	})
+	}
+	applyReasoningOptions(cmdReq, pool, true)
+	inBytes, err := json.Marshal(cmdReq)
 	if err != nil {
 		return CompletionResponse{}, err
 	}

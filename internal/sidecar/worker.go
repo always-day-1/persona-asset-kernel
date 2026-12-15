@@ -110,33 +110,50 @@ func (w *Worker) Run(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp.Sid
 	if w.cfg != nil {
 		fallback = w.cfg.Sidecar.ModeFallbackPools[req.Mode]
 	}
-	if err == nil || err.Error() != redaction.CodeBlocked || fallback == "" || fallback == req.Pool {
+	reason := fallbackReason(err)
+	if err == nil || reason == "" || fallback == "" || fallback == req.Pool {
 		if err == nil {
-			annotatePool(res.Payload, req.Pool, "")
+			annotatePool(res.Payload, req.Pool, "", "")
 		}
 		return res, err
 	}
 	retry := req
 	retry.Pool = fallback
 	res, err = w.runOnce(ctx, retry)
-	w.auditFallback(req, fallback, err)
+	w.auditFallback(req, fallback, reason, err)
 	if err != nil {
 		return mcp.SidecarWorkerResult{}, err
 	}
-	annotatePool(res.Payload, fallback, req.Pool)
+	annotatePool(res.Payload, fallback, req.Pool, reason)
 	return res, nil
+}
+
+// fallbackReason returns the error code that sends a run to the mode's
+// fallback pool: a fail-closed outbound gate, or a reasoning model that spent
+// its whole budget thinking. Any other error returns "".
+func fallbackReason(err error) string {
+	if err == nil {
+		return ""
+	}
+	if err.Error() == redaction.CodeBlocked {
+		return redaction.CodeBlocked
+	}
+	if strings.HasPrefix(err.Error(), llm.CodeThinkingExhausted) {
+		return llm.CodeThinkingExhausted
+	}
+	return ""
 }
 
 // annotatePool records the executing pool, and the pool it fell back from, in
 // both the top-level pool_routing object and the verification metadata.
-func annotatePool(payload map[string]any, pool, fallbackFrom string) {
+func annotatePool(payload map[string]any, pool, fallbackFrom, reason string) {
 	if payload == nil || pool == "" {
 		return
 	}
 	routing := map[string]any{"pool": pool}
 	if fallbackFrom != "" {
 		routing["fallback_from_pool"] = fallbackFrom
-		routing["fallback_reason"] = redaction.CodeBlocked
+		routing["fallback_reason"] = reason
 	}
 	payload["pool_routing"] = routing
 	if ver, ok := payload["verification"].(map[string]any); ok {
@@ -147,7 +164,7 @@ func annotatePool(payload map[string]any, pool, fallbackFrom string) {
 	}
 }
 
-func (w *Worker) auditFallback(req mcp.SidecarWorkerRequest, to string, err error) {
+func (w *Worker) auditFallback(req mcp.SidecarWorkerRequest, to, reason string, err error) {
 	if w.AuditLog == nil {
 		return
 	}
@@ -157,7 +174,7 @@ func (w *Worker) auditFallback(req mcp.SidecarWorkerRequest, to string, err erro
 		"asset_ref": req.AssetRef,
 		"from_pool": req.Pool,
 		"to_pool":   to,
-		"reason":    redaction.CodeBlocked,
+		"reason":    reason,
 		"outcome":   "ok",
 	}
 	if err != nil {
@@ -175,8 +192,10 @@ func (w *Worker) auditFallback(req mcp.SidecarWorkerRequest, to string, err erro
 func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp.SidecarWorkerResult, error) {
 	var (
 		docSnap           *dockernel.WorkspaceSnapshot
+		docPreview        *dockernel.WorkspaceCommitResult
 		docParagraphs     []string
 		sourceFiles       []string
+		dataFiles         []string
 		deterministicMeta map[string]any
 		out               SessionOutput
 		err               error
@@ -189,7 +208,7 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp
 				return mcp.SidecarWorkerResult{}, valErr
 			}
 		}
-		sourceFiles = collectRepoSourceFiles(req.TargetPath, 60)
+		sourceFiles, dataFiles = collectRepoIndexFiles(req.TargetPath)
 		out, err = w.executor.Execute(ctx, req, nil)
 		if err != nil {
 			return mcp.SidecarWorkerResult{}, err
@@ -224,21 +243,23 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp
 			docParagraphs = append(docParagraphs, strings.Split(sec.Content, "\n")...)
 		}
 		if !w.customExec && w.defaultEx != nil && isAgentPool(w.llm, req.Pool) && w.repo != nil {
-			out, deterministicMeta, err = w.runDocAgentSession(ctx, req, docSnap)
-			if err != nil {
-				return mcp.SidecarWorkerResult{}, err
-			}
+			out, err = w.runDocAgentSession(ctx, req, docSnap)
 		} else {
 			out, err = w.executor.Execute(ctx, req, docSnap)
-			if err != nil {
-				return mcp.SidecarWorkerResult{}, err
-			}
-			commitRes, commitErr := w.docs.CommitWorkspaceUpdates(ctx, req.DocID, *docSnap, out.DocUpdates, w.MinDocCards)
-			if commitErr != nil {
-				return mcp.SidecarWorkerResult{}, commitErr
-			}
-			deterministicMeta = buildDocGateMeta(commitRes, out)
 		}
+		if err != nil {
+			return mcp.SidecarWorkerResult{}, err
+		}
+		// Nothing reaches the document yet: doc_gate runs in memory here and
+		// the commit happens only after the OutboundRedactionGate passes, so a
+		// blocked or fallen-back run never leaves a revision behind.
+		preview, previewErr := w.docs.PreviewWorkspaceUpdates(ctx, *docSnap, out.DocUpdates, w.MinDocCards)
+		if previewErr != nil {
+			return mcp.SidecarWorkerResult{}, previewErr
+		}
+		docPreview = &preview
+		deterministicMeta = buildDocGateMeta(preview, out)
+		markDocPrecheck(deterministicMeta, preview, w.MinDocCards)
 	case "code":
 		if w.repo == nil {
 			return mcp.SidecarWorkerResult{}, errors.New("REPO_KERNEL_UNCONFIGURED")
@@ -247,7 +268,7 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp
 		if _, valErr := w.repo.ValidateGitRepo(ctx, req.TargetPath); valErr != nil {
 			return mcp.SidecarWorkerResult{}, valErr
 		}
-		sourceFiles = collectRepoSourceFiles(req.TargetPath, 60)
+		sourceFiles, dataFiles = collectRepoIndexFiles(req.TargetPath)
 
 		if !w.customExec && w.defaultEx != nil && isAgentPool(w.llm, req.Pool) {
 			baseSnap, workCopy, cleanup, copyErr := w.repo.MaterializeIsolatedCopy(ctx, req.TargetPath)
@@ -370,7 +391,18 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp
 		return mcp.SidecarWorkerResult{}, errors.New("UNSUPPORTED_MODE")
 	}
 
-	gate := w.buildGate(sourceFiles, docParagraphs, req)
+	gate := w.buildGate(sourceFiles, dataFiles, docParagraphs, req)
+	if req.Mode != "doc" && deterministicMeta != nil {
+		stats := gate.IndexStats()
+		deterministicMeta["source_index"] = map[string]any{
+			"source_files":     stats.SourceFiles,
+			"data_files":       stats.DataFiles,
+			"bytes_indexed":    stats.BytesIndexed,
+			"skipped_binary":   stats.SkippedBinary,
+			"truncated_files":  stats.TruncatedFiles,
+			"budget_exhausted": stats.BudgetExhausted,
+		}
+	}
 	deterministicMeta = sanitizeReceipt(gate, deterministicMeta)
 	candidate := normalizeCandidate(out.Payload, req, deterministicMeta)
 
@@ -411,7 +443,93 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp
 		"attempts": outcome.Attempts,
 		"rewrites": outcome.Rewrites,
 	}
+	if docPreview != nil {
+		if err := w.commitDoc(ctx, req, *docSnap, out, *docPreview, gate, outcome.Payload); err != nil {
+			return mcp.SidecarWorkerResult{}, err
+		}
+	}
 	return mcp.SidecarWorkerResult{Payload: outcome.Payload}, nil
+}
+
+// markDocPrecheck records that the doc_gate verdict is an in-memory precheck
+// and, when it failed, which checks failed so L1 knows nothing was written.
+func markDocPrecheck(meta map[string]any, preview dockernel.WorkspaceCommitResult, minCards int) {
+	docGate, _ := meta["doc_gate"].(map[string]any)
+	if docGate == nil {
+		return
+	}
+	docGate["committed"] = false
+	if preview.Passed {
+		return
+	}
+	var failed []string
+	if len(preview.ChangedSections) == 0 {
+		failed = append(failed, "no_changed_sections")
+	}
+	if !preview.CraftPassed {
+		failed = append(failed, "doc_craft")
+	}
+	if preview.CardCount < minCards {
+		failed = append(failed, "visual_cards")
+	}
+	docGate["precheck_failures"] = failed
+}
+
+// commitDoc writes a doc run's section updates once the payload has passed
+// the OutboundRedactionGate and the in-memory doc_gate, replaces the precheck
+// verdict with the committed one, and makes status agree with it.
+func (w *Worker) commitDoc(ctx context.Context, req mcp.SidecarWorkerRequest, snap dockernel.WorkspaceSnapshot, out SessionOutput,
+	preview dockernel.WorkspaceCommitResult, gate *redaction.Gate, payload map[string]any) error {
+	if !preview.Passed {
+		reconcileDocStatus(payload, false, "Host did not write the document: the doc_gate precheck failed (see verification.doc_gate.precheck_failures).")
+		return nil
+	}
+	res, err := w.docs.CommitWorkspaceUpdates(ctx, req.DocID, snap, out.DocUpdates, w.MinDocCards)
+	if err != nil {
+		return err
+	}
+	meta := buildDocGateMeta(res, out)
+	meta["doc_gate"].(map[string]any)["committed"] = true
+	if res.RevisionRefreshes > 0 {
+		meta["doc_gate"].(map[string]any)["revision_refreshes"] = res.RevisionRefreshes
+	}
+	if prev, ok := payload["verification"].(map[string]any); ok {
+		for k, v := range prev {
+			if _, set := meta[k]; !set {
+				meta[k] = v
+			}
+		}
+	}
+	payload["verification"] = sanitizeReceipt(gate, meta)
+	reconcileDocStatus(payload, res.Passed, "The committed document did not pass doc_gate; see verification.doc_gate.")
+	return nil
+}
+
+// reconcileDocStatus makes the worker's status agree with the host's
+// deterministic doc_gate. The worker cannot write or read back the document,
+// so a worker that reported failure for lack of a write channel is corrected
+// when the host committed and verified its sections, and an OK is downgraded
+// when the gate failed.
+func reconcileDocStatus(payload map[string]any, gatePassed bool, gap string) {
+	reported, _ := payload["status"].(string)
+	norm := strings.ToUpper(strings.TrimSpace(reported))
+	switch {
+	case gatePassed && (norm == "FAILED" || norm == "FAIL" || norm == "BLOCKED" || norm == "ERROR"):
+		payload["status"] = "OK"
+		payload["worker_reported_status"] = reported
+		payload["status_reconciled"] = "doc_gate_passed"
+	case !gatePassed && (norm == "OK" || norm == ""):
+		payload["status"] = "PARTIAL"
+		payload["status_reconciled"] = "doc_gate_failed"
+		switch gaps := payload["gaps"].(type) {
+		case []any:
+			payload["gaps"] = append(gaps, gap)
+		case []string:
+			payload["gaps"] = append(gaps, gap)
+		default:
+			payload["gaps"] = []any{gap}
+		}
+	}
 }
 
 // addCodeReceipt attaches the machine-readable evidence of a code session to
@@ -510,16 +628,19 @@ func buildDocGateMeta(commitRes dockernel.WorkspaceCommitResult, out SessionOutp
 	return meta
 }
 
-func (w *Worker) runDocAgentSession(ctx context.Context, req mcp.SidecarWorkerRequest, docSnap *dockernel.WorkspaceSnapshot) (SessionOutput, map[string]any, error) {
+// runDocAgentSession runs one doc worker session in an isolated workspace and
+// harvests the edited sections. It never writes the document: runOnce
+// commits the harvested updates after doc_gate and the outbound gate pass.
+func (w *Worker) runDocAgentSession(ctx context.Context, req mcp.SidecarWorkerRequest, docSnap *dockernel.WorkspaceSnapshot) (SessionOutput, error) {
 	docWorkDir, err := os.MkdirTemp("", "asset-kernel-docwork-")
 	if err != nil {
-		return SessionOutput{}, nil, err
+		return SessionOutput{}, err
 	}
 	defer os.RemoveAll(docWorkDir)
 
 	secDir := filepath.Join(docWorkDir, "sections")
 	if err := os.Mkdir(secDir, 0o700); err != nil {
-		return SessionOutput{}, nil, err
+		return SessionOutput{}, err
 	}
 
 	var roMounts []llm.AgentMount
@@ -530,7 +651,7 @@ func (w *Worker) runDocAgentSession(ctx context.Context, req mcp.SidecarWorkerRe
 	for _, sec := range docSnap.Sections {
 		sp := filepath.Join(secDir, sec.SectionID+".md")
 		if err := os.WriteFile(sp, []byte(sec.Content), 0o600); err != nil {
-			return SessionOutput{}, nil, err
+			return SessionOutput{}, err
 		}
 		if sec.Protected {
 			roMounts = append(roMounts, llm.AgentMount{
@@ -567,11 +688,11 @@ func (w *Worker) runDocAgentSession(ctx context.Context, req mcp.SidecarWorkerRe
 	}
 	metaBytes, err := json.MarshalIndent(metaObj, "", "  ")
 	if err != nil {
-		return SessionOutput{}, nil, err
+		return SessionOutput{}, err
 	}
 	metaPath := filepath.Join(docWorkDir, "_doc_meta.json")
 	if err := os.WriteFile(metaPath, metaBytes, 0o600); err != nil {
-		return SessionOutput{}, nil, err
+		return SessionOutput{}, err
 	}
 	roMounts = append(roMounts, llm.AgentMount{
 		Source:   metaPath,
@@ -583,7 +704,7 @@ func (w *Worker) runDocAgentSession(ctx context.Context, req mcp.SidecarWorkerRe
 	if w.cfg != nil && len(w.cfg.Sidecar.DocReferenceFiles[req.AssetRef]) > 0 {
 		fixDir := filepath.Join(docWorkDir, "fixtures")
 		if err := os.Mkdir(fixDir, 0o700); err != nil {
-			return SessionOutput{}, nil, err
+			return SessionOutput{}, err
 		}
 		for _, refFile := range w.cfg.Sidecar.DocReferenceFiles[req.AssetRef] {
 			info, statErr := os.Lstat(refFile)
@@ -593,7 +714,7 @@ func (w *Worker) runDocAgentSession(ctx context.Context, req mcp.SidecarWorkerRe
 			base := filepath.Base(refFile)
 			dst := filepath.Join(fixDir, base)
 			if copyErr := copyRegularFile(refFile, dst); copyErr != nil {
-				return SessionOutput{}, nil, copyErr
+				return SessionOutput{}, copyErr
 			}
 			fixtureNames = append(fixtureNames, base)
 		}
@@ -610,7 +731,7 @@ func (w *Worker) runDocAgentSession(ctx context.Context, req mcp.SidecarWorkerRe
 		ctx, req, docWorkDir, secSummary, editableFiles, fixtureNames, minCards, roMounts,
 	)
 	if isPolicyDenied(runErr) {
-		return SessionOutput{}, nil, runErr
+		return SessionOutput{}, runErr
 	}
 
 	// Harvest edited non-protected section files BEFORE temp workspace cleanup.
@@ -634,57 +755,54 @@ func (w *Worker) runDocAgentSession(ctx context.Context, req mcp.SidecarWorkerRe
 		}
 	}
 
-	commitRes, commitErr := w.docs.CommitWorkspaceUpdates(ctx, req.DocID, *docSnap, docUpdates, w.MinDocCards)
-	if commitErr != nil {
-		return SessionOutput{}, nil, commitErr
+	preview, previewErr := w.docs.PreviewWorkspaceUpdates(ctx, *docSnap, docUpdates, w.MinDocCards)
+	if previewErr != nil {
+		return SessionOutput{}, previewErr
 	}
 
 	timedOut := errors.Is(runErr, context.DeadlineExceeded)
 	synthesized := false
 	if parsedPayload == nil {
-		hasWork := len(commitRes.ChangedSections) > 0 || len(resp.AgentNotes) > 0 || len(resp.AgentToolNotes) > 0 || strings.TrimSpace(resp.Content) != ""
+		hasWork := len(preview.ChangedSections) > 0 || len(resp.AgentNotes) > 0 || len(resp.AgentToolNotes) > 0 || strings.TrimSpace(resp.Content) != ""
 		if !hasWork && runErr != nil {
-			return SessionOutput{}, nil, runErr
+			return SessionOutput{}, runErr
 		}
 		synthCtx := map[string]any{
-			"doc_gate": map[string]any{
-				"passed":           commitRes.Passed,
-				"revision":         commitRes.Revision,
-				"changed_sections": commitRes.ChangedSections,
-				"protected_intact": commitRes.ProtectedIntact,
-				"readback_ok":      commitRes.ReadbackOK,
-				"craft_passed":     commitRes.CraftPassed,
-				"card_count":       commitRes.CardCount,
-				"sections":         commitRes.Sections,
+			"doc_gate_precheck": map[string]any{
+				"passed":           preview.Passed,
+				"changed_sections": preview.ChangedSections,
+				"craft_passed":     preview.CraftPassed,
+				"card_count":       preview.CardCount,
+				"sections":         preview.Sections,
+				"host_commits":     "the host writes and reads back these sections after this report",
 			},
 			"timed_out": timedOut,
 		}
 		if synth, ok := w.defaultEx.synthesizeFromTrajectory(ctx, req, resp, synthCtx); ok {
 			parsedPayload = synth
 			synthesized = true
-		} else if len(commitRes.ChangedSections) > 0 {
+		} else if len(preview.ChangedSections) > 0 {
 			parsedPayload = map[string]any{
 				"status":  "PARTIAL",
-				"summary": fmt.Sprintf("Committed %d updated document section(s) before session termination.", len(commitRes.ChangedSections)),
+				"summary": fmt.Sprintf("Prepared %d updated document section(s) for host commit before session termination.", len(preview.ChangedSections)),
 				"gaps":    []string{"Worker reached turn or timeout limit before emitting final summary; verify committed sections via doc_gate."},
 			}
 			synthesized = true
 		} else if runErr != nil {
-			return SessionOutput{}, nil, runErr
+			return SessionOutput{}, runErr
 		} else {
-			return SessionOutput{}, nil, errors.New("empty json response")
+			return SessionOutput{}, errors.New("empty json response")
 		}
 	}
 
-	out := SessionOutput{
+	return SessionOutput{
 		Payload:     parsedPayload,
 		DocUpdates:  docUpdates,
 		Executor:    "worktree_agent",
 		Agent:       resp.Agent,
 		Synthesized: synthesized,
 		TimedOut:    timedOut,
-	}
-	return out, buildDocGateMeta(commitRes, out), nil
+	}, nil
 }
 
 func copyRegularFile(src, dst string) error {
@@ -704,7 +822,7 @@ func copyRegularFile(src, dst string) error {
 	return out.Close()
 }
 
-func (w *Worker) buildGate(sourceFiles, docParagraphs []string, req mcp.SidecarWorkerRequest) *redaction.Gate {
+func (w *Worker) buildGate(sourceFiles, dataFiles, docParagraphs []string, req mcp.SidecarWorkerRequest) *redaction.Gate {
 	hosts := append(slices.Clone(w.cfg.Domains.ControlledHosts), w.cfg.Domains.DocumentHosts...)
 	forbiddenIDs := slices.Clone(w.cfg.Domains.Secrets())
 	if req.TargetPath != "" {
@@ -715,6 +833,8 @@ func (w *Worker) buildGate(sourceFiles, docParagraphs []string, req mcp.SidecarW
 	}
 	return redaction.New(redaction.Config{
 		SourceFiles:             sourceFiles,
+		DataFiles:               dataFiles,
+		CustomPatterns:          w.cfg.Sidecar.CustomRedactionPatterns,
 		DocParagraphs:           docParagraphs,
 		ForbiddenHosts:          hosts,
 		ForbiddenRawIdentifiers: forbiddenIDs,
@@ -735,7 +855,12 @@ func (w *Worker) rewriteBlockedPayload(ctx context.Context, pool string, rw reda
 		"replace '/' between words with '、' or spaces and write route names without leading or trailing slashes (e.g. '@fs route', 'api route'), keeping '/' ONLY inside clean repo-relative file paths."
 	system += " TARGETED RULE BRIEF: rule_category_brief groups the violations by rule category with the exact field paths and a remediation for that category. " +
 		"Apply each category's remediation to exactly its listed fields, remove every reported occurrence (occurrences counts the matches inside a field, so fix all of them, not only the first), " +
-		"and leave unlisted fields unchanged. Never reintroduce removed content elsewhere."
+		"and leave unlisted fields unchanged. Never reintroduce removed content elsewhere. " +
+		"BOUNDARY: KEEP abstract architecture and mechanism conclusions (which module or symbol does what, call order, state transitions, causal chains, risks and decisions), " +
+		"repo-relative paths, symbol names, metrics, counts, rates and verification results, because none of them is protected content. " +
+		"REMOVE only the matched material: verbatim source lines or statements, raw trace or data records and their key-value sequences, copied document sentences, " +
+		"business or entity IDs, versioned resource keys, secret-like tokens and host-registered internal names (replace these with anonymous labels such as tool A or item_01). " +
+		"Replace the offending span inside a finding instead of deleting the finding, and never drop a verified conclusion because it describes a sensitive mechanism."
 	if rw.Round > 1 {
 		system += " RETRY ESCALATION: Your previous rewrite attempt STILL triggered the listed violation(s). " +
 			"For every listed field_path, aggressively shorten and replace the field value with a single concise plain-language sentence " +
@@ -787,38 +912,68 @@ func normalizeCandidate(raw map[string]any, req mcp.SidecarWorkerRequest, determ
 	return out
 }
 
-func collectRepoSourceFiles(root string, limit int) []string {
-	if root == "" {
-		return nil
+// indexSourceExts are code and prose files fingerprinted for the outbound
+// gate; indexDataExts are structured data and execution-trace files.
+var (
+	indexSourceExts = map[string]bool{
+		".go": true, ".rs": true, ".py": true, ".mjs": true, ".cjs": true, ".js": true, ".jsx": true,
+		".ts": true, ".tsx": true, ".md": true, ".sh": true, ".bash": true, ".tla": true, ".java": true,
+		".kt": true, ".kts": true, ".swift": true, ".c": true, ".h": true, ".cc": true, ".cpp": true,
+		".hpp": true, ".cs": true, ".rb": true, ".php": true, ".scala": true, ".lua": true, ".vue": true,
+		".svelte": true, ".sql": true, ".proto": true, ".thrift": true, ".m": true, ".mm": true, ".dart": true,
 	}
-	var out []string
-	exts := map[string]bool{
-		".go": true, ".rs": true, ".py": true, ".mjs": true, ".js": true,
-		".ts": true, ".tsx": true, ".md": true, ".sh": true, ".tla": true,
+	indexDataExts = map[string]bool{
+		".json": true, ".jsonl": true, ".ndjson": true, ".yaml": true, ".yml": true, ".csv": true,
+		".tsv": true, ".txt": true, ".toml": true, ".ini": true, ".cfg": true, ".conf": true,
+		".xml": true, ".log": true, ".env": true,
+	}
+	indexSourceNames = map[string]bool{"Makefile": true, "Dockerfile": true, "Jenkinsfile": true}
+	// indexSkipDirs never hold protected first-party content.
+	indexSkipDirs = map[string]bool{
+		".git": true, "node_modules": true, "vendor": true, "target": true, "dist": true, "build": true,
+		"__pycache__": true, ".venv": true, "venv": true, ".next": true, ".cache": true, ".pnpm-store": true,
+	}
+	// indexSkipFiles are generated lockfiles: large and never first-party.
+	indexSkipFiles = map[string]bool{
+		"package-lock.json": true, "pnpm-lock.yaml": true, "yarn.lock": true, "go.sum": true,
+		"Cargo.lock": true, "poetry.lock": true, "composer.lock": true, "Gemfile.lock": true,
+	}
+)
+
+// collectRepoIndexFiles lists every source and data file under root that the
+// outbound gate fingerprints. There is no file count limit: the gate bounds
+// the bytes it reads and skips binary files.
+func collectRepoIndexFiles(root string) (source, data []string) {
+	if root == "" {
+		return nil, nil
 	}
 	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
 		if d.IsDir() {
-			name := d.Name()
-			if name == ".git" || name == "node_modules" || name == "vendor" || name == "target" {
+			if p != root && indexSkipDirs[d.Name()] {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if d.Type()&os.ModeSymlink != 0 || !d.Type().IsRegular() {
+		if !d.Type().IsRegular() {
 			return nil
 		}
-		if exts[strings.ToLower(filepath.Ext(d.Name()))] {
-			out = append(out, p)
-			if len(out) >= limit {
-				return filepath.SkipAll
-			}
+		name := d.Name()
+		if indexSkipFiles[name] || strings.HasSuffix(name, ".min.js") {
+			return nil
+		}
+		ext := strings.ToLower(filepath.Ext(name))
+		switch {
+		case indexSourceExts[ext] || indexSourceNames[name]:
+			source = append(source, p)
+		case indexDataExts[ext]:
+			data = append(data, p)
 		}
 		return nil
 	})
-	return out
+	return source, data
 }
 
 func extractJSONObject(raw string) (map[string]any, error) {
@@ -1145,6 +1300,8 @@ func (e *defaultSessionExecutor) runDocAgentInWorkspace(
 			"Turn 2-3: Write ALL editable section files cleanly in parallel, leaving ZERO placeholder text. "+
 			"Follow doc-craft rigorously: first editable section MUST present first-screen conclusion, quantified metrics, explicit decision items (options, recommendation, trade-offs), and next steps within its first 30 lines; heading depth <= 3 (#, ##, ### ONLY — never ####); Markdown tables <= 12 data rows and <= 6 columns; ZERO boilerplate fluff phrases; ZERO native whiteboard references; embed at least %d compact self-contained <svg viewBox=\"0 0 820 320\" xmlns=\"http://www.w3.org/2000/svg\">...</svg> visual cards (~25-45 lines each) with ZERO external http/https src or href links. "+
 			"Turn 4: Run `/opt/kernel/persona-asset-kernel doc-check --dir .` via Bash; fix any reported issue, and as soon as passed is true STOP editing and emit your final JSON immediately. "+
+			"HOST COMMIT: you only edit section files. After you return, the host checks them, runs the outbound gate on your JSON report and only then writes the sections to the document, reads them back and bumps the revision. "+
+			"You have no write-back, revision or readback channel and need none: never try to write the document yourself and never report their absence as a failure or gap; status reflects the authoring work only. "+
 			"Your final stdout response MUST be ONLY ONE valid JSON object (NO markdown fences) with fields: "+
 			"status (OK or PARTIAL), summary, findings (array of {path, symbol, claim, verified}), metrics, decisions, recommendations, gaps. "+
 			"CRITICAL REDACTION RULES: ZERO verbatim document paragraphs copied from protected sections/fixtures, ZERO fenced code blocks, ZERO absolute paths, ZERO URLs, ZERO hostnames, ZERO credentials, ZERO raw long hex IDs; avoid slash-joined prose words (use '、' or spaces instead of '/').",
@@ -1213,6 +1370,7 @@ func (e *defaultSessionExecutor) runCodeAgentInCopy(ctx context.Context, req mcp
 			"As soon as tests pass with 0 failures and 0 skips, STOP editing immediately and emit your final JSON response. "+
 			"Your final response MUST be ONLY one valid JSON object (no markdown fences) with fields: "+
 			"status (OK, PARTIAL, or FAILED), summary, findings (array of {path, lines, symbol, claim, verified}), changes ({modified_files, symbols_changed, behavior_summary}), test_results, recommendations, gaps. "+
+			"test_results counts MUST be copied from the output of the LAST test command you ran (passed, failed, skipped, exit code), never summed across runs or counted by hand; the host records that run as the authoritative test_run_summary receipt. "+
 			"CRITICAL REDACTION RULES: every path MUST be repo-relative without any leading slash; "+
 			"ZERO fenced code blocks, ZERO verbatim source code statements (no const/let/var/func/def/import/package/return/:=/=>), ZERO raw diffs, ZERO absolute paths, ZERO URLs, ZERO hostnames, ZERO IPv4, ZERO emails, ZERO credentials. "+
 			"Avoid slash-joined prose words (use '、' or spaces instead of '/') and write route prefixes without leading slashes (e.g. '@fs route' instead of '/@fs/'), keeping '/' ONLY inside clean repo-relative file paths.",
@@ -1260,6 +1418,8 @@ func (e *defaultSessionExecutor) executeHTTP(ctx context.Context, req mcp.Sideca
 		"status, summary, findings (path, lines, symbol, claim, verified), recommendations, gaps. " +
 		"For doc mode also include doc_updates mapping EVERY editable (protected=false) section_id to full replacement Markdown " +
 		"following doc-craft (first-screen conclusion, heading depth <= 3, tables <= 12x6, compact self-contained SVG cards with zero external URLs). " +
+		"In doc mode the host, not you, writes doc_updates to the document after you return, then reads them back and runs doc_gate: " +
+		"never report the missing write, revision or readback channel as a failure or gap; status reflects whether doc_updates is complete. " +
 		"Never include fenced code blocks, raw diffs, host absolute paths, URLs, hostnames, emails, or credentials; avoid slash-joined prose words."
 	resp, err := e.llm.Complete(ctx, llm.CompletionRequest{
 		Pool:           req.Pool,
