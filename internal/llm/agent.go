@@ -119,6 +119,7 @@ func parseAgentStream(raw []byte) agentStream {
 	var stream agentStream
 	toolLabels := make(map[string]string)
 	testCommands := make(map[string]string)
+	editTools := make(map[string]bool)
 	lines := bytes.Split(raw, []byte("\n"))
 	// A pretty-printed single object spans several lines, so a multi-line
 	// buffer is also offered whole. Valid NDJSON fails that parse and is then
@@ -189,6 +190,9 @@ func parseAgentStream(raw []byte) agentStream {
 						if category := bashTestCategory(blk.Name, blk.Input); category != "" {
 							testCommands[blk.ID] = category
 						}
+						if isFileMutatingTool(blk.Name) {
+							editTools[blk.ID] = true
+						}
 					}
 				}
 			}
@@ -202,6 +206,11 @@ func parseAgentStream(raw []byte) agentStream {
 					label = "Tool"
 				}
 				full := extractToolResultText(blk.Content)
+				if editTools[blk.ToolUseID] && !blk.IsError {
+					for i := range stream.TestRuns {
+						stream.TestRuns[i].Stale = true
+					}
+				}
 				if category := testCommands[blk.ToolUseID]; category != "" {
 					stream.TestRuns = appendTestRun(stream.TestRuns, summarizeTestRun(category, full, blk.IsError))
 				}
@@ -232,6 +241,16 @@ func parseAgentStream(raw []byte) agentStream {
 		}
 	}
 	return stream
+}
+
+// isFileMutatingTool reports whether a Claude Code tool edits files on disk.
+func isFileMutatingTool(name string) bool {
+	switch strings.TrimSpace(name) {
+	case "Edit", "MultiEdit", "Write", "NotebookEdit":
+		return true
+	default:
+		return false
+	}
 }
 
 // bashTestCategory classifies a Bash tool call as a test or build command.
@@ -391,14 +410,20 @@ func (b *cappedBuffer) Write(p []byte) (int, error) {
 // Messages API paths and whitelisted models pass; the credential is added
 // here and never enters the sandbox.
 type modelRelay struct {
-	upstream *url.URL
-	key      string
-	models   []string
-	client   *http.Client
+	upstream       *url.URL
+	key            string
+	models         []string
+	client         *http.Client
+	maxTurns       int
+	startedAt      time.Time
+	sessionTimeout time.Duration
+	thinking       map[string]any
 
-	mu         sync.Mutex
-	requests   int
-	violations int
+	mu          sync.Mutex
+	requests    int
+	msgTurns    int
+	softNoticed bool
+	violations  int
 }
 
 func (relay *modelRelay) deny(w http.ResponseWriter, status int) {
@@ -406,6 +431,93 @@ func (relay *modelRelay) deny(w http.ResponseWriter, status int) {
 	relay.violations++
 	relay.mu.Unlock()
 	http.Error(w, http.StatusText(status), status)
+}
+
+// buildRelayBudgetNotice returns a compact turn/wall-clock closeout reminder
+// when a worktree_agent session approaches its hard max-turns or wall-clock
+// deadline, so models stop calling tools in time to emit a valid JSON report
+// rather than terminating empty-handed with error_max_turns.
+func buildRelayBudgetNotice(msgTurn, maxTurns int, elapsed, timeout time.Duration, softNoticed bool) (string, bool) {
+	if maxTurns < 4 || msgTurn <= 0 {
+		return "", softNoticed
+	}
+	timePart := ""
+	if timeout >= 60*time.Second {
+		timePart = fmt.Sprintf(", elapsed %ds/%ds", int(elapsed.Seconds()), int(timeout.Seconds()))
+	}
+	nearHardWall := timeout >= 60*time.Second && elapsed >= timeout*82/100
+	if msgTurn >= maxTurns-1 || nearHardWall {
+		return fmt.Sprintf(
+			"<budget-notice>FINAL TURN WARNING (turn %d of %d%s): Do NOT invoke any tools on this turn—calling a tool will trigger error_max_turns or timeout and discard your report. Output ONLY one complete, valid, redaction-compliant raw JSON object now (starting with '{' and ending with '}', zero markdown fences, zero surrounding prose).</budget-notice>",
+			msgTurn, maxTurns, timePart,
+		), true
+	}
+	nearSoftWall := timeout >= 60*time.Second && elapsed >= timeout*68/100 && !softNoticed
+	if msgTurn == maxTurns-2 || nearSoftWall {
+		return fmt.Sprintf(
+			"<budget-notice>BUDGET WRAP-UP (turn %d of %d%s): Stop new exploration. Finish your final verification step now (if coding, run your final verbose test command now and make no further edits) so your very next response emits ONLY the complete raw JSON object with zero tool calls.</budget-notice>",
+			msgTurn, maxTurns, timePart,
+		), true
+	}
+	return "", softNoticed
+}
+
+// appendUserBudgetNotice appends notice to the trailing user message of an
+// Anthropic /v1/messages payload without altering earlier turns (preserving
+// prompt-cache prefixes and tool_use/tool_result pairing). On any unexpected
+// structure it returns body unchanged.
+func appendUserBudgetNotice(body []byte, notice string) []byte {
+	return transformRelayMessagesBody(body, notice, nil)
+}
+
+// transformRelayMessagesBody applies optional turn/wall-clock budget notices
+// and explicit pool.Thinking overrides to a /v1/messages request body. When
+// thinking is nil it leaves the CLI's thinking field untouched; when set it
+// enforces the pool's configured thinking policy (e.g. disabled or bounded
+// budget_tokens) even when the agent CLI defaults to adaptive thinking.
+func transformRelayMessagesBody(body []byte, notice string, thinking map[string]any) []byte {
+	wantNotice := strings.TrimSpace(notice) != ""
+	wantThinking := thinking != nil
+	if (!wantNotice && !wantThinking) || len(body) == 0 {
+		return body
+	}
+	var doc map[string]any
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if err := dec.Decode(&doc); err != nil || doc == nil {
+		return body
+	}
+	changed := false
+	if wantThinking {
+		doc["thinking"] = thinking
+		changed = true
+	}
+	if wantNotice {
+		if msgs, ok := doc["messages"].([]any); ok && len(msgs) > 0 {
+			if last, ok := msgs[len(msgs)-1].(map[string]any); ok {
+				if role, _ := last["role"].(string); role == "user" {
+					switch content := last["content"].(type) {
+					case string:
+						last["content"] = content + "\n\n" + notice
+						changed = true
+					case []any:
+						last["content"] = append(content, map[string]any{"type": "text", "text": notice})
+						changed = true
+					}
+				}
+			}
+		}
+	}
+	if !changed {
+		return body
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(doc); err != nil {
+		return body
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
 }
 
 func (relay *modelRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -429,6 +541,23 @@ func (relay *modelRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		relay.deny(w, http.StatusForbidden)
 		return
 	}
+	relay.mu.Lock()
+	relay.requests++
+	var notice string
+	if r.URL.Path == "/v1/messages" {
+		relay.msgTurns++
+		if relay.maxTurns >= 4 {
+			elapsed := time.Duration(0)
+			if !relay.startedAt.IsZero() {
+				elapsed = time.Since(relay.startedAt)
+			}
+			notice, relay.softNoticed = buildRelayBudgetNotice(relay.msgTurns, relay.maxTurns, elapsed, relay.sessionTimeout, relay.softNoticed)
+		}
+	}
+	relay.mu.Unlock()
+	if r.URL.Path == "/v1/messages" && (notice != "" || relay.thinking != nil) {
+		body = transformRelayMessagesBody(body, notice, relay.thinking)
+	}
 	target := *relay.upstream
 	target.Path = strings.TrimSuffix(target.Path, "/") + r.URL.Path
 	target.RawQuery = r.URL.RawQuery
@@ -446,9 +575,6 @@ func (relay *modelRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		out.Header.Set("X-Api-Key", relay.key)
 		out.Header.Set("Authorization", "Bearer "+relay.key)
 	}
-	relay.mu.Lock()
-	relay.requests++
-	relay.mu.Unlock()
 	resp, err := relay.client.Do(out)
 	if err != nil {
 		http.Error(w, "bad gateway", http.StatusBadGateway)
@@ -597,9 +723,25 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 	if err != nil {
 		return resp, err
 	}
-	relay := &modelRelay{upstream: upstream, key: key, models: models, client: &http.Client{
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}}
+	maxTurns := effectiveAgentMaxTurns(pool, req.Agent)
+	var sessionTimeout time.Duration
+	if dl, ok := ctx.Deadline(); ok {
+		if rem := time.Until(dl); rem > 0 {
+			sessionTimeout = rem
+		}
+	}
+	relay := &modelRelay{
+		upstream:       upstream,
+		key:            key,
+		models:         models,
+		maxTurns:       maxTurns,
+		startedAt:      time.Now(),
+		sessionTimeout: sessionTimeout,
+		thinking:       pool.Thinking,
+		client: &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}
 	server := &http.Server{Handler: relay, ReadHeaderTimeout: 30 * time.Second}
 	go server.Serve(listener)
 	defer server.Close()
@@ -618,7 +760,6 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 	if len(req.Agent.ExtraEnv) > 0 {
 		env = append(env, req.Agent.ExtraEnv...)
 	}
-	maxTurns := effectiveAgentMaxTurns(pool, req.Agent)
 	cmd, err := req.Agent.Launch(ctx, mounts, agentArgs(pool, req.Agent.ReadOnly, maxTurns), env)
 	if err != nil {
 		return resp, fmt.Errorf("POLICY_DENIED: agent sandbox unavailable")

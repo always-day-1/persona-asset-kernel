@@ -19,6 +19,8 @@ type TestRunSummary struct {
 	Skipped  int    `json:"skipped"`
 	// CountUnit is tests or packages; empty when no counts were parsed.
 	CountUnit string `json:"count_unit,omitempty"`
+	// Stale marks a test run that was followed by a file-modifying edit tool call.
+	Stale bool `json:"stale,omitempty"`
 }
 
 const maxTestRuns = 8
@@ -36,7 +38,7 @@ var testCommandCategories = []struct {
 	{"python_unittest", regexp.MustCompile(`\bpython3?\s+-m\s+unittest\b`)},
 	{"node_test", regexp.MustCompile(`\bnode\s+(?:\S+\s+)*--test\b`)},
 	{"js_test", regexp.MustCompile(`\b(?:npm|pnpm|yarn)\s+(?:run\s+)?test\b|\b(?:jest|vitest|playwright\s+test)\b`)},
-	{"make_check", regexp.MustCompile(`\bmake\s+(?:test|check|verify|ci)\b`)},
+	{"make_check", regexp.MustCompile(`\bmake\s+(?:ut|test|check|verify|ci)\b`)},
 	{"tsc", regexp.MustCompile(`\btsc\b`)},
 }
 

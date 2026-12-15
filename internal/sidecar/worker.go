@@ -27,6 +27,20 @@ const (
 	maxSynthesisNoteRunes   = 28000
 	maxL2TopLevelDirs       = 48
 	maxL2TopLevelFiles      = 32
+	maxRecentTestRuns       = 4
+
+	// l2OutboundRedactionGuidance front-loads the verified OutboundRedactionGate
+	// compliance boundary into L2 first-round and trajectory-synthesis prompts so
+	// workers produce abstract, gate-clean structured JSON on the first attempt
+	// without relaxing any deterministic outbound redaction rule.
+	l2OutboundRedactionGuidance = "OUTBOUND REDACTION & ABSTRACTION RULES (MANDATORY — FOLLOW ON FIRST DRAFT TO AVOID REWRITES): " +
+		"Prefer concise abstract architectural and mechanism conclusions (which module or symbol does what, call order, state transitions, causal chains, risks, decisions, aggregate metrics, and deterministic verification receipts) over quoting literal file text. " +
+		"Every path MUST be repo-relative without any leading slash; clean repo-relative paths, symbol names, line numbers, metrics, counts, and verification results are allowed and encouraged. " +
+		"ZERO fenced code blocks, ZERO verbatim source lines or code statements (no const/let/var/func/def/import/package/return/:=/=>), ZERO diff hunks, " +
+		"ZERO raw JSON/YAML/CSV/log/trace records or literal key-value sequences copied from data or trace files, ZERO copied sentences from docs or markdown files, " +
+		"ZERO labeled entity IDs (tool/profile/session/trace/user/order IDs) or bare 12+ digit numbers, ZERO versioned resource keys (dotted name with version suffix), ZERO secret-like or canary tokens, ZERO long raw hex IDs (replace entities with anonymous labels such as tool A or item_01), " +
+		"ZERO host/sandbox absolute paths, ZERO URLs, ZERO internal hostnames, ZERO IPv4 addresses, ZERO emails, ZERO credentials. " +
+		"Avoid slash-joined prose words (use '、', commas, or spaces instead of '/') and write route prefixes without leading slashes (e.g. '@fs route' instead of '/@fs/'), keeping '/' ONLY inside clean repo-relative file paths."
 )
 
 // SessionExecutor executes a single L2 worker session for research, doc, or code
@@ -535,9 +549,34 @@ func reconcileDocStatus(payload map[string]any, gatePassed bool, gap string) {
 	}
 }
 
+// selectAuthoritativeTestRun chooses the single authoritative TestRunSummary
+// from observed command receipts. Normally it returns the last command, EXCEPT
+// when the last command is a passing lint/build-only check with no parsed test
+// counts (e.g. go_vet, go_build, cargo_build, tsc) immediately preceded—with
+// no intervening file edit (Stale) or failure—by a passing test-suite run with
+// parsed counts. That prevents a trailing `go vet` from wiping out `go test -v`
+// pass counts while never hiding a failure or promoting pre-edit test results.
+func selectAuthoritativeTestRun(runs []llm.TestRunSummary) llm.TestRunSummary {
+	last := runs[len(runs)-1]
+	if last.Status != "passed" || last.CountUnit != "" {
+		return last
+	}
+	for i := len(runs) - 2; i >= 0; i-- {
+		r := runs[i]
+		if r.Stale || r.Status == "failed" {
+			break
+		}
+		if r.Status == "passed" && r.CountUnit != "" {
+			return r
+		}
+	}
+	return last
+}
+
 // addCodeReceipt attaches the machine-readable evidence of a code session to
 // meta: the content-free diff_stat, the scratch and binary artifacts stripped
-// from the delta, and the receipt of the last test or build command.
+// from the delta, and the receipt of the authoritative test or build command
+// (plus recent_test_runs when multiple test/build commands were observed).
 func addCodeReceipt(meta map[string]any, harvest repokernel.HarvestScopeResult, runs []llm.TestRunSummary) {
 	if harvest.DiffStat != nil {
 		meta["diff_stat"] = harvest.DiffStat
@@ -546,8 +585,17 @@ func addCodeReceipt(meta map[string]any, harvest repokernel.HarvestScopeResult, 
 		meta["stripped_artifacts"] = harvest.StrippedArtifacts
 	}
 	if len(runs) > 0 {
-		meta["test_run_summary"] = runs[len(runs)-1]
+		meta["test_run_summary"] = selectAuthoritativeTestRun(runs)
 		meta["test_runs_observed"] = len(runs)
+		if len(runs) > 1 {
+			start := len(runs) - maxRecentTestRuns
+			if start < 0 {
+				start = 0
+			}
+			recent := make([]llm.TestRunSummary, len(runs[start:]))
+			copy(recent, runs[start:])
+			meta["recent_test_runs"] = recent
+		}
 	}
 }
 
@@ -1480,16 +1528,12 @@ func (e *defaultSessionExecutor) synthesizeFromTrajectory(
 	system := "You are an L2 Trajectory Compliance Synthesizer. The preceding isolated multi-turn L2 worker session " +
 		"reached its turn or time budget before emitting a final structured JSON report. " +
 		"Convert the collected verified investigation/work notes, in-domain tool execution trajectory (files read, grep matches, test commands and pass/fail/skip summaries), and deterministic verification facts into ONE clean, " +
-		"complete raw JSON object (NO markdown fences, NO prose outside JSON) with fields: " +
+		"complete raw JSON object (starting with '{' and ending with '}', NO markdown fences, NO prose outside JSON) with fields: " +
 		"status (OK or PARTIAL), summary, findings (array of {path, lines, symbol, claim, verified}), " +
 		"recommendations, gaps, and optional negative_claim_checks (array of {claim, searched_scope, keywords, confirmed_absent}), metrics, decisions, changes, or test_results if supported by the notes. " +
-		"If the tool trajectory and deterministic context confirm that all requested edits were harvested and tests passed with exit code 0, 0 failures, and 0 skips, report status OK with exact verified test counts rather than PARTIAL. " +
+		"If the tool trajectory and deterministic context confirm that all requested edits were harvested and tests passed with exit code 0, 0 failures, and 0 skips, report status OK with exact verified test counts copied verbatim from the deterministic test_run_summary rather than PARTIAL; otherwise report PARTIAL honestly with exact observed exit codes and gaps. " +
 		"NEVER fabricate files, line numbers, symbols, contacts, or test results not present in the notes or deterministic context, and NEVER assert that a feature, script, or config does not exist in the repository unless the tool trajectory shows a repo-wide search across non-primary and nested directories (otherwise report it as an unverified gap). " +
-		"CRITICAL REDACTION RULES: every path MUST be repo-relative without any leading slash; " +
-		"ZERO fenced code blocks, ZERO raw code statements (const/let/var/func/def/import/package/return/:=/=>), " +
-		"ZERO diff hunks, ZERO verbatim source/document excerpts, ZERO absolute paths, ZERO URLs, ZERO hostnames, " +
-		"ZERO IPv4 addresses, ZERO emails, ZERO credentials, ZERO raw long hex IDs. " +
-		"Avoid slash-joined prose words (use '、' or spaces instead of '/'), keeping '/' ONLY in clean repo-relative file paths."
+		l2OutboundRedactionGuidance
 
 	userObj := map[string]any{
 		"mode":            req.Mode,
@@ -1555,22 +1599,21 @@ func (e *defaultSessionExecutor) executeResearchAgent(ctx context.Context, req m
 	system := fmt.Sprintf(
 		"You are an isolated read-only L2 codebase investigator operating inside a bwrap sandbox mounted read-only at the current working directory. "+
 			"Use Read, Glob, Grep, and LS to inspect actual repository files and verify every claim before answering. "+
-			"EFFICIENCY, SOFT-BUDGET AND ANTI-TIMEOUT DISCIPLINE (CRITICAL): You have a hard cap of %d turns and a %ds wall-clock timeout. "+
-			"Target 5 to %d turns and emit your final JSON BEFORE turn %d and well before %ds elapsed so you NEVER hit the hard timeout empty-handed. "+
+			"EFFICIENCY, PARALLEL BATCHING AND SOFT-BUDGET DISCIPLINE (CRITICAL): You have a hard cap of %d turns and a %ds wall-clock timeout. "+
+			"Target 5 to %d turns and emit your final JSON BEFORE turn %d and well before %ds elapsed so you NEVER hit error_max_turns or timeout empty-handed. "+
+			"NEVER waste turns calling only 1 Read/Grep/Glob per turn when multiple searches or file reads are independent—always batch 3 to 8 parallel tool calls per turn. "+
 			"Turn 1: use top_level_dirs and top_level_files from the request directly (skip blind root LS) and issue ONE parallel batch of targeted Glob and Grep calls covering both primary source directories and non-primary operational, config, and script directories. "+
 			"Subsequent turns: batch multiple independent line-ranged Read and Grep calls in parallel; never re-read the same file or dump large files whole. "+
 			"If task_brief already summarizes verified paths or modules from an earlier call, DO NOT re-explore them from scratch—go straight to the unverified deltas, branches, or counterexamples. "+
-			"Soft-stop rule: as soon as you have verified the main paths, key branches, counterexamples, and any required negative-claim sweeps—OR once approaching turn %d or %ds elapsed—STOP calling tools immediately and emit your complete structured JSON report. "+
+			"Soft-stop rule: as soon as you have verified the main paths, key branches, counterexamples, and any required negative-claim sweeps—OR once approaching turn %d or %ds elapsed, or upon receiving any <budget-notice> final-turn warning—STOP calling tools immediately and emit ONLY your complete structured JSON report. "+
 			"NEGATIVE-CLAIM VERIFICATION RULE (MANDATORY): Before asserting ANY negative conclusion that a feature, script, runner, scheduled job, workflow, config, check, or guard does not exist in this repository (or exists only externally), you MUST run at least one repo-wide Glob AND repo-wide Grep sweep across the ENTIRE repository tree—explicitly covering non-primary, operational, deployment, automation, CI, and nested subdirectories (such as scripts, ops, deploy, ci, .github, .codebase, stability, config, systemd, plus nested scripts, deploy, and systemd subdirectories, and shell, service, timer, and YAML pipeline files). "+
 			"NEVER declare something absent after inspecting only the primary source directory or a single top-level folder. "+
 			"Whenever your report includes any negative claim, record the verified search scope in negative_claim_checks (array of {claim, searched_scope, keywords, confirmed_absent}) or gaps, naming the repo-relative directories and keywords searched (using plain comma-separated names, never leading slashes or slash-joined prose words). "+
 			"Check exact line numbers, symbol/config-key names, and clearly separate verified facts from unverified gaps; never fabricate unseen code or contacts. "+
-			"Your final response MUST be ONLY one valid JSON object (no markdown fences) with fields: "+
+			"STRICT FINAL JSON CONTRACT: Your final response MUST begin with '{' and end with '}' as ONLY one valid JSON object (ZERO markdown fences, ZERO prose before or after JSON) with fields: "+
 			"status (OK or PARTIAL), summary, findings (array of {path, lines, symbol, claim, verified}), recommendations, gaps, and optional negative_claim_checks (required whenever claiming something is absent from the repo). "+
-			"CRITICAL REDACTION RULES: every path MUST be repo-relative without any leading slash; "+
-			"ZERO fenced code blocks, ZERO verbatim source code statements (no const/let/var/func/def/import/package/return/:=/=>), ZERO raw diffs, ZERO absolute paths, ZERO URLs, ZERO hostnames, ZERO IPv4, ZERO emails, ZERO credentials. "+
-			"Avoid slash-joined prose words (use '、' or spaces instead of '/') and write route prefixes without leading slashes (e.g. '@fs route' instead of '/@fs/'), keeping '/' ONLY inside clean repo-relative file paths.",
-		maxTurns, timeoutSec, targetTurn, softStopTurn, softStopSec, softStopTurn, softStopSec,
+			"%s",
+		maxTurns, timeoutSec, targetTurn, softStopTurn, softStopSec, softStopTurn, softStopSec, l2OutboundRedactionGuidance,
 	)
 	resp, err := e.llm.Complete(ctx, llm.CompletionRequest{
 		Pool:         req.Pool,
@@ -1646,17 +1689,18 @@ func (e *defaultSessionExecutor) runDocAgentInWorkspace(
 			"Editable section files (MUST ALL be substantively written): %s. "+
 			"Protected sections (protected=true) are mounted READ-ONLY; NEVER modify them, read them for source data. %s "+
 			"DETERMINISTIC CHECKER: After editing sections, run `/opt/kernel/persona-asset-kernel doc-check --dir .` via Bash to verify craft_passed=true, unchanged_sections=[], has_external_links=false, and card_count>=%d. "+
-			"EFFICIENCY BUDGET (CRITICAL — hard cap %d turns, finish in 6 to 10 turns!): "+
-			"Turn 1: Read all protected sections and any fixtures/ files in parallel. "+
-			"Turn 2-3: Write ALL editable section files cleanly in parallel, leaving ZERO placeholder text. "+
+			"EFFICIENCY & PARALLEL BATCHING BUDGET (CRITICAL — hard cap %d turns, finish in 5 to 9 turns so you NEVER hit error_max_turns!): "+
+			"NEVER read or write sections one-by-one across 10+ sequential turns. "+
+			"Turn 1: Batch Read calls for ALL protected sections and ALL fixtures/ files in parallel in a SINGLE turn. "+
+			"Turn 2-3: Batch Write calls for ALL editable section files in parallel in 1 to 2 turns, leaving ZERO placeholder text. "+
 			"Follow doc-craft rigorously: first editable section MUST present first-screen conclusion, quantified metrics, explicit decision items (options, recommendation, trade-offs), and next steps within its first 30 lines; heading depth <= 3 (#, ##, ### ONLY — never ####); Markdown tables <= 12 data rows and <= 6 columns; ZERO boilerplate fluff phrases; ZERO native whiteboard references; embed at least %d compact self-contained <svg viewBox=\"0 0 820 320\" xmlns=\"http://www.w3.org/2000/svg\">...</svg> visual cards (~25-45 lines each) with ZERO external http/https src or href links. "+
-			"Turn 4: Run `/opt/kernel/persona-asset-kernel doc-check --dir .` via Bash; fix any reported issue, and as soon as passed is true STOP editing and emit your final JSON immediately. "+
+			"Turn 4: Run `/opt/kernel/persona-asset-kernel doc-check --dir .` via Bash; fix any reported issues in one parallel batch, re-run doc-check, and as soon as passed is true—OR upon receiving any <budget-notice> final-turn warning—STOP calling tools immediately and emit your final JSON. "+
 			"HOST COMMIT: you only edit section files. After you return, the host checks them, runs the outbound gate on your JSON report and only then writes the sections to the document, reads them back and bumps the revision. "+
 			"You have no write-back, revision or readback channel and need none: never try to write the document yourself and never report their absence as a failure or gap; status reflects the authoring work only. "+
-			"Your final stdout response MUST be ONLY ONE valid JSON object (NO markdown fences) with fields: "+
+			"STRICT FINAL JSON CONTRACT: Your final stdout response MUST begin with '{' and end with '}' as ONLY ONE valid JSON object (ZERO markdown fences, ZERO prose before or after JSON) with fields: "+
 			"status (OK or PARTIAL), summary, findings (array of {path, symbol, claim, verified}), metrics, decisions, recommendations, gaps. "+
-			"CRITICAL REDACTION RULES: ZERO verbatim document paragraphs copied from protected sections/fixtures, ZERO fenced code blocks, ZERO absolute paths, ZERO URLs, ZERO hostnames, ZERO credentials, ZERO raw long hex IDs; avoid slash-joined prose words (use '、' or spaces instead of '/').",
-		string(secSummaryJSON), string(editableJSON), fixtureHint, minCards, maxTurns, minCards,
+			"ZERO verbatim document paragraphs copied from protected sections or fixtures. %s",
+		string(secSummaryJSON), string(editableJSON), fixtureHint, minCards, maxTurns, minCards, l2OutboundRedactionGuidance,
 	)
 
 	resp, err := e.llm.Complete(ctx, llm.CompletionRequest{
@@ -1688,8 +1732,12 @@ func (e *defaultSessionExecutor) runCodeAgentInCopy(ctx context.Context, req mcp
 		return llm.CompletionResponse{}, nil, errors.New("INNER_LLM_UNCONFIGURED")
 	}
 	maxTurns := e.effectiveModeMaxTurns("code", req.Pool, defaultCodeMaxTurns)
-	targetTurn := max(12, maxTurns-6)
+	targetTurn := max(12, maxTurns-8)
+	softStopTurn := max(targetTurn+1, maxTurns-4)
+	timeoutSec := e.effectiveSessionTimeoutSeconds(req)
+	softStopSec := max(90, timeoutSec*65/100)
 
+	topDirs, topFiles := collectTopLevelLayout(workCopy)
 	promptMap := map[string]any{
 		"mode":            "code",
 		"asset_ref":       req.AssetRef,
@@ -1698,6 +1746,12 @@ func (e *defaultSessionExecutor) runCodeAgentInCopy(ctx context.Context, req mcp
 	}
 	if len(req.AllowedPaths) > 0 {
 		promptMap["allowed_paths"] = req.AllowedPaths
+	}
+	if len(topDirs) > 0 {
+		promptMap["top_level_dirs"] = topDirs
+	}
+	if len(topFiles) > 0 {
+		promptMap["top_level_files"] = topFiles
 	}
 	body, err := json.Marshal(promptMap)
 	if err != nil {
@@ -1715,17 +1769,20 @@ func (e *defaultSessionExecutor) runCodeAgentInCopy(ctx context.Context, req mcp
 	system := fmt.Sprintf(
 		"You are an isolated L2 software engineering worker operating inside a bwrap sandbox on an isolated working copy at the current working directory. "+
 			"Implement the requested changes strictly within allowed_paths (if specified). NEVER run npm install or create dependency directories (such as node_modules); out-of-scope edits and dependency byproducts are automatically stripped.%s "+
-			"EFFICIENCY AND CONVERGENCE BUDGET (CRITICAL): Hard cap %d turns; aim to finish in 12 to %d turns. Batch independent Read/Grep calls in parallel. "+
-			"Explore all relevant implementation and test files first, apply clean minimal fixes covering every requested edge condition and caller entry point, add thorough deterministic regression tests, and run both targeted tests and any repository-level full or end-to-end test scripts available offline via Bash until ALL tests pass with exit code 0 and 0 skips (report exact commands and pass, fail, and skip counts). "+
-			"Delete any scratch probe files you created (for example zz_scratch* or .tmp_* files) and never leave compiled binaries in the working copy; new ones are stripped and never delivered. "+
-			"As soon as tests pass with 0 failures and 0 skips, STOP editing immediately and emit your final JSON response. "+
-			"Your final response MUST be ONLY one valid JSON object (no markdown fences) with fields: "+
+			"EFFICIENCY, PARALLEL BATCHING AND SOFT-BUDGET DISCIPLINE (CRITICAL): Hard cap %d turns and %ds wall-clock timeout; target 10 to %d turns and emit your final JSON BEFORE turn %d and well before %ds elapsed so you NEVER hit error_max_turns or timeout with unverified edits. "+
+			"NEVER waste turns reading files one-by-one—batch 3 to 8 independent Read/Grep/Glob calls per turn. "+
+			"FOUR-PHASE ENGINEERING WORKFLOW (MANDATORY): "+
+			"(1) Discover first (Turns 1-3): use top_level_dirs and top_level_files directly (skip blind root LS) to inspect build/test manifests (go.mod, Cargo.toml, package.json, Makefile), target implementation files, existing test files/conventions, and exact type or component prop definitions in parallel—never guess external or UI component props without checking repo types/usages first. "+
+			"(2) Minimal, complete edits: apply clean minimal fixes strictly inside allowed_paths covering EVERY requested edge condition, error/fallback branch, and caller entry point, with zero out-of-scope churn. "+
+			"(3) Persistent regression tests and authoritative final test run: add deterministic regression tests matching the repository's existing test layout (when the repo uses dedicated test files, add tests there alongside any inline tests; NEVER substitute ad-hoc inline scripts for real repository or suite tests). "+
+			"Run static checks or builds (such as go vet, tsc, cargo check) BEFORE your final verbose test command, then run the targeted verbose test suite and any available offline repo test scripts LAST (for example `go test -v -race`, `cargo test --offline`, `node --test`) so the final command emits exact countable pass/fail/skip receipts with exit code 0. Do NOT edit files after that final green run. "+
+			"(4) Clean closeout before budget wall: delete any scratch probe files you created (such as zz_scratch* or .tmp_* files) and never leave compiled binaries in the working copy. "+
+			"As soon as tests pass with exit code 0, 0 failures, and 0 skips—OR upon approaching turn %d or %ds elapsed or receiving any <budget-notice> final-turn warning—STOP calling tools immediately and emit your final JSON response. "+
+			"STRICT FINAL JSON CONTRACT: Your final response MUST begin with '{' and end with '}' as ONLY one valid JSON object (ZERO markdown fences, ZERO prose before or after JSON) with fields: "+
 			"status (OK, PARTIAL, or FAILED), summary, findings (array of {path, lines, symbol, claim, verified}), changes ({modified_files, symbols_changed, behavior_summary}), test_results, recommendations, gaps. "+
-			"test_results counts MUST be copied from the output of the LAST test command you ran (passed, failed, skipped, exit code), never summed across runs or counted by hand; the host records that run as the authoritative test_run_summary receipt. "+
-			"CRITICAL REDACTION RULES: every path MUST be repo-relative without any leading slash; "+
-			"ZERO fenced code blocks, ZERO verbatim source code statements (no const/let/var/func/def/import/package/return/:=/=>), ZERO raw diffs, ZERO absolute paths, ZERO URLs, ZERO hostnames, ZERO IPv4, ZERO emails, ZERO credentials. "+
-			"Avoid slash-joined prose words (use '、' or spaces instead of '/') and write route prefixes without leading slashes (e.g. '@fs route' instead of '/@fs/'), keeping '/' ONLY inside clean repo-relative file paths.",
-		browserNote, maxTurns, targetTurn,
+			"test_results counts MUST be copied verbatim from the output of the LAST test command you ran (passed, failed, skipped, exit code), never summed across runs or counted by hand; if any test failed or did not run after your last edit, report status PARTIAL or FAILED honestly with exact observed exit code and counts. "+
+			"%s",
+		browserNote, maxTurns, timeoutSec, targetTurn, softStopTurn, softStopSec, softStopTurn, softStopSec, l2OutboundRedactionGuidance,
 	)
 
 	resp, err := e.llm.Complete(ctx, llm.CompletionRequest{
@@ -1765,13 +1822,13 @@ func (e *defaultSessionExecutor) executeHTTP(ctx context.Context, req mcp.Sideca
 	if err != nil {
 		return SessionOutput{}, err
 	}
-	system := "You are an isolated L2 worker. Return ONLY one valid JSON object (no markdown fences) with fields: " +
+	system := "You are an isolated L2 worker. Return ONLY one valid JSON object starting with '{' and ending with '}' (no markdown fences, no surrounding prose) with fields: " +
 		"status, summary, findings (path, lines, symbol, claim, verified), recommendations, gaps. " +
 		"For doc mode also include doc_updates mapping EVERY editable (protected=false) section_id to full replacement Markdown " +
 		"following doc-craft (first-screen conclusion, heading depth <= 3, tables <= 12x6, compact self-contained SVG cards with zero external URLs). " +
 		"In doc mode the host, not you, writes doc_updates to the document after you return, then reads them back and runs doc_gate: " +
 		"never report the missing write, revision or readback channel as a failure or gap; status reflects whether doc_updates is complete. " +
-		"Never include fenced code blocks, raw diffs, host absolute paths, URLs, hostnames, emails, or credentials; avoid slash-joined prose words."
+		l2OutboundRedactionGuidance
 	resp, err := e.llm.Complete(ctx, llm.CompletionRequest{
 		Pool:           req.Pool,
 		SystemPrompt:   system,

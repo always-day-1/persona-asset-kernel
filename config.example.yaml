@@ -1,4 +1,4 @@
-# Persona Asset Kernel (0.3.8) — 2-Tool Lightweight Sidecar + L2 Native Worker Configuration
+# Persona Asset Kernel (0.3.9) — 2-Tool Lightweight Sidecar + L2 Native Worker Configuration
 # Copy to ~/.config/persona-asset-kernel/config.yaml or point ASSET_KERNEL_CONFIG here.
 # Keep private provider scripts and credentials outside this open-source repository.
 
