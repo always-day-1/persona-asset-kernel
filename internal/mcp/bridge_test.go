@@ -304,7 +304,7 @@ func TestBridgeRejectsWrongIdentityOrToolDriftAndReconnects(t *testing.T) {
 					_ = json.Unmarshal(line, &req)
 					switch req.Method {
 					case "initialize":
-						_, _ = c.Write([]byte(`{"jsonrpc":"2.0","id":` + string(req.ID) + `,"result":{"protocolVersion":"2024-11-05","serverInfo":{"name":"persona-asset-kernel","version":"0.3.7"}}}` + "\n"))
+						_, _ = c.Write([]byte(`{"jsonrpc":"2.0","id":` + string(req.ID) + `,"result":{"protocolVersion":"2024-11-05","serverInfo":{"name":"persona-asset-kernel","version":"0.3.8"}}}` + "\n"))
 					case "tools/list":
 						_, _ = c.Write([]byte(`{"jsonrpc":"2.0","id":` + string(req.ID) + `,"result":{"tools":[{"name":"list_assets"},{"name":"l2_worker_run"},{"name":"repo_slice"}]}}` + "\n"))
 					}

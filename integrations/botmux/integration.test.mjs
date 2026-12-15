@@ -1040,3 +1040,11 @@ test('bridge preflight catches unregistered asset_ref and invalid mode locally b
   assert.equal(allowedCall.isError, false);
   assert.equal(calls.length, 1);
 });
+
+test('v0.3.8 default L1 guidance covers top_level_dirs, parallel dispatch, prior carryover, and negative-claim checks', () => {
+  const lower = DEFAULT_L1_PATH_GUIDANCE.toLowerCase();
+  assert.match(lower, /top_level_dirs/);
+  assert.match(lower, /in parallel/);
+  assert.match(lower, /already-verified/);
+  assert.match(lower, /negative claim/);
+});

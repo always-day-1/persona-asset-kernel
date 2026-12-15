@@ -53,8 +53,9 @@ const PROTECTED_BOTMUX_ENV_SET = new Set(PROTECTED_BOTMUX_ENV_KEYS);
 
 export const DEFAULT_L1_PATH_GUIDANCE = [
   'Asset Kernel Lightweight Sidecar Rules:',
-  '- Use only `list_assets` and `l2_worker_run` for controlled assets. Call `list_assets` first and pass registered `asset_ref` handles verbatim (never guessed directory, worktree, package, or document names).',
-  '- Consolidate related sub-questions for an asset into 1-2 `l2_worker_run` calls (`mode`: `research` | `doc` | `code`) to stay within the hard per-session `max_worker_calls` budget.',
+  '- Use only `list_assets` and `l2_worker_run` for controlled assets. Call `list_assets` first (using `top_level_dirs` to scope briefs) and pass registered `asset_ref` handles verbatim (never guessed directory, worktree, package, or document names).',
+  '- Consolidate related sub-questions for an asset into 1-2 `l2_worker_run` calls (`mode`: `research` | `doc` | `code`), dispatch independent multi-asset calls in parallel in one turn, and include already-verified paths and modules in `task_brief` on follow-up calls to avoid cold-start re-exploration.',
+  '- Never accept a negative claim that a script, runner, config, or check is absent from a repo unless the receipt documents a repo-wide sweep across non-primary, operational, CI, and nested directories.',
   '- Never include host absolute paths, tilde paths, URLs, Git remotes, internal hostnames, emails, or credentials/tokens in `task_brief`, `focus_questions`, or any argument; refer to repo files only by plain relative paths.',
 ].join('\n');
 

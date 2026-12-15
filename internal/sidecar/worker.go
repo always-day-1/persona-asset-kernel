@@ -21,10 +21,12 @@ import (
 )
 
 const (
-	defaultResearchMaxTurns = 30
+	defaultResearchMaxTurns = 20
 	defaultDocMaxTurns      = 18
 	defaultCodeMaxTurns     = 36
 	maxSynthesisNoteRunes   = 28000
+	maxL2TopLevelDirs       = 48
+	maxL2TopLevelFiles      = 32
 )
 
 // SessionExecutor executes a single L2 worker session for research, doc, or code
@@ -1327,9 +1329,12 @@ func (e *defaultSessionExecutor) poolMaxTokens(poolName string) int {
 	return 0
 }
 
-func (e *defaultSessionExecutor) effectiveModeMaxTurns(poolName string, modeCap int) int {
+func (e *defaultSessionExecutor) effectiveModeMaxTurns(mode, poolName string, modeCap int) int {
 	turns := modeCap
 	if e.cfg != nil {
+		if configured := e.cfg.SidecarModeMaxTurns(mode); configured > 0 {
+			turns = configured
+		}
 		name := strings.TrimSpace(poolName)
 		if name == "" {
 			name = e.cfg.InnerLLM.DefaultPool
@@ -1352,6 +1357,59 @@ func (e *defaultSessionExecutor) sessionTimeout(req mcp.SidecarWorkerRequest) in
 		pool = e.cfg.InnerLLM.DefaultPool
 	}
 	return e.cfg.SidecarSessionTimeout(req.Mode, pool)
+}
+
+// effectiveSessionTimeoutSeconds resolves the wall-clock limit actually
+// enforced for this session so prompts can state a realistic soft-stop budget.
+func (e *defaultSessionExecutor) effectiveSessionTimeoutSeconds(req mcp.SidecarWorkerRequest) int {
+	if sec := e.sessionTimeout(req); sec > 0 {
+		return sec
+	}
+	if e.cfg != nil {
+		poolName := strings.TrimSpace(req.Pool)
+		if poolName == "" {
+			poolName = e.cfg.InnerLLM.DefaultPool
+		}
+		if pool, ok := e.cfg.InnerLLM.Pools[poolName]; ok && pool.AgentTimeoutSeconds > 0 {
+			return pool.AgentTimeoutSeconds
+		}
+	}
+	return 480
+}
+
+// collectTopLevelLayout lists immediate directories and regular files under
+// repoRoot for in-domain Turn-0 orientation inside L2 research sandboxes.
+func collectTopLevelLayout(repoRoot string) (dirs []string, files []string) {
+	if strings.TrimSpace(repoRoot) == "" {
+		return nil, nil
+	}
+	entries, err := os.ReadDir(repoRoot)
+	if err != nil {
+		return nil, nil
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.Type().IsDir() {
+			if indexSkipDirs[name] {
+				continue
+			}
+			dirs = append(dirs, name)
+		} else if entry.Type().IsRegular() {
+			if indexSkipFiles[name] {
+				continue
+			}
+			files = append(files, name)
+		}
+	}
+	slices.Sort(dirs)
+	slices.Sort(files)
+	if len(dirs) > maxL2TopLevelDirs {
+		dirs = dirs[:maxL2TopLevelDirs]
+	}
+	if len(files) > maxL2TopLevelFiles {
+		files = files[:maxL2TopLevelFiles]
+	}
+	return dirs, files
 }
 
 func (e *defaultSessionExecutor) synthesisMaxTokens(poolName string) int {
@@ -1424,9 +1482,9 @@ func (e *defaultSessionExecutor) synthesizeFromTrajectory(
 		"Convert the collected verified investigation/work notes, in-domain tool execution trajectory (files read, grep matches, test commands and pass/fail/skip summaries), and deterministic verification facts into ONE clean, " +
 		"complete raw JSON object (NO markdown fences, NO prose outside JSON) with fields: " +
 		"status (OK or PARTIAL), summary, findings (array of {path, lines, symbol, claim, verified}), " +
-		"recommendations, gaps, and optional metrics, decisions, changes, or test_results if supported by the notes. " +
+		"recommendations, gaps, and optional negative_claim_checks (array of {claim, searched_scope, keywords, confirmed_absent}), metrics, decisions, changes, or test_results if supported by the notes. " +
 		"If the tool trajectory and deterministic context confirm that all requested edits were harvested and tests passed with exit code 0, 0 failures, and 0 skips, report status OK with exact verified test counts rather than PARTIAL. " +
-		"NEVER fabricate files, line numbers, symbols, contacts, or test results not present in the notes or deterministic context. " +
+		"NEVER fabricate files, line numbers, symbols, contacts, or test results not present in the notes or deterministic context, and NEVER assert that a feature, script, or config does not exist in the repository unless the tool trajectory shows a repo-wide search across non-primary and nested directories (otherwise report it as an unverified gap). " +
 		"CRITICAL REDACTION RULES: every path MUST be repo-relative without any leading slash; " +
 		"ZERO fenced code blocks, ZERO raw code statements (const/let/var/func/def/import/package/return/:=/=>), " +
 		"ZERO diff hunks, ZERO verbatim source/document excerpts, ZERO absolute paths, ZERO URLs, ZERO hostnames, " +
@@ -1471,14 +1529,24 @@ func (e *defaultSessionExecutor) synthesizeFromTrajectory(
 }
 
 func (e *defaultSessionExecutor) executeResearchAgent(ctx context.Context, req mcp.SidecarWorkerRequest) (SessionOutput, error) {
-	maxTurns := e.effectiveModeMaxTurns(req.Pool, defaultResearchMaxTurns)
-	targetTurn := max(6, maxTurns-6)
+	maxTurns := e.effectiveModeMaxTurns("research", req.Pool, defaultResearchMaxTurns)
+	targetTurn := max(5, maxTurns-6)
+	softStopTurn := max(targetTurn+1, maxTurns-3)
+	timeoutSec := e.effectiveSessionTimeoutSeconds(req)
+	softStopSec := max(60, timeoutSec*65/100)
 
+	topDirs, topFiles := collectTopLevelLayout(req.TargetPath)
 	promptMap := map[string]any{
 		"mode":            "research",
 		"asset_ref":       req.AssetRef,
 		"task_brief":      req.TaskBrief,
 		"focus_questions": req.FocusQuestions,
+	}
+	if len(topDirs) > 0 {
+		promptMap["top_level_dirs"] = topDirs
+	}
+	if len(topFiles) > 0 {
+		promptMap["top_level_files"] = topFiles
 	}
 	body, err := json.Marshal(promptMap)
 	if err != nil {
@@ -1487,16 +1555,22 @@ func (e *defaultSessionExecutor) executeResearchAgent(ctx context.Context, req m
 	system := fmt.Sprintf(
 		"You are an isolated read-only L2 codebase investigator operating inside a bwrap sandbox mounted read-only at the current working directory. "+
 			"Use Read, Glob, Grep, and LS to inspect actual repository files and verify every claim before answering. "+
-			"EFFICIENCY AND CONVERGENCE BUDGET (CRITICAL): You have a hard cap of %d turns. Aim to complete all reads and greps in 6 to %d turns and emit your final JSON BEFORE turn %d. "+
-			"Batch multiple independent Read/Grep/Glob tool calls in parallel in the same turn. Prefer targeted Grep/Glob followed by line-ranged Read instead of repeatedly re-reading large files. Focus strictly on files directly relevant to task_brief and focus_questions (entrypoints, configs, branch conditions, counterexamples, routing docs). "+
-			"As soon as you have verified the main path, key branches, and counterexamples, STOP calling tools and immediately emit your final JSON. "+
+			"EFFICIENCY, SOFT-BUDGET AND ANTI-TIMEOUT DISCIPLINE (CRITICAL): You have a hard cap of %d turns and a %ds wall-clock timeout. "+
+			"Target 5 to %d turns and emit your final JSON BEFORE turn %d and well before %ds elapsed so you NEVER hit the hard timeout empty-handed. "+
+			"Turn 1: use top_level_dirs and top_level_files from the request directly (skip blind root LS) and issue ONE parallel batch of targeted Glob and Grep calls covering both primary source directories and non-primary operational, config, and script directories. "+
+			"Subsequent turns: batch multiple independent line-ranged Read and Grep calls in parallel; never re-read the same file or dump large files whole. "+
+			"If task_brief already summarizes verified paths or modules from an earlier call, DO NOT re-explore them from scratch—go straight to the unverified deltas, branches, or counterexamples. "+
+			"Soft-stop rule: as soon as you have verified the main paths, key branches, counterexamples, and any required negative-claim sweeps—OR once approaching turn %d or %ds elapsed—STOP calling tools immediately and emit your complete structured JSON report. "+
+			"NEGATIVE-CLAIM VERIFICATION RULE (MANDATORY): Before asserting ANY negative conclusion that a feature, script, runner, scheduled job, workflow, config, check, or guard does not exist in this repository (or exists only externally), you MUST run at least one repo-wide Glob AND repo-wide Grep sweep across the ENTIRE repository tree—explicitly covering non-primary, operational, deployment, automation, CI, and nested subdirectories (such as scripts, ops, deploy, ci, .github, .codebase, stability, config, systemd, plus nested scripts, deploy, and systemd subdirectories, and shell, service, timer, and YAML pipeline files). "+
+			"NEVER declare something absent after inspecting only the primary source directory or a single top-level folder. "+
+			"Whenever your report includes any negative claim, record the verified search scope in negative_claim_checks (array of {claim, searched_scope, keywords, confirmed_absent}) or gaps, naming the repo-relative directories and keywords searched (using plain comma-separated names, never leading slashes or slash-joined prose words). "+
 			"Check exact line numbers, symbol/config-key names, and clearly separate verified facts from unverified gaps; never fabricate unseen code or contacts. "+
 			"Your final response MUST be ONLY one valid JSON object (no markdown fences) with fields: "+
-			"status (OK or PARTIAL), summary, findings (array of {path, lines, symbol, claim, verified}), recommendations, gaps. "+
+			"status (OK or PARTIAL), summary, findings (array of {path, lines, symbol, claim, verified}), recommendations, gaps, and optional negative_claim_checks (required whenever claiming something is absent from the repo). "+
 			"CRITICAL REDACTION RULES: every path MUST be repo-relative without any leading slash; "+
 			"ZERO fenced code blocks, ZERO verbatim source code statements (no const/let/var/func/def/import/package/return/:=/=>), ZERO raw diffs, ZERO absolute paths, ZERO URLs, ZERO hostnames, ZERO IPv4, ZERO emails, ZERO credentials. "+
 			"Avoid slash-joined prose words (use '、' or spaces instead of '/') and write route prefixes without leading slashes (e.g. '@fs route' instead of '/@fs/'), keeping '/' ONLY inside clean repo-relative file paths.",
-		maxTurns, targetTurn, targetTurn,
+		maxTurns, timeoutSec, targetTurn, softStopTurn, softStopSec, softStopTurn, softStopSec,
 	)
 	resp, err := e.llm.Complete(ctx, llm.CompletionRequest{
 		Pool:         req.Pool,
@@ -1545,7 +1619,7 @@ func (e *defaultSessionExecutor) runDocAgentInWorkspace(
 	minCards int,
 	roMounts []llm.AgentMount,
 ) (llm.CompletionResponse, map[string]any, error) {
-	maxTurns := e.effectiveModeMaxTurns(req.Pool, defaultDocMaxTurns)
+	maxTurns := e.effectiveModeMaxTurns("doc", req.Pool, defaultDocMaxTurns)
 	secSummaryJSON, _ := json.Marshal(secSummary)
 	editableJSON, _ := json.Marshal(editableFiles)
 	fixturesJSON, _ := json.Marshal(fixtureNames)
@@ -1613,7 +1687,7 @@ func (e *defaultSessionExecutor) runCodeAgentInCopy(ctx context.Context, req mcp
 	if e.llm == nil {
 		return llm.CompletionResponse{}, nil, errors.New("INNER_LLM_UNCONFIGURED")
 	}
-	maxTurns := e.effectiveModeMaxTurns(req.Pool, defaultCodeMaxTurns)
+	maxTurns := e.effectiveModeMaxTurns("code", req.Pool, defaultCodeMaxTurns)
 	targetTurn := max(12, maxTurns-6)
 
 	promptMap := map[string]any{
