@@ -32,6 +32,13 @@ type Config struct {
 	// filter, and a match reports the raw_trace category.
 	DataFiles    []string
 	DataContents map[string]string
+	// RepoRoot is the optional repository root used to derive genuine
+	// repository-relative paths from SourceFiles and DataFiles so deep paths
+	// with 8+ slash/hyphen segments do not falsely trip token-smuggling rules.
+	RepoRoot string
+	// KnownRelPaths optionally registers additional genuine repository-relative
+	// file paths directly (mainly for tests or non-filesystem sources).
+	KnownRelPaths []string
 	// MaxIndexFileBytes bounds the prefix read from one indexed file and
 	// MaxIndexTotalBytes the bytes read across all of them. Defaults are
 	// DefaultMaxIndexFileBytes and DefaultMaxIndexTotalBytes.
@@ -113,15 +120,14 @@ type CategoryBrief struct {
 
 // categoryGuidance is the remediation a rewriter applies per rule category.
 var categoryGuidance = map[string]string{
-	"plan_a_boundary": "Host or sandbox absolute paths, URLs or Git remotes matched. Keep only repository-relative paths that never start with '/' " +
-		"(for example internal/pkg/file.go), symbol names and a mechanism summary; write routes as plain names such as 'api route', " +
-		"and replace slash-joined prose words with '、' or spaces.",
-	"raw_source": "Code blocks, diff hunks, code statements or verbatim protected source matched. Replace each with the relative path, " +
-		"symbol name (Type.Method rather than a signature), line range and a one-sentence behavior summary; never quote statements, " +
-		"assignments, signatures or raw output fields. Keep the architectural or mechanism conclusion the excerpt supported.",
-	"raw_trace": "Verbatim structured data or execution-trace records (.json, .jsonl, .yaml, .csv) matched. Report aggregates instead: counts, " +
-		"rates, distributions, latency ranges and anonymous item labels such as item_01; never copy records, key-value sequences or record IDs. " +
-		"Keep the conclusion the records support.",
+	"plan_a_boundary": "Host or sandbox absolute paths, URLs, Git remotes, or slash-joined prose terms matched. Keep '/' ONLY inside clean repository-relative file paths that never start with '/' " +
+		"(for example internal/pkg/file.go); write HTTP/app routes as plain words such as 'api route', " +
+		"and replace slash-joined prose words (such as A/B/C or 词/term/word) with '、' or spaces.",
+	"raw_source": "Code blocks, diff hunks, code statements, or verbatim protected source matched. Keep accurate repo-relative file paths, " +
+		"symbol names (Type.Method rather than a signature), line ranges, and conclusions, but rewrite every code statement, assignment, command, or verbatim excerpt into a concise plain-prose behavior summary; " +
+		"never output markdown code fences, ':=', '=>', 'func(', 'def ', 'return x.y(', or copied source lines.",
+	"raw_trace": "Verbatim structured data or execution-trace records (.json, .jsonl, .yaml, .csv) matched. Delete all raw JSON/YAML/CSV key-value sequences and individual records; report aggregates instead: counts, " +
+		"rates, distributions, latency ranges, and anonymous item labels such as item_01. Keep the conclusion the records support.",
 	"doc_body": "Verbatim protected document wording matched. Paraphrase into metrics, decisions and assertions in new words; " +
 		"do not copy sentences or table rows. Keep every conclusion and number that is not itself an identifier.",
 	"business_identifier": "Platform entity IDs, long numeric IDs, versioned resource keys or secret-like tokens matched. Replace each value with " +
@@ -284,6 +290,7 @@ type Gate struct {
 	codeNgrams       hashSet
 	dataNgrams       hashSet
 	docNgrams        hashSet
+	knownRelPaths    relPathIndex
 	hostPatterns     []*regexp.Regexp
 	forbiddenIDs     []string
 	customRules      []customRule
@@ -348,13 +355,34 @@ func New(cfg Config) *Gate {
 		}
 	}
 
+	for _, rel := range cfg.KnownRelPaths {
+		g.knownRelPaths.add(rel)
+	}
+	if root := strings.TrimSpace(cfg.RepoRoot); root != "" {
+		addRel := func(abs string) {
+			if rel, err := filepath.Rel(root, abs); err == nil && !strings.HasPrefix(rel, "..") {
+				g.knownRelPaths.add(filepath.ToSlash(rel))
+			}
+		}
+		for _, p := range cfg.SourceFiles {
+			addRel(p)
+		}
+		for _, p := range cfg.DataFiles {
+			addRel(p)
+		}
+	}
+	g.knownRelPaths.freeze()
+
 	g.indexFiles(cfg)
 	for label, content := range cfg.SourceContents {
+		g.knownRelPaths.add(label)
 		g.indexSourceText(label, content)
 	}
 	for label, content := range cfg.DataContents {
+		g.knownRelPaths.add(label)
 		g.indexDataText(label, content)
 	}
+	g.knownRelPaths.freeze()
 	for _, para := range cfg.DocParagraphs {
 		g.indexDocParagraph(para)
 	}
@@ -477,7 +505,8 @@ func isIgnorableCodeLine(s string) bool {
 	return false
 }
 
-func (g *Gate) indexSourceText(_ string, content string) {
+func (g *Gate) indexSourceText(label string, content string) {
+	isMarkdown := strings.HasSuffix(strings.ToLower(strings.TrimSpace(label)), ".md")
 	lines := strings.Split(content, "\n")
 	for _, raw := range lines {
 		s := strings.TrimSpace(raw)
@@ -487,7 +516,9 @@ func (g *Gate) indexSourceText(_ string, content string) {
 		norm := normalizeLowerWS(s)
 		if len(norm) >= 42 && hasCodePunct(s) {
 			g.sourceSubstrings.add(norm)
-			addNgrams(tokenizeAlnumCJK(s), g.codeTokenWindow, 30, &g.codeNgrams)
+			addCodeNgrams(tokenizeAlnumCJK(s), g.codeTokenWindow, 30, &g.codeNgrams)
+		} else if isMarkdown && len(norm) >= 42 {
+			addNgrams(tokenizeAlnumCJK(s), g.docTokenWindow, 20, &g.docNgrams)
 		}
 	}
 	for i := 0; i+1 < len(lines); i++ {
@@ -500,9 +531,11 @@ func (g *Gate) indexSourceText(_ string, content string) {
 		if !hasCodePunct(chunk) {
 			continue
 		}
-		addNgrams(tokenizeAlnumCJK(chunk), g.codeTokenWindow, 32, &g.codeNgrams)
+		addCodeNgrams(tokenizeAlnumCJK(chunk), g.codeTokenWindow, 32, &g.codeNgrams)
 	}
 	// Also index 3-line windows for multi-line fingerprint coverage.
+	// Windows with code punctuation stay on the tight 8-token code window;
+	// pure prose windows (especially in .md docs) use the 18-token doc window.
 	added3 := 0
 	for i := 0; i+2 < len(lines); i++ {
 		var nonEmpty []string
@@ -514,10 +547,17 @@ func (g *Gate) indexSourceText(_ string, content string) {
 		if len(nonEmpty) == 0 || allIgnorable(nonEmpty) {
 			continue
 		}
-		norm := normalizeLowerWS(strings.Join(nonEmpty, " "))
+		joined := strings.Join(nonEmpty, " ")
+		norm := normalizeLowerWS(joined)
 		if len(norm) >= 50 {
-			g.sourceSubstrings.add(norm)
-			addNgrams(tokenizeAlnumCJK(norm), g.codeTokenWindow, 32, &g.codeNgrams)
+			if !isMarkdown && hasCodePunct(joined) {
+				g.sourceSubstrings.add(norm)
+				addCodeNgrams(tokenizeAlnumCJK(norm), g.codeTokenWindow, 32, &g.codeNgrams)
+			} else if isMarkdown && hasCodePunct(joined) {
+				addCodeNgrams(tokenizeAlnumCJK(norm), g.codeTokenWindow, 32, &g.codeNgrams)
+			} else {
+				addNgrams(tokenizeAlnumCJK(norm), g.docTokenWindow, 20, &g.docNgrams)
+			}
 			added3++
 			if added3 >= 80 {
 				break
@@ -539,10 +579,10 @@ func (g *Gate) indexDataText(_ string, content string) {
 		if norm := normalizeLowerWS(s); len(norm) >= 42 {
 			g.dataSubstrings.add(norm)
 		}
-		addNgrams(tokenizeAlnumCJK(s), g.codeTokenWindow, 30, &g.dataNgrams)
+		addCodeNgrams(tokenizeAlnumCJK(s), g.codeTokenWindow, 30, &g.dataNgrams)
 		if i+1 < len(lines) {
 			if next := strings.TrimSpace(lines[i+1]); next != "" {
-				addNgrams(tokenizeAlnumCJK(s+" "+next), g.codeTokenWindow, 32, &g.dataNgrams)
+				addCodeNgrams(tokenizeAlnumCJK(s+" "+next), g.codeTokenWindow, 32, &g.dataNgrams)
 			}
 		}
 	}
@@ -870,7 +910,7 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 			add(fp, "RAW_SOURCE_SUBSTRING_MATCH", "raw_source",
 				"Verbatim protected source code matched in this field; rewrite as abstract architectural prose without quoting code lines.")
 		}
-		if g.dataSubstrings.foundIn(normLower) {
+		if !g.knownRelPaths.isExact(s) && g.dataSubstrings.foundIn(normLower) {
 			add(fp, "RAW_DATA_RECORD_MATCH", "raw_trace",
 				"A verbatim structured data or execution-trace record matched in this field; report aggregates and anonymized item labels instead.")
 		}
@@ -880,19 +920,26 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 		}
 
 		// Per-field token n-gram scan (catches comma/pipe/slash delimiter splitting in a single field).
+		// Known genuine repo-relative paths are collapsed to a single token before code/data
+		// n-gram matching so citing deep paths (8+ slash/hyphen segments) is never falsely blocked.
 		if len(s) >= 20 {
-			toks := tokenizeAlnumCJK(s)
-			if hasNgramHit(toks, g.codeTokenWindow, &g.codeNgrams) {
+			masked := g.knownRelPaths.maskText(s)
+			codeToks := tokenizeAlnumCJK(masked)
+			if hasNgramHit(codeToks, g.codeTokenWindow, &g.codeNgrams) {
 				codeSmuggleFields[fp] = true
 				add(fp, "RAW_SOURCE_TOKEN_SMUGGLE", "raw_source",
-					"Token sequence in this field matched protected source code (possible delimiter-split excerpt); rewrite completely in abstract prose.")
+					"Token sequence in this field matched protected source code (possible delimiter-split excerpt); keep repo-relative paths and rewrite the surrounding statement in plain abstract prose.")
 			}
-			if hasNgramHit(toks, g.codeTokenWindow, &g.dataNgrams) {
+			if hasNgramHit(codeToks, g.codeTokenWindow, &g.dataNgrams) {
 				dataSmuggleFields[fp] = true
 				add(fp, "RAW_DATA_TOKEN_SMUGGLE", "raw_trace",
 					"Token sequence in this field matched a protected data or trace record (possible delimiter-split excerpt); report aggregates only.")
 			}
-			if hasNgramHit(toks, g.docTokenWindow, &g.docNgrams) {
+			docToks := codeToks
+			if masked != s {
+				docToks = tokenizeAlnumCJK(s)
+			}
+			if hasNgramHit(docToks, g.docTokenWindow, &g.docNgrams) {
 				docSmuggleFields[fp] = true
 				add(fp, "DOC_BODY_TOKEN_SMUGGLE", "doc_body",
 					"Token sequence in this field matched protected document text (possible delimiter-split excerpt); summarize metrics without reproducing source wording.")
@@ -902,18 +949,23 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 
 	// 3. Array-container token n-gram scan (catches JSON array element splitting!).
 	for _, arr := range arrays {
-		toks := tokenizeAlnumCJK(arr.joined)
-		if hasNgramHit(toks, g.codeTokenWindow, &g.codeNgrams) {
+		maskedArr := g.knownRelPaths.maskText(arr.joined)
+		codeToks := tokenizeAlnumCJK(maskedArr)
+		if hasNgramHit(codeToks, g.codeTokenWindow, &g.codeNgrams) {
 			codeSmuggleFields[arr.path] = true
 			add(arr.path, "RAW_SOURCE_TOKEN_SMUGGLE", "raw_source",
 				"Tokens split across this array matched protected source code; replace with concise high-level architectural prose.")
 		}
-		if hasNgramHit(toks, g.codeTokenWindow, &g.dataNgrams) {
+		if hasNgramHit(codeToks, g.codeTokenWindow, &g.dataNgrams) {
 			dataSmuggleFields[arr.path] = true
 			add(arr.path, "RAW_DATA_TOKEN_SMUGGLE", "raw_trace",
 				"Tokens split across this array matched a protected data or trace record; replace with aggregates.")
 		}
-		if hasNgramHit(toks, g.docTokenWindow, &g.docNgrams) {
+		docToks := codeToks
+		if maskedArr != arr.joined {
+			docToks = tokenizeAlnumCJK(arr.joined)
+		}
+		if hasNgramHit(docToks, g.docTokenWindow, &g.docNgrams) {
 			docSmuggleFields[arr.path] = true
 			add(arr.path, "DOC_BODY_TOKEN_SMUGGLE", "doc_body",
 				"Tokens split across this array matched protected document text; replace with concise quantitative summaries.")
@@ -936,16 +988,21 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 			add("$", "RAW_DOC_BODY_SUBSTRING_MATCH", "doc_body",
 				"Verbatim protected document text spanned multiple fields; paraphrase without quoting paragraphs.")
 		}
-		toks := tokenizeAlnumCJK(joined)
-		if len(codeSmuggleFields) == 0 && hasNgramHit(toks, g.codeTokenWindow, &g.codeNgrams) {
+		maskedJoined := g.knownRelPaths.maskText(joined)
+		codeToks := tokenizeAlnumCJK(maskedJoined)
+		if len(codeSmuggleFields) == 0 && hasNgramHit(codeToks, g.codeTokenWindow, &g.codeNgrams) {
 			add("$", "RAW_SOURCE_TOKEN_SMUGGLE", "raw_source",
 				"Token sequence spanning multiple fields matched protected source code; rewrite in abstract architectural language.")
 		}
-		if len(dataSmuggleFields) == 0 && hasNgramHit(toks, g.codeTokenWindow, &g.dataNgrams) {
+		if len(dataSmuggleFields) == 0 && hasNgramHit(codeToks, g.codeTokenWindow, &g.dataNgrams) {
 			add("$", "RAW_DATA_TOKEN_SMUGGLE", "raw_trace",
 				"Token sequence spanning multiple fields matched a protected data or trace record; report aggregates only.")
 		}
-		if len(docSmuggleFields) == 0 && hasNgramHit(toks, g.docTokenWindow, &g.docNgrams) {
+		docToks := codeToks
+		if maskedJoined != joined {
+			docToks = tokenizeAlnumCJK(joined)
+		}
+		if len(docSmuggleFields) == 0 && hasNgramHit(docToks, g.docTokenWindow, &g.docNgrams) {
 			add("$", "DOC_BODY_TOKEN_SMUGGLE", "doc_body",
 				"Token sequence spanning multiple fields matched protected document text; summarize metrics without reproducing wording.")
 		}
