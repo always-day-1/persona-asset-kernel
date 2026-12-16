@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	defaultResearchMaxTurns = 20
+	defaultResearchMaxTurns = 16
 	defaultDocMaxTurns      = 18
 	defaultCodeMaxTurns     = 36
 	maxSynthesisNoteRunes   = 28000
@@ -246,6 +246,9 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp
 		}
 		if out.TimedOut {
 			deterministicMeta["timed_out"] = true
+			if out.Agent != nil && out.Agent.StopReason != "" {
+				deterministicMeta["stop_reason"] = out.Agent.StopReason
+			}
 		}
 	case "doc":
 		if w.docs == nil {
@@ -375,7 +378,13 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp
 			}
 			if timedOut {
 				deterministicMeta["timed_out"] = true
+				if out.Agent != nil && out.Agent.StopReason != "" {
+					deterministicMeta["stop_reason"] = out.Agent.StopReason
+				}
 			}
+			workerStatus, _ := parsedPayload["status"].(string)
+			deterministicMeta["closure_ready"] = strings.EqualFold(strings.TrimSpace(workerStatus), "OK") &&
+				codeClosureReady(harvestRes, resp.AgentTestRuns, synthesized, timedOut)
 		} else {
 			out, err = w.executor.Execute(ctx, req, nil)
 			if err != nil {
@@ -599,6 +608,21 @@ func addCodeReceipt(meta map[string]any, harvest repokernel.HarvestScopeResult, 
 	}
 }
 
+// codeClosureReady reports, from machine evidence only, that a code session
+// needs no separate verification-closure call: it finished on its own (not
+// synthesized, not timed out), delivered a non-empty change set, and its
+// authoritative test receipt passed with parsed counts, zero failures and no
+// later file edit. The caller also requires the worker's own status=OK. It
+// proves verification closure only, never requirement completeness: L1 still
+// owns the judgement on unmet deliverables.
+func codeClosureReady(harvest repokernel.HarvestScopeResult, runs []llm.TestRunSummary, synthesized, timedOut bool) bool {
+	if synthesized || timedOut || len(harvest.ModifiedFiles) == 0 || len(runs) == 0 {
+		return false
+	}
+	auth := selectAuthoritativeTestRun(runs)
+	return auth.Status == "passed" && !auth.Stale && auth.CountUnit != "" && auth.Failed == 0 && auth.Passed > 0
+}
+
 // sanitizeReceipt replaces receipt strings the outbound gate refuses, such as
 // a file name holding a long raw identifier. Rewrites cannot change
 // deterministic receipts, so a refused leaf would otherwise always fail closed.
@@ -675,6 +699,9 @@ func buildDocGateMeta(commitRes dockernel.WorkspaceCommitResult, out SessionOutp
 	}
 	if out.TimedOut {
 		meta["timed_out"] = true
+		if out.Agent != nil && out.Agent.StopReason != "" {
+			meta["stop_reason"] = out.Agent.StopReason
+		}
 	}
 	return meta
 }
@@ -1407,6 +1434,19 @@ func (e *defaultSessionExecutor) sessionTimeout(req mcp.SidecarWorkerRequest) in
 	return e.cfg.SidecarSessionTimeout(req.Mode, pool)
 }
 
+// sessionCap returns the configured per-mode idle safety cap, or 0 to keep the
+// pool's agent_max_session_seconds.
+func (e *defaultSessionExecutor) sessionCap(req mcp.SidecarWorkerRequest) int {
+	if e.cfg == nil {
+		return 0
+	}
+	pool := strings.TrimSpace(req.Pool)
+	if pool == "" {
+		pool = e.cfg.InnerLLM.DefaultPool
+	}
+	return e.cfg.SidecarMaxSessionSeconds(req.Mode, pool)
+}
+
 // effectiveSessionTimeoutSeconds resolves the wall-clock limit actually
 // enforced for this session so prompts can state a realistic soft-stop budget.
 func (e *defaultSessionExecutor) effectiveSessionTimeoutSeconds(req mcp.SidecarWorkerRequest) int {
@@ -1423,6 +1463,78 @@ func (e *defaultSessionExecutor) effectiveSessionTimeoutSeconds(req mcp.SidecarW
 		}
 	}
 	return 480
+}
+
+// largeBuildUnits lists the build units of repo, largest tier first, when at
+// least one of them is large; otherwise it returns nil and the code prompt is
+// unchanged. changeUnit is the unit owning allowed_paths when they resolve to
+// a single large unit.
+func largeBuildUnits(repo string, allowed []string) (units []map[string]any, changeUnit map[string]any) {
+	scale := repokernel.CachedScale(repo)
+	if len(scale.Units) == 0 || scale.Units[0].Tier != repokernel.ScaleLarge {
+		return nil, nil
+	}
+	for _, unit := range scale.Units {
+		if len(units) == 24 {
+			break
+		}
+		units = append(units, map[string]any{"dir": unit.Dir, "tier": unit.Tier})
+	}
+	owner := ""
+	for _, path := range allowed {
+		unit, ok := scale.UnitFor(path)
+		if !ok || unit.Tier != repokernel.ScaleLarge || (owner != "" && owner != unit.Dir) {
+			return units, nil
+		}
+		owner = unit.Dir
+	}
+	if owner != "" {
+		changeUnit = map[string]any{"dir": owner, "tier": repokernel.ScaleLarge}
+	}
+	return units, changeUnit
+}
+
+// sessionPrompt holds the time-limit fragments of a worker system prompt.
+type sessionPrompt struct {
+	limits, before, approach string
+}
+
+// sessionBudget words the session limits for a worker prompt. A wall-clock
+// pool keeps the fixed timeout and a soft stop at softPct of it (at least
+// minSoft seconds). An idle-mode pool has no wall clock the model could
+// pace against, so the prompt names the idle and safety limits and paces by
+// turns only.
+func (e *defaultSessionExecutor) sessionBudget(req mcp.SidecarWorkerRequest, softPct, minSoft int) sessionPrompt {
+	pool, ok := e.agentPool(req)
+	if ok && !pool.WallClockAgentTimeout() {
+		capSec := e.sessionCap(req)
+		if capSec <= 0 {
+			capSec = pool.AgentSessionCap()
+		}
+		return sessionPrompt{
+			limits: fmt.Sprintf(" (the kernel also ends a session that shows no progress for %ds, and any session at its %ds safety limit)",
+				pool.AgentIdleTimeout(), capSec),
+		}
+	}
+	timeoutSec := e.effectiveSessionTimeoutSeconds(req)
+	softStopSec := max(minSoft, timeoutSec*softPct/100)
+	return sessionPrompt{
+		limits:   fmt.Sprintf(" and a %ds wall-clock timeout", timeoutSec),
+		before:   fmt.Sprintf(" and well before %ds elapsed", softStopSec),
+		approach: fmt.Sprintf(" or %ds elapsed", softStopSec),
+	}
+}
+
+func (e *defaultSessionExecutor) agentPool(req mcp.SidecarWorkerRequest) (config.LLMPoolConfig, bool) {
+	if e.cfg == nil {
+		return config.LLMPoolConfig{}, false
+	}
+	name := strings.TrimSpace(req.Pool)
+	if name == "" {
+		name = e.cfg.InnerLLM.DefaultPool
+	}
+	pool, ok := e.cfg.InnerLLM.Pools[name]
+	return pool, ok
 }
 
 // collectTopLevelLayout lists immediate directories and regular files under
@@ -1576,8 +1688,7 @@ func (e *defaultSessionExecutor) executeResearchAgent(ctx context.Context, req m
 	maxTurns := e.effectiveModeMaxTurns("research", req.Pool, defaultResearchMaxTurns)
 	targetTurn := max(5, maxTurns-6)
 	softStopTurn := max(targetTurn+1, maxTurns-3)
-	timeoutSec := e.effectiveSessionTimeoutSeconds(req)
-	softStopSec := max(60, timeoutSec*62/100)
+	budget := e.sessionBudget(req, 62, 60)
 
 	topDirs, topFiles := collectTopLevelLayout(req.TargetPath)
 	promptMap := map[string]any{
@@ -1599,13 +1710,13 @@ func (e *defaultSessionExecutor) executeResearchAgent(ctx context.Context, req m
 	system := fmt.Sprintf(
 		"You are an isolated read-only L2 codebase investigator operating inside a bwrap sandbox mounted read-only at the current working directory. "+
 			"Use Read, Glob, Grep, and LS to inspect actual repository files and verify every claim before answering. "+
-			"EFFICIENCY, PARALLEL BATCHING AND SOFT-BUDGET DISCIPLINE (CRITICAL): You have a hard cap of %d turns and a %ds wall-clock timeout. "+
-			"Target 5 to %d turns and emit your final JSON BEFORE turn %d and well before %ds elapsed so you NEVER hit error_max_turns or timeout empty-handed. "+
+			"EFFICIENCY, PARALLEL BATCHING AND SOFT-BUDGET DISCIPLINE (CRITICAL): You have a hard cap of %d turns%s. "+
+			"Target 5 to %d turns and emit your final JSON BEFORE turn %d%s so you NEVER hit error_max_turns or timeout empty-handed. "+
 			"NEVER waste turns calling only 1 Read/Grep/Glob per turn when multiple searches or file reads are independent—always batch 3 to 8 parallel tool calls per turn. "+
 			"Turn 1: use top_level_dirs and top_level_files from the request directly (skip blind root LS) and issue ONE parallel batch of targeted Glob and Grep calls covering both primary source directories and non-primary operational, config, and script directories. "+
 			"Subsequent turns: batch multiple independent line-ranged Read and Grep calls in parallel; never re-read the same file or dump large files whole. "+
 			"If task_brief already summarizes verified paths or modules from an earlier call, DO NOT re-explore them from scratch—go straight to the unverified deltas, branches, or counterexamples. "+
-			"Soft-stop rule: as soon as you have verified the main paths, key branches, counterexamples, and any required negative-claim sweeps—OR once approaching turn %d or %ds elapsed, or upon receiving any <budget-notice> final-turn warning—STOP calling tools immediately and emit ONLY your complete structured JSON report. "+
+			"Soft-stop rule: as soon as you have verified the main paths, key branches, counterexamples, and any required negative-claim sweeps—OR once approaching turn %d%s, or upon receiving any <budget-notice> final-turn warning—STOP calling tools immediately and emit ONLY your complete structured JSON report. "+
 			"NEGATIVE-CLAIM VERIFICATION RULE (MANDATORY): Before asserting ANY negative conclusion that a feature, script, runner, scheduled job, workflow, config, check, or guard does not exist in this repository (or exists only externally), you MUST run at least one repo-wide Glob AND repo-wide Grep sweep across the ENTIRE repository tree—explicitly covering non-primary, operational, deployment, automation, CI, and nested subdirectories (such as scripts, ops, deploy, ci, .github, .codebase, stability, config, systemd, plus nested scripts, deploy, and systemd subdirectories, and shell, service, timer, and YAML pipeline files). "+
 			"NEVER declare something absent after inspecting only the primary source directory or a single top-level folder. "+
 			"Whenever your report includes any negative claim, record the verified search scope in negative_claim_checks (array of {claim, searched_scope, keywords, confirmed_absent}) or gaps, naming the repo-relative directories and keywords searched (using plain comma-separated names, never leading slashes or slash-joined prose words). "+
@@ -1616,7 +1727,7 @@ func (e *defaultSessionExecutor) executeResearchAgent(ctx context.Context, req m
 			"STRICT FINAL JSON CONTRACT: Your final response MUST begin with '{' and end with '}' as ONLY one valid JSON object (ZERO markdown fences, ZERO prose before or after JSON) with fields: "+
 			"status (OK or PARTIAL), summary, findings (array of {path, lines, symbol, claim, verified}), recommendations, gaps, and optional negative_claim_checks (required whenever claiming something is absent from the repo). "+
 			"%s",
-		maxTurns, timeoutSec, targetTurn, softStopTurn, softStopSec, softStopTurn, softStopSec, l2OutboundRedactionGuidance,
+		maxTurns, budget.limits, targetTurn, softStopTurn, budget.before, softStopTurn, budget.approach, l2OutboundRedactionGuidance,
 	)
 	resp, err := e.llm.Complete(ctx, llm.CompletionRequest{
 		Pool:         req.Pool,
@@ -1629,6 +1740,7 @@ func (e *defaultSessionExecutor) executeResearchAgent(ctx context.Context, req m
 			ReadOnly:              true,
 			MaxTurns:              maxTurns,
 			SessionTimeoutSeconds: e.sessionTimeout(req),
+			SessionCapSeconds:     e.sessionCap(req),
 		},
 	})
 	if isPolicyDenied(err) {
@@ -1717,6 +1829,7 @@ func (e *defaultSessionExecutor) runDocAgentInWorkspace(
 			ReadOnly:              false,
 			MaxTurns:              maxTurns,
 			SessionTimeoutSeconds: e.sessionTimeout(req),
+			SessionCapSeconds:     e.sessionCap(req),
 			ExtraMounts:           roMounts,
 		},
 	})
@@ -1737,8 +1850,7 @@ func (e *defaultSessionExecutor) runCodeAgentInCopy(ctx context.Context, req mcp
 	maxTurns := e.effectiveModeMaxTurns("code", req.Pool, defaultCodeMaxTurns)
 	targetTurn := max(12, maxTurns-8)
 	softStopTurn := max(targetTurn+1, maxTurns-4)
-	timeoutSec := e.effectiveSessionTimeoutSeconds(req)
-	softStopSec := max(90, timeoutSec*65/100)
+	budget := e.sessionBudget(req, 65, 90)
 
 	topDirs, topFiles := collectTopLevelLayout(workCopy)
 	promptMap := map[string]any{
@@ -1756,6 +1868,14 @@ func (e *defaultSessionExecutor) runCodeAgentInCopy(ctx context.Context, req mcp
 	if len(topFiles) > 0 {
 		promptMap["top_level_files"] = topFiles
 	}
+	largeUnitNote := ""
+	if units, changeUnit := largeBuildUnits(req.TargetPath, req.AllowedPaths); len(units) > 0 {
+		promptMap["build_units"] = units
+		if changeUnit != nil {
+			promptMap["change_build_unit"] = changeUnit
+		}
+		largeUnitNote = "LARGE BUILD UNIT EXCEPTION: if the files you change sit in a build unit whose tier is large in build_units (see change_build_unit when present), its dependency graph makes module-wide builds and suites take many minutes: skip module-wide and repository-wide builds and suites, vet, build and test only the changed packages (for example `go test -v ./<changed-pkg>/`), and list the skipped wider suites in gaps. "
+	}
 	body, err := json.Marshal(promptMap)
 	if err != nil {
 		return llm.CompletionResponse{}, nil, err
@@ -1772,21 +1892,21 @@ func (e *defaultSessionExecutor) runCodeAgentInCopy(ctx context.Context, req mcp
 	system := fmt.Sprintf(
 		"You are an isolated L2 software engineering worker operating inside a bwrap sandbox on an isolated working copy at the current working directory. "+
 			"Implement the requested changes strictly within allowed_paths (if specified). NEVER run npm install or create dependency directories (such as node_modules); out-of-scope edits and dependency byproducts are automatically stripped.%s "+
-			"EFFICIENCY, PARALLEL BATCHING AND SOFT-BUDGET DISCIPLINE (CRITICAL): Hard cap %d turns and %ds wall-clock timeout; target 10 to %d turns and emit your final JSON BEFORE turn %d and well before %ds elapsed so you NEVER hit error_max_turns or timeout with unverified edits. "+
+			"EFFICIENCY, PARALLEL BATCHING AND SOFT-BUDGET DISCIPLINE (CRITICAL): Hard cap %d turns%s; target 10 to %d turns and emit your final JSON BEFORE turn %d%s so you NEVER hit error_max_turns or timeout with unverified edits. "+
 			"NEVER waste turns reading files one-by-one—batch 3 to 8 independent Read/Grep/Glob calls per turn. "+
 			"FOUR-PHASE ENGINEERING WORKFLOW (MANDATORY): "+
 			"(1) Discover first (Turns 1-3): use top_level_dirs and top_level_files directly (skip blind root LS) to inspect build/test manifests (go.mod, Cargo.toml, package.json, Makefile), target implementation files, existing test files/conventions, and exact type or component prop definitions in parallel—never guess external or UI component props without checking repo types/usages first. "+
 			"(2) Minimal, complete edits: apply clean minimal fixes strictly inside allowed_paths covering EVERY requested edge condition, error/fallback branch, and caller entry point, with zero out-of-scope churn. "+
 			"(3) Persistent regression tests and authoritative final test run: add deterministic regression tests matching the repository's existing test layout (when the repo uses dedicated test files, add tests there alongside any inline tests; NEVER substitute ad-hoc inline scripts for real repository or suite tests). "+
-			"Run static checks, builds (such as go vet, tsc, cargo check), and any broad or repository-wide offline suites FIRST (if unrelated sibling packages fail due to sandbox environment limits such as loopback-only networking, note them transparently in gaps). "+
+			"Run static checks, builds (such as go vet, tsc, cargo check), and any broad or repository-wide offline suites FIRST (if unrelated sibling packages fail due to sandbox environment limits such as loopback-only networking, note them transparently in gaps). %s"+
 			"ALWAYS run the targeted verbose test suite covering all modified packages or modules LAST (for example `go test -v -race ./<modified-pkg>/...`, `cargo test --offline -p <crate>`, `node --test <target-tests>`), WITHOUT piping output through `tail`, `head`, `grep -c`, or `wc -l` that strips test-runner summary lines, so the final test command emits exact countable pass/fail/skip receipts with exit code 0. Do NOT edit files after that final green run. "+
 			"(4) Clean closeout before budget wall: delete any scratch probe files you created (such as zz_scratch* or .tmp_* files) and never leave compiled binaries in the working copy. "+
-			"As soon as tests pass with exit code 0, 0 failures, and 0 skips—OR upon approaching turn %d or %ds elapsed or receiving any <budget-notice> final-turn warning—STOP calling tools immediately and emit your final JSON response. "+
+			"As soon as tests pass with exit code 0, 0 failures, and 0 skips—OR upon approaching turn %d%s or receiving any <budget-notice> final-turn warning—STOP calling tools immediately and emit your final JSON response. "+
 			"STRICT FINAL JSON CONTRACT: Your final response MUST begin with '{' and end with '}' as ONLY one valid JSON object (ZERO markdown fences, ZERO prose before or after JSON) with fields: "+
 			"status (OK, PARTIAL, or FAILED), summary, findings (array of {path, lines, symbol, claim, verified}), changes ({modified_files, symbols_changed, behavior_summary}), test_results, recommendations, gaps. "+
 			"test_results counts MUST be copied verbatim from the output of the LAST test command you ran (passed, failed, skipped, exit code), never summed across runs or counted by hand; if any test failed or did not run after your last edit, report status PARTIAL or FAILED honestly with exact observed exit code and counts. "+
 			"%s",
-		browserNote, maxTurns, timeoutSec, targetTurn, softStopTurn, softStopSec, softStopTurn, softStopSec, l2OutboundRedactionGuidance,
+		browserNote, maxTurns, budget.limits, targetTurn, softStopTurn, budget.before, largeUnitNote, softStopTurn, budget.approach, l2OutboundRedactionGuidance,
 	)
 
 	resp, err := e.llm.Complete(ctx, llm.CompletionRequest{
@@ -1800,6 +1920,7 @@ func (e *defaultSessionExecutor) runCodeAgentInCopy(ctx context.Context, req mcp
 			ReadOnly:              false,
 			MaxTurns:              maxTurns,
 			SessionTimeoutSeconds: e.sessionTimeout(req),
+			SessionCapSeconds:     e.sessionCap(req),
 		},
 	})
 	if err != nil {

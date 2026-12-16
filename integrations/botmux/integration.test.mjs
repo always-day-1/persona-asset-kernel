@@ -23,7 +23,7 @@ import {
 } from './index.mjs';
 import register, {
   ALLOWED_L1_TOOLS, ALLOWED_WORKER_MODES, DEFAULT_CALL_TIMEOUT_MS, EXIT_KERNEL_UNAVAILABLE, KernelClient, filterRequest, inspectKernel,
-  extractRegisteredRefs, loadPolicy, preflight, preflightPolicy, preflightRegisteredRefs,
+  callTimeout, extractRegisteredRefs, loadPolicy, preflight, preflightPolicy, preflightRegisteredRefs,
 } from './mcp.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -142,11 +142,12 @@ function startBridge(args) {
 
 const initialize = { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'cli-under-test', version: '1' } } };
 
-test('module exports expose the sorted 2-tool L1 allowlist and a 1200 s default', () => {
+test('module exports expose the sorted 2-tool L1 allowlist and a 2400 s default', () => {
   assert.deepEqual([...ALLOWED_L1_TOOLS], EXPECTED_L1_TOOLS);
   assert.ok(Object.isFrozen(ALLOWED_L1_TOOLS));
   assert.deepEqual([...ALLOWED_WORKER_MODES], ['code', 'doc', 'research']);
-  assert.ok(DEFAULT_CALL_TIMEOUT_MS >= 1_200_000);
+  // Above the kernel's 1800 s session safety limit plus synthesis headroom.
+  assert.equal(DEFAULT_CALL_TIMEOUT_MS, 2_400_000);
   assert.equal(existsSync(join(here, 'launch.mjs')), false);
   const source = readFileSync(join(here, 'index.mjs'), 'utf8');
   for (const banned of ['--unshare-all', '--clearenv', '/home/agent', '--setting-sources', '--new-session']) {
@@ -1041,10 +1042,29 @@ test('bridge preflight catches unregistered asset_ref and invalid mode locally b
   assert.equal(calls.length, 1);
 });
 
-test('v0.3.8 default L1 guidance covers top_level_dirs, parallel dispatch, prior carryover, and negative-claim checks', () => {
+test('v0.3.10 default L1 guidance covers top_level_dirs, build unit scale, parallel dispatch, prior carryover, and negative-claim checks', () => {
   const lower = DEFAULT_L1_PATH_GUIDANCE.toLowerCase();
   assert.match(lower, /top_level_dirs/);
+  assert.match(lower, /scale\.build_units/);
+  assert.match(lower, /`large` build unit gets one short read-only `research` pre-probe/);
   assert.match(lower, /in parallel/);
   assert.match(lower, /already-verified/);
   assert.match(lower, /negative claim/);
+});
+
+test('v0.3.10 default L1 call timeout outlasts the kernel session safety limit', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'botmux-timeout-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const config = loadConfig(writeConfig(dir, { socket: '/run/x/l1.sock', bwrap: '/usr/bin/bwrap' }));
+  // The kernel ends a worker session at most at its 1800 s safety limit;
+  // synthesis and redaction rewrites follow before the call returns.
+  assert.ok(config.callTimeoutMs > 1_800_000 + 300_000);
+  const wrapped = withKernelMcp('codex', ['exec'], { command: '/n', args: ['/b/mcp.mjs'], extension: '/b/mcp.mjs', timeoutMs: config.callTimeoutMs });
+  assert.ok(wrapped.includes('mcp_servers.asset_kernel.tool_timeout_sec=2400'));
+  const saved = process.env.ASSET_KERNEL_L1_CALL_TIMEOUT_MS;
+  t.after(() => { if (saved === undefined) delete process.env.ASSET_KERNEL_L1_CALL_TIMEOUT_MS; else process.env.ASSET_KERNEL_L1_CALL_TIMEOUT_MS = saved; });
+  delete process.env.ASSET_KERNEL_L1_CALL_TIMEOUT_MS;
+  assert.equal(callTimeout(), 2_400_000);
+  process.env.ASSET_KERNEL_L1_CALL_TIMEOUT_MS = '3000000';
+  assert.equal(callTimeout(), 3_000_000);
 });

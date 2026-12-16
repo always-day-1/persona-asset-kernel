@@ -182,10 +182,7 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 		if pool.Mode != "worktree_agent" {
 			return CompletionResponse{}, errors.New("POLICY_DENIED: pool does not run worktree agents")
 		}
-		timeout = time.Duration(pool.AgentTimeoutSeconds) * time.Second
-		if req.Agent.SessionTimeoutSeconds > 0 {
-			timeout = time.Duration(req.Agent.SessionTimeoutSeconds) * time.Second
-		}
+		timeout = agentSessionLimit(pool, req.Agent)
 		if req.Agent.TimeoutSeconds > 0 {
 			capTimeout := time.Duration(req.Agent.TimeoutSeconds) * time.Second
 			if timeout <= 0 || capTimeout < timeout {
@@ -353,6 +350,25 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 	resp.FailedAttempts = failed
 	resp.proofs = proofs
 	return resp, err
+}
+
+// agentSessionLimit returns the deadline of one agent session. In wall mode
+// it is the pool or per-mode wall clock; in idle mode it is the pool or
+// per-mode safety limit, and the idle watchdog in callAgent ends a stalled
+// session earlier.
+func agentSessionLimit(pool config.LLMPoolConfig, spec *AgentSpec) time.Duration {
+	if !pool.WallClockAgentTimeout() {
+		capSec := pool.AgentSessionCap()
+		if spec != nil && spec.SessionCapSeconds > 0 {
+			capSec = spec.SessionCapSeconds
+		}
+		return time.Duration(capSec) * time.Second
+	}
+	timeout := time.Duration(pool.AgentTimeoutSeconds) * time.Second
+	if spec != nil && spec.SessionTimeoutSeconds > 0 {
+		timeout = time.Duration(spec.SessionTimeoutSeconds) * time.Second
+	}
+	return timeout
 }
 
 // CodeThinkingExhausted reports a reasoning model that spent its whole
@@ -547,6 +563,9 @@ func recordLLMTrace(t traceRecord) error {
 	}
 	if run := t.resp.Agent; run != nil {
 		rec["agent_turns"], rec["agent_model_requests"] = run.Turns, run.ModelRequests
+		if run.StopReason != "" {
+			rec["agent_stop_reason"] = run.StopReason
+		}
 	}
 	if t.err != nil {
 		rec["error"] = "INNER_LLM_CALL_FAILED"

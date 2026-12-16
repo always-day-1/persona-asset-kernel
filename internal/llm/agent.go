@@ -72,8 +72,11 @@ type AgentSpec struct {
 	ReadOnly bool
 	MaxTurns int
 	// SessionTimeoutSeconds, when positive, replaces the pool's
-	// agent_timeout_seconds for this session.
+	// agent_timeout_seconds for this session in wall mode.
 	SessionTimeoutSeconds int
+	// SessionCapSeconds, when positive, replaces the pool's
+	// agent_max_session_seconds for this session in idle mode.
+	SessionCapSeconds int
 	// TimeoutSeconds, when positive, caps the session limit.
 	TimeoutSeconds int
 	ExtraMounts    []AgentMount
@@ -85,6 +88,9 @@ type AgentRun struct {
 	Turns         int
 	ModelRequests int
 	Subtype       string
+	// StopReason names why the kernel ended the session early (idle_timeout,
+	// session_cap or deadline); empty when it finished on its own.
+	StopReason string
 }
 
 // agentStream is one session's NDJSON stdout reduced to counters. Completed
@@ -418,6 +424,9 @@ type modelRelay struct {
 	startedAt      time.Time
 	sessionTimeout time.Duration
 	thinking       map[string]any
+	// watch, when set, records every request and response chunk as session
+	// progress for the idle watchdog.
+	watch *activityWatch
 
 	mu              sync.Mutex
 	requests        int
@@ -425,6 +434,160 @@ type modelRelay struct {
 	softNoticedTurn int
 	maxReqDur       time.Duration
 	violations      int
+	usage           TokenUsage
+}
+
+func addTokenUsage(dst *TokenUsage, u TokenUsage) {
+	dst.PromptTokens += u.PromptTokens
+	dst.CompletionTokens += u.CompletionTokens
+	dst.CacheReadTokens += u.CacheReadTokens
+	dst.CacheCreationTokens += u.CacheCreationTokens
+	dst.TotalTokens += u.TotalTokens
+}
+
+// relayUsageTap extracts token counters from forwarded /v1/messages responses
+// (SSE or JSON) without retaining message content. If the agent CLI is killed
+// before emitting its final stream-json result event, the relay's accumulated
+// counters still give an accurate accounting of completed upstream calls.
+type relayUsageTap struct {
+	sse      bool
+	decided  bool
+	lineBuf  []byte
+	lineDrop bool
+	jsonBuf  bytes.Buffer
+	jsonOver bool
+	usage    anthropicUsage
+}
+
+const (
+	relayUsageMaxSSELine = 256 << 10
+	relayUsageMaxJSON    = 4 << 20
+)
+
+func newRelayUsageTap(contentType string) *relayUsageTap {
+	ct := strings.ToLower(contentType)
+	if strings.Contains(ct, "text/event-stream") {
+		return &relayUsageTap{sse: true, decided: true}
+	}
+	if strings.Contains(ct, "application/json") {
+		return &relayUsageTap{sse: false, decided: true}
+	}
+	return &relayUsageTap{}
+}
+
+func (t *relayUsageTap) Write(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+	if !t.decided {
+		trimmed := bytes.TrimLeft(p, " \t\r\n")
+		if len(trimmed) == 0 {
+			return
+		}
+		t.decided = true
+		t.sse = trimmed[0] != '{'
+	}
+	if t.sse {
+		t.writeSSE(p)
+		return
+	}
+	if t.jsonOver {
+		return
+	}
+	if t.jsonBuf.Len()+len(p) > relayUsageMaxJSON {
+		t.jsonOver = true
+		t.jsonBuf.Reset()
+		return
+	}
+	t.jsonBuf.Write(p)
+}
+
+func (t *relayUsageTap) writeSSE(p []byte) {
+	for len(p) > 0 {
+		nl := bytes.IndexByte(p, '\n')
+		var chunk []byte
+		if nl < 0 {
+			chunk = p
+			p = nil
+		} else {
+			chunk = p[:nl]
+			p = p[nl+1:]
+		}
+		if !t.lineDrop {
+			if len(t.lineBuf)+len(chunk) > relayUsageMaxSSELine {
+				t.lineDrop = true
+				t.lineBuf = t.lineBuf[:0]
+			} else {
+				t.lineBuf = append(t.lineBuf, chunk...)
+			}
+		}
+		if nl >= 0 {
+			if !t.lineDrop {
+				t.consumeSSELine(t.lineBuf)
+			}
+			t.lineBuf = t.lineBuf[:0]
+			t.lineDrop = false
+		}
+	}
+}
+
+func (t *relayUsageTap) consumeSSELine(line []byte) {
+	line = bytes.TrimSpace(line)
+	if !bytes.HasPrefix(line, []byte("data:")) || !bytes.Contains(line, []byte(`"usage"`)) {
+		return
+	}
+	data := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
+	if len(data) == 0 || bytes.Equal(data, []byte("[DONE]")) {
+		return
+	}
+	var ev struct {
+		Type    string `json:"type"`
+		Message *struct {
+			Usage anthropicUsage `json:"usage"`
+		} `json:"message"`
+		Usage anthropicUsage `json:"usage"`
+	}
+	if json.Unmarshal(data, &ev) != nil {
+		return
+	}
+	var u anthropicUsage
+	switch ev.Type {
+	case "message_start":
+		if ev.Message != nil {
+			u = ev.Message.Usage
+		}
+	case "message_delta":
+		u = ev.Usage
+	default:
+		return
+	}
+	t.usage.InputTokens = max(t.usage.InputTokens, u.InputTokens)
+	t.usage.OutputTokens = max(t.usage.OutputTokens, u.OutputTokens)
+	t.usage.CacheRead = max(t.usage.CacheRead, u.CacheRead)
+	t.usage.CacheCreation = max(t.usage.CacheCreation, u.CacheCreation)
+}
+
+func (t *relayUsageTap) Finish() TokenUsage {
+	if !t.decided {
+		return TokenUsage{}
+	}
+	if t.sse {
+		if !t.lineDrop && len(t.lineBuf) > 0 {
+			t.consumeSSELine(t.lineBuf)
+			t.lineBuf = t.lineBuf[:0]
+		}
+		return t.usage.tokens()
+	}
+	if t.jsonOver || t.jsonBuf.Len() == 0 {
+		return TokenUsage{}
+	}
+	var parsed struct {
+		Usage anthropicUsage `json:"usage"`
+	}
+	if json.Unmarshal(t.jsonBuf.Bytes(), &parsed) != nil {
+		return TokenUsage{}
+	}
+	return parsed.Usage.tokens()
 }
 
 func (relay *modelRelay) deny(w http.ResponseWriter, status int) {
@@ -576,6 +739,10 @@ func (relay *modelRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		relay.deny(w, http.StatusForbidden)
 		return
 	}
+	if relay.watch != nil {
+		relay.watch.begin()
+		defer relay.watch.end()
+	}
 	relay.mu.Lock()
 	relay.requests++
 	var notice string
@@ -633,11 +800,28 @@ func (relay *modelRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
+	var usageTap *relayUsageTap
+	if r.URL.Path == "/v1/messages" && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		usageTap = newRelayUsageTap(resp.Header.Get("Content-Type"))
+		defer func() {
+			if used := usageTap.Finish(); used.TotalTokens > 0 {
+				relay.mu.Lock()
+				addTokenUsage(&relay.usage, used)
+				relay.mu.Unlock()
+			}
+		}()
+	}
 	flusher, _ := w.(http.Flusher)
 	buf := make([]byte, 32<<10)
 	for {
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
+			if relay.watch != nil {
+				relay.watch.touch()
+			}
+			if usageTap != nil {
+				usageTap.Write(buf[:n])
+			}
 			if _, err := w.Write(buf[:n]); err != nil {
 				return
 			}
@@ -788,6 +972,19 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}
+	// In idle mode the session runs under its own cancel: the watchdog ends
+	// it after the idle limit without progress, while ctx still carries the
+	// safety limit and the caller's cancellation.
+	sessionCtx := ctx
+	idleMode := !pool.WallClockAgentTimeout()
+	if idleMode {
+		idle := time.Duration(pool.AgentIdleTimeout()) * time.Second
+		relay.watch = newActivityWatch(idle, time.Duration(pool.TimeoutSeconds)*time.Second+30*time.Second)
+		var cancel context.CancelCauseFunc
+		sessionCtx, cancel = context.WithCancelCause(ctx)
+		defer cancel(nil)
+		go relay.watch.run(sessionCtx, func() { cancel(ErrAgentIdleTimeout) })
+	}
 	server := &http.Server{Handler: relay, ReadHeaderTimeout: 30 * time.Second}
 	go server.Serve(listener)
 	defer server.Close()
@@ -803,10 +1000,13 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 		mounts = append(mounts, req.Agent.ExtraMounts...)
 	}
 	env := agentEnv(pool, maxTokens)
+	if idleMode && !req.Agent.ReadOnly {
+		env = append(env, agentBashTimeoutEnv(pool.AgentIdleTimeout())...)
+	}
 	if len(req.Agent.ExtraEnv) > 0 {
 		env = append(env, req.Agent.ExtraEnv...)
 	}
-	cmd, err := req.Agent.Launch(ctx, mounts, agentArgs(pool, req.Agent.ReadOnly, maxTurns), env)
+	cmd, err := req.Agent.Launch(sessionCtx, mounts, agentArgs(pool, req.Agent.ReadOnly, maxTurns), env)
 	if err != nil {
 		return resp, fmt.Errorf("POLICY_DENIED: agent sandbox unavailable")
 	}
@@ -814,7 +1014,10 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 	audit := auditFrom(ctx)
 	audit.RequestSHA256 = sha256Hex([]byte(prompt))
 	stdout, stderr := &cappedBuffer{limit: agentMaxStdout}, &cappedBuffer{limit: agentMaxStderr}
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = strings.NewReader(prompt), stdout, stderr
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = strings.NewReader(prompt), io.Writer(stdout), stderr
+	if relay.watch != nil {
+		cmd.Stdout = activityWriter{w: stdout, watch: relay.watch}
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// The group is killed outright on the deadline: a background process in a
 	// non-interactive shell ignores SIGINT, so a graceful signal would let it
@@ -826,6 +1029,13 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 	if cmd.Process != nil {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
+	// Let any in-flight relay ServeHTTP defer finish recording usage before
+	// reading relay counters, while bounding shutdown so a stalled upstream
+	// never delays return.
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	_ = server.Shutdown(shutdownCtx)
+	shutdownCancel()
+	_ = server.Close()
 	raw := stdout.Bytes()
 	audit.ResponseSHA256 = sha256Hex(raw)
 	audit.ResponseBytes = int64(len(raw))
@@ -833,14 +1043,23 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 		resp.ExitCode = cmd.ProcessState.ExitCode()
 	}
 	relay.mu.Lock()
-	requests, violations := relay.requests, relay.violations
+	requests, violations, relayUsage := relay.requests, relay.violations, relay.usage
 	relay.mu.Unlock()
 	stream := parseAgentStream(raw)
 	// Partial counters and in-domain assistant notes are attached before any
 	// failure path returns, so a terminated session reports the turns/tokens it
-	// really used and enables trajectory synthesis when permitted.
+	// really used and enables trajectory synthesis when permitted. When the
+	// CLI is killed before emitting a final result (or omits per-turn usage),
+	// fall back to the relay's observed upstream usage.
 	resp.Usage = stream.Usage
+	if (!stream.Completed || resp.Usage.TotalTokens == 0) && relayUsage.TotalTokens > resp.Usage.TotalTokens {
+		resp.Usage = relayUsage
+	}
 	resp.Agent = &AgentRun{Turns: stream.Turns, ModelRequests: requests, Subtype: stream.Subtype}
+	stopErr := agentStopError(ctx, sessionCtx, idleMode)
+	if stopErr != nil && !stream.Completed {
+		resp.Agent.StopReason = agentStopReason(stopErr, idleMode)
+	}
 	resp.AgentNotes = stream.AssistantTexts
 	resp.AgentToolNotes = stream.ToolNotes
 	resp.AgentTestRuns = stream.TestRuns
@@ -857,8 +1076,8 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 	if stdout.overflow || !stream.Completed || runErr != nil && stream.Subtype == "" {
 		// The deadline is reported as itself so it stops being indistinguishable
 		// from a crash; the caller decides whether to spend another session.
-		if ctx.Err() != nil {
-			return resp, ctx.Err()
+		if stopErr != nil {
+			return resp, stopErr
 		}
 		return resp, errors.New("inner agent execution failed")
 	}
@@ -868,6 +1087,42 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 	audit.HTTPStatus = http.StatusOK
 	resp.Content, resp.FinishReason = stream.Result, stream.Subtype
 	return resp, nil
+}
+
+// agentStopError returns why the session context ended, if it did: the
+// caller's cancellation or deadline first, then the idle watchdog.
+func agentStopError(ctx, sessionCtx context.Context, idleMode bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if idleMode && sessionCtx.Err() != nil {
+		return context.Cause(sessionCtx)
+	}
+	return nil
+}
+
+func agentStopReason(err error, idleMode bool) string {
+	switch {
+	case IsAgentIdleTimeout(err):
+		return StopReasonIdle
+	case errors.Is(err, context.DeadlineExceeded) && idleMode:
+		return StopReasonSessionCap
+	case errors.Is(err, context.DeadlineExceeded):
+		return StopReasonDeadline
+	}
+	return ""
+}
+
+// agentBashTimeoutEnv bounds one Bash tool call below the idle limit. A
+// running command produces neither model traffic nor stream output, so an
+// unbounded one would look idle; with this cap every command returns, and
+// the session shows progress, before the watchdog could fire.
+func agentBashTimeoutEnv(idleSeconds int) []string {
+	maxMS := max(idleSeconds-30, 30) * 1000
+	return []string{
+		"BASH_DEFAULT_TIMEOUT_MS=" + strconv.Itoa(min(120_000, maxMS)),
+		"BASH_MAX_TIMEOUT_MS=" + strconv.Itoa(maxMS),
+	}
 }
 
 // RelayMain runs inside the sandbox: it forwards loopback TCP connections to

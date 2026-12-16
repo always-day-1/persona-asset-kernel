@@ -102,6 +102,7 @@ func TestAgentSessionTimeoutReplacesPoolLimit(t *testing.T) {
 	t.Setenv(TraceFileEnv, t.TempDir()+"/trace")
 	pool := agentPool(t, gateway.URL)
 	pool.AgentTimeoutSeconds = 1
+	pool.AgentTimeoutMode = config.AgentTimeoutModeWall
 	router := NewRouter(config.InnerLLMConfig{DefaultPool: "worker", Pools: map[string]config.LLMPoolConfig{"worker": pool}})
 	script := "set -- route-a\n" + callRelay + "sleep 2\n" +
 		`echo '{"type":"result","subtype":"success","result":"{\"status\":\"OK\"}","num_turns":1,"modelUsage":{"route-a":{}}}'` + "\n"

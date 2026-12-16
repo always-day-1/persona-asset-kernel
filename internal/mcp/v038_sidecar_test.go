@@ -98,8 +98,8 @@ func TestInitializeInstructionsIncludeParallelAndNegativeClaimGuidance(t *testin
 	}
 	res := resp.Result.(map[string]any)
 	info := res["serverInfo"].(map[string]any)
-	if info["version"] != "0.3.9" {
-		t.Fatalf("expected ServerVersion 0.3.9, got %v", info["version"])
+	if info["version"] != ServerVersion {
+		t.Fatalf("expected ServerVersion %s, got %v", ServerVersion, info["version"])
 	}
 	inst, _ := res["instructions"].(string)
 	for _, want := range []string{"parallel", "already-verified", "negative claim"} {

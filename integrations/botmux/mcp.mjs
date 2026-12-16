@@ -14,10 +14,11 @@ export const ALLOWED_WORKER_MODES = Object.freeze([
   'research',
 ]);
 
-// One code-mode L2 worker call runs a session of up to 900 s by default, then
-// trajectory synthesis and redaction rewrites; the default leaves headroom
-// above that. ASSET_KERNEL_L1_CALL_TIMEOUT_MS overrides it.
-export const DEFAULT_CALL_TIMEOUT_MS = 1_200_000;
+// One L2 worker call runs a session until it finishes, stalls past the
+// kernel's idle limit or reaches its 1800 s safety limit, then trajectory
+// synthesis and redaction rewrites; the default leaves headroom above that.
+// ASSET_KERNEL_L1_CALL_TIMEOUT_MS overrides it.
+export const DEFAULT_CALL_TIMEOUT_MS = 2_400_000;
 const HANDSHAKE_TIMEOUT_MS = 5_000;
 const RECONNECT_ATTEMPTS = 5;
 export const EXIT_KERNEL_UNAVAILABLE = 69;

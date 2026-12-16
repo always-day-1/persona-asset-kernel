@@ -50,21 +50,34 @@ func TestEffectiveModeMaxTurnsHonorsModeConfigAndPoolCeiling(t *testing.T) {
 	}
 	ex := &defaultSessionExecutor{cfg: cfg}
 
-	// Built-in research default is tightened to 20.
-	if got := ex.effectiveModeMaxTurns("research", "p_high", defaultResearchMaxTurns); got != 20 {
-		t.Fatalf("default research max turns: got %d, want 20", got)
+	// Built-in research default is tightened to 16.
+	if got := ex.effectiveModeMaxTurns("research", "p_high", defaultResearchMaxTurns); got != 16 {
+		t.Fatalf("default research max turns: got %d, want 16", got)
 	}
 	// Pool ceiling lower than default still caps it.
 	if got := ex.effectiveModeMaxTurns("research", "p_low", defaultResearchMaxTurns); got != 12 {
 		t.Fatalf("pool-capped research max turns: got %d, want 12", got)
 	}
 	// Explicit sidecar.mode_max_turns overrides built-in default.
-	cfg.Sidecar.ModeMaxTurns = map[string]int{"research": 16}
-	if got := ex.effectiveModeMaxTurns("research", "p_high", defaultResearchMaxTurns); got != 16 {
-		t.Fatalf("configured research max turns: got %d, want 16", got)
+	cfg.Sidecar.ModeMaxTurns = map[string]int{"research": 14}
+	if got := ex.effectiveModeMaxTurns("research", "p_high", defaultResearchMaxTurns); got != 14 {
+		t.Fatalf("configured research max turns: got %d, want 14", got)
 	}
 	if got := ex.effectiveModeMaxTurns("research", "p_low", defaultResearchMaxTurns); got != 12 {
 		t.Fatalf("pool-capped configured max turns: got %d, want 12", got)
+	}
+	// Idle-mode research defaults to a 600s safety cap while code keeps the pool cap.
+	if got := ex.sessionCap(mcp.SidecarWorkerRequest{Mode: "research", Pool: "p_high"}); got != config.DefaultResearchMaxSessionSeconds {
+		t.Fatalf("default research session cap: got %d, want %d", got, config.DefaultResearchMaxSessionSeconds)
+	}
+	if got := ex.sessionCap(mcp.SidecarWorkerRequest{Mode: "code", Pool: "p_high"}); got != 0 {
+		t.Fatalf("default code session cap must delegate to pool, got %d", got)
+	}
+	if b := ex.sessionBudget(mcp.SidecarWorkerRequest{Mode: "research", Pool: "p_high"}, 62, 60); !strings.Contains(b.limits, "600s safety limit") {
+		t.Fatalf("research idle prompt must state 600s safety limit, got %q", b.limits)
+	}
+	if b := ex.sessionBudget(mcp.SidecarWorkerRequest{Mode: "code", Pool: "p_high"}, 65, 90); !strings.Contains(b.limits, "1800s safety limit") {
+		t.Fatalf("code idle prompt must state 1800s safety limit, got %q", b.limits)
 	}
 	if got := ex.effectiveSessionTimeoutSeconds(mcp.SidecarWorkerRequest{Mode: "research", Pool: "p_low"}); got != 300 {
 		t.Fatalf("effective session timeout: got %d, want 300", got)
@@ -115,7 +128,7 @@ func TestExecuteResearchAgentInjectsLayoutSoftBudgetAndNegativeClaimRule(t *test
 		"p1": {
 			Mode: "worktree_agent", Kind: "anthropic_messages",
 			Endpoint: "http://127.0.0.1:8080/v1/messages", Model: "m1",
-			CLIBinary: "/usr/bin/true", AgentMaxTurns: 45, AgentTimeoutSeconds: 480,
+			CLIBinary: "/usr/bin/true", AgentMaxTurns: 45, AgentTimeoutSeconds: 480, AgentTimeoutMode: config.AgentTimeoutModeWall,
 		},
 	}
 	stub := &agentCapableStubLLM{}
@@ -160,7 +173,7 @@ func TestExecuteResearchAgentInjectsLayoutSoftBudgetAndNegativeClaimRule(t *test
 	}
 
 	for _, mustHave := range []string{
-		"hard cap of 20 turns",
+		"hard cap of 16 turns",
 		"480s wall-clock timeout",
 		"DO NOT re-explore them from scratch",
 		"NEGATIVE-CLAIM VERIFICATION RULE",
