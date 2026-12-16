@@ -85,6 +85,9 @@ type AgentRun struct {
 	Turns         int
 	ModelRequests int
 	Subtype       string
+	// StopReason names why the kernel ended the session early (idle_timeout,
+	// session_cap or deadline); empty when it finished on its own.
+	StopReason string
 }
 
 // agentStream is one session's NDJSON stdout reduced to counters. Completed
@@ -418,6 +421,9 @@ type modelRelay struct {
 	startedAt      time.Time
 	sessionTimeout time.Duration
 	thinking       map[string]any
+	// watch, when set, records every request and response chunk as session
+	// progress for the idle watchdog.
+	watch *activityWatch
 
 	mu              sync.Mutex
 	requests        int
@@ -576,6 +582,10 @@ func (relay *modelRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		relay.deny(w, http.StatusForbidden)
 		return
 	}
+	if relay.watch != nil {
+		relay.watch.begin()
+		defer relay.watch.end()
+	}
 	relay.mu.Lock()
 	relay.requests++
 	var notice string
@@ -638,6 +648,9 @@ func (relay *modelRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for {
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
+			if relay.watch != nil {
+				relay.watch.touch()
+			}
 			if _, err := w.Write(buf[:n]); err != nil {
 				return
 			}
@@ -788,6 +801,19 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}
+	// In idle mode the session runs under its own cancel: the watchdog ends
+	// it after the idle limit without progress, while ctx still carries the
+	// safety limit and the caller's cancellation.
+	sessionCtx := ctx
+	idleMode := !pool.WallClockAgentTimeout()
+	if idleMode {
+		idle := time.Duration(pool.AgentIdleTimeout()) * time.Second
+		relay.watch = newActivityWatch(idle, time.Duration(pool.TimeoutSeconds)*time.Second+30*time.Second)
+		var cancel context.CancelCauseFunc
+		sessionCtx, cancel = context.WithCancelCause(ctx)
+		defer cancel(nil)
+		go relay.watch.run(sessionCtx, func() { cancel(ErrAgentIdleTimeout) })
+	}
 	server := &http.Server{Handler: relay, ReadHeaderTimeout: 30 * time.Second}
 	go server.Serve(listener)
 	defer server.Close()
@@ -803,10 +829,13 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 		mounts = append(mounts, req.Agent.ExtraMounts...)
 	}
 	env := agentEnv(pool, maxTokens)
+	if idleMode && !req.Agent.ReadOnly {
+		env = append(env, agentBashTimeoutEnv(pool.AgentIdleTimeout())...)
+	}
 	if len(req.Agent.ExtraEnv) > 0 {
 		env = append(env, req.Agent.ExtraEnv...)
 	}
-	cmd, err := req.Agent.Launch(ctx, mounts, agentArgs(pool, req.Agent.ReadOnly, maxTurns), env)
+	cmd, err := req.Agent.Launch(sessionCtx, mounts, agentArgs(pool, req.Agent.ReadOnly, maxTurns), env)
 	if err != nil {
 		return resp, fmt.Errorf("POLICY_DENIED: agent sandbox unavailable")
 	}
@@ -814,7 +843,10 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 	audit := auditFrom(ctx)
 	audit.RequestSHA256 = sha256Hex([]byte(prompt))
 	stdout, stderr := &cappedBuffer{limit: agentMaxStdout}, &cappedBuffer{limit: agentMaxStderr}
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = strings.NewReader(prompt), stdout, stderr
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = strings.NewReader(prompt), io.Writer(stdout), stderr
+	if relay.watch != nil {
+		cmd.Stdout = activityWriter{w: stdout, watch: relay.watch}
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// The group is killed outright on the deadline: a background process in a
 	// non-interactive shell ignores SIGINT, so a graceful signal would let it
@@ -841,6 +873,10 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 	// really used and enables trajectory synthesis when permitted.
 	resp.Usage = stream.Usage
 	resp.Agent = &AgentRun{Turns: stream.Turns, ModelRequests: requests, Subtype: stream.Subtype}
+	stopErr := agentStopError(ctx, sessionCtx, idleMode)
+	if stopErr != nil && !stream.Completed {
+		resp.Agent.StopReason = agentStopReason(stopErr, idleMode)
+	}
 	resp.AgentNotes = stream.AssistantTexts
 	resp.AgentToolNotes = stream.ToolNotes
 	resp.AgentTestRuns = stream.TestRuns
@@ -857,8 +893,8 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 	if stdout.overflow || !stream.Completed || runErr != nil && stream.Subtype == "" {
 		// The deadline is reported as itself so it stops being indistinguishable
 		// from a crash; the caller decides whether to spend another session.
-		if ctx.Err() != nil {
-			return resp, ctx.Err()
+		if stopErr != nil {
+			return resp, stopErr
 		}
 		return resp, errors.New("inner agent execution failed")
 	}
@@ -868,6 +904,42 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 	audit.HTTPStatus = http.StatusOK
 	resp.Content, resp.FinishReason = stream.Result, stream.Subtype
 	return resp, nil
+}
+
+// agentStopError returns why the session context ended, if it did: the
+// caller's cancellation or deadline first, then the idle watchdog.
+func agentStopError(ctx, sessionCtx context.Context, idleMode bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if idleMode && sessionCtx.Err() != nil {
+		return context.Cause(sessionCtx)
+	}
+	return nil
+}
+
+func agentStopReason(err error, idleMode bool) string {
+	switch {
+	case IsAgentIdleTimeout(err):
+		return StopReasonIdle
+	case errors.Is(err, context.DeadlineExceeded) && idleMode:
+		return StopReasonSessionCap
+	case errors.Is(err, context.DeadlineExceeded):
+		return StopReasonDeadline
+	}
+	return ""
+}
+
+// agentBashTimeoutEnv bounds one Bash tool call below the idle limit. A
+// running command produces neither model traffic nor stream output, so an
+// unbounded one would look idle; with this cap every command returns, and
+// the session shows progress, before the watchdog could fire.
+func agentBashTimeoutEnv(idleSeconds int) []string {
+	maxMS := max(idleSeconds-30, 30) * 1000
+	return []string{
+		"BASH_DEFAULT_TIMEOUT_MS=" + strconv.Itoa(min(120_000, maxMS)),
+		"BASH_MAX_TIMEOUT_MS=" + strconv.Itoa(maxMS),
+	}
 }
 
 // RelayMain runs inside the sandbox: it forwards loopback TCP connections to

@@ -115,7 +115,7 @@ func TestExecuteResearchAgentInjectsLayoutSoftBudgetAndNegativeClaimRule(t *test
 		"p1": {
 			Mode: "worktree_agent", Kind: "anthropic_messages",
 			Endpoint: "http://127.0.0.1:8080/v1/messages", Model: "m1",
-			CLIBinary: "/usr/bin/true", AgentMaxTurns: 45, AgentTimeoutSeconds: 480,
+			CLIBinary: "/usr/bin/true", AgentMaxTurns: 45, AgentTimeoutSeconds: 480, AgentTimeoutMode: config.AgentTimeoutModeWall,
 		},
 	}
 	stub := &agentCapableStubLLM{}

@@ -32,6 +32,21 @@ const (
 
 	MinModeMaxTurns = 4
 	MaxModeMaxTurns = 100
+
+	// Agent session limits in the default idle mode. A session that keeps
+	// making progress runs until the CLI's own max_turns; it is stopped only
+	// after DefaultAgentIdleTimeoutSeconds without model traffic or stream
+	// output, or at the DefaultAgentMaxSessionSeconds safety limit. The fixed
+	// 300 s pool wall clock truncated 17 of 50 deep research sessions in the
+	// 48 h CSA replay.
+	AgentTimeoutModeIdle           = "idle"
+	AgentTimeoutModeWall           = "wall"
+	DefaultAgentIdleTimeoutSeconds = 300
+	DefaultAgentMaxSessionSeconds  = 1800
+	MinAgentIdleTimeoutSeconds     = 60
+	MaxAgentIdleTimeoutSeconds     = 1800
+	MinAgentMaxSessionSeconds      = 300
+	MaxAgentMaxSessionSeconds      = 7200
 )
 
 var customRuleID = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,47}$`)
@@ -163,9 +178,15 @@ type LLMPoolConfig struct {
 	TimeoutSeconds int      `json:"timeout_seconds"`
 	// AllowedModels is the agent model whitelist; empty means only Model.
 	AllowedModels []string `json:"allowed_models,omitempty"`
-	// AgentMaxTurns and AgentTimeoutSeconds bound one agent session.
-	AgentMaxTurns       int `json:"agent_max_turns,omitempty"`
-	AgentTimeoutSeconds int `json:"agent_timeout_seconds,omitempty"`
+	// AgentMaxTurns bounds one agent session. AgentTimeoutSeconds is the
+	// fixed wall clock of one session, enforced only when AgentTimeoutMode is
+	// "wall"; the default "idle" mode ends a session only after
+	// AgentIdleTimeoutSeconds without activity or at AgentMaxSessionSeconds.
+	AgentMaxTurns           int    `json:"agent_max_turns,omitempty"`
+	AgentTimeoutSeconds     int    `json:"agent_timeout_seconds,omitempty"`
+	AgentTimeoutMode        string `json:"agent_timeout_mode,omitempty"`
+	AgentIdleTimeoutSeconds int    `json:"agent_idle_timeout_seconds,omitempty"`
+	AgentMaxSessionSeconds  int    `json:"agent_max_session_seconds,omitempty"`
 	// AgentSettings is an optional compliance settings file mounted read-only
 	// into the agent sandbox; host settings are never inherited.
 	AgentSettings string `json:"agent_settings,omitempty"`
@@ -227,6 +248,46 @@ func (pool LLMPoolConfig) validateThinking(name string) error {
 	case "", "none", "minimal", "low", "medium", "high":
 	default:
 		return fmt.Errorf("pool %q: reasoning_effort must be none, minimal, low, medium or high", name)
+	}
+	return nil
+}
+
+// WallClockAgentTimeout reports whether the pool keeps the fixed per-session
+// wall clock (agent_timeout_mode: wall) instead of the idle watchdog.
+func (pool LLMPoolConfig) WallClockAgentTimeout() bool {
+	return pool.AgentTimeoutMode == AgentTimeoutModeWall
+}
+
+// AgentIdleTimeout returns the no-activity limit of one agent session.
+func (pool LLMPoolConfig) AgentIdleTimeout() int {
+	if pool.AgentIdleTimeoutSeconds > 0 {
+		return pool.AgentIdleTimeoutSeconds
+	}
+	return DefaultAgentIdleTimeoutSeconds
+}
+
+// AgentSessionCap returns the safety limit of one agent session in idle mode.
+func (pool LLMPoolConfig) AgentSessionCap() int {
+	if pool.AgentMaxSessionSeconds > 0 {
+		return pool.AgentMaxSessionSeconds
+	}
+	return DefaultAgentMaxSessionSeconds
+}
+
+func (pool LLMPoolConfig) validateAgentTimeouts(name string) error {
+	switch pool.AgentTimeoutMode {
+	case "", AgentTimeoutModeIdle, AgentTimeoutModeWall:
+	default:
+		return fmt.Errorf("pool %q: agent_timeout_mode must be idle or wall", name)
+	}
+	if s := pool.AgentIdleTimeoutSeconds; s != 0 && (s < MinAgentIdleTimeoutSeconds || s > MaxAgentIdleTimeoutSeconds) {
+		return fmt.Errorf("pool %q: agent_idle_timeout_seconds must be between %d and %d", name, MinAgentIdleTimeoutSeconds, MaxAgentIdleTimeoutSeconds)
+	}
+	if s := pool.AgentMaxSessionSeconds; s != 0 && (s < MinAgentMaxSessionSeconds || s > MaxAgentMaxSessionSeconds) {
+		return fmt.Errorf("pool %q: agent_max_session_seconds must be between %d and %d", name, MinAgentMaxSessionSeconds, MaxAgentMaxSessionSeconds)
+	}
+	if pool.AgentIdleTimeout() >= pool.AgentSessionCap() {
+		return fmt.Errorf("pool %q: agent_idle_timeout_seconds must be below agent_max_session_seconds", name)
 	}
 	return nil
 }
@@ -501,6 +562,9 @@ func (c *Config) NormalizeAndValidate() error {
 				// and a maximum of 479.4 s against a 480 s limit, so the old
 				// default truncated ordinary work.
 				pool.AgentTimeoutSeconds = 900
+			}
+			if err := pool.validateAgentTimeouts(name); err != nil {
+				return err
 			}
 			if pool.AgentSettings != "" {
 				pool.AgentSettings = expandHome(pool.AgentSettings)

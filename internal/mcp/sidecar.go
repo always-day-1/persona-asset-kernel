@@ -13,6 +13,7 @@ import (
 
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
 	"github.com/always-day-1/persona-asset-kernel/internal/redaction"
+	"github.com/always-day-1/persona-asset-kernel/internal/repokernel"
 	"github.com/always-day-1/persona-asset-kernel/internal/tier"
 )
 
@@ -103,6 +104,70 @@ func safeTopLevelDirs(repoPath string, gate *redaction.Gate) []string {
 	return dirs
 }
 
+const maxBuildUnitHints = 24
+
+// safeRepoScale returns the repository's scale tier, an order-of-magnitude
+// file count and the tier of each build unit, so L1 can tell a change in a
+// heavy build graph from one in a small module of the same repository. Unit
+// directories pass the same name rules and outbound gate as top_level_dirs;
+// exact counts and lock sizes never leave the kernel.
+func safeRepoScale(repoPath string, gate *redaction.Gate) map[string]any {
+	scale := repokernel.CachedScale(repoPath)
+	if scale.Files == 0 {
+		return nil
+	}
+	units := make([]map[string]any, 0, min(len(scale.Units), maxBuildUnitHints))
+	for _, unit := range scale.Units {
+		if len(units) == maxBuildUnitHints {
+			break
+		}
+		if !safeUnitDir(unit.Dir) {
+			continue
+		}
+		if gate != nil {
+			if v := gate.InspectJSON(map[string]any{"dir": unit.Dir}); !v.Passed {
+				continue
+			}
+		}
+		units = append(units, map[string]any{"dir": unit.Dir, "tier": unit.Tier})
+	}
+	out := map[string]any{"tier": scale.Tier, "files": fileCountBucket(scale.Files)}
+	if len(units) > 0 {
+		out["build_units"] = units
+	}
+	return out
+}
+
+func safeUnitDir(dir string) bool {
+	if dir == "." {
+		return true
+	}
+	parts := strings.Split(dir, "/")
+	if len(parts) > 4 {
+		return false
+	}
+	for _, part := range parts {
+		if skipTopLevelDirs[part] || !safeTopLevelDirRX.MatchString(part) {
+			return false
+		}
+	}
+	return true
+}
+
+func fileCountBucket(n int) string {
+	switch {
+	case n < 100:
+		return "<100"
+	case n < 1000:
+		return "100-1k"
+	case n < 10000:
+		return "1k-10k"
+	case n < 100000:
+		return "10k-100k"
+	}
+	return "100k+"
+}
+
 func (s *Server) sidecarMaxWorkerCalls() int {
 	if s.cfg != nil && s.cfg.Sidecar.MaxWorkerCalls > 0 {
 		return s.cfg.Sidecar.MaxWorkerCalls
@@ -172,6 +237,9 @@ func (s *Server) listSidecarAssets(ctx context.Context) []map[string]any {
 		if dirs := safeTopLevelDirs(path, s.sidecarGate); len(dirs) > 0 {
 			entry["top_level_dirs"] = dirs
 		}
+		if scale := safeRepoScale(path, s.sidecarGate); scale != nil {
+			entry["scale"] = scale
+		}
 		assets = append(assets, entry)
 	}
 
@@ -236,7 +304,7 @@ func (s *Server) buildSidecarTools() []toolDef {
 			tiers: controlAndDomain,
 			spec: spec(
 				"list_assets",
-				"List registered controlled assets (asset_ref handles, safe project aliases, allowed modes, sanitized top-level repo directory hints, and non-sensitive document section outline). Never exposes host paths.",
+				"List registered controlled assets (asset_ref handles, safe project aliases, allowed modes, sanitized top-level repo directory hints, repository scale tiers with per-build-unit tiers, and non-sensitive document section outline). Never exposes host paths.",
 				obj([]string{}, map[string]any{}),
 			),
 			handler: func(ctx context.Context, _ tier.Tier, args json.RawMessage) (any, error) {
