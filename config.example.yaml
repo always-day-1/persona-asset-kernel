@@ -100,6 +100,10 @@ sidecar:
   max_worker_calls: 5
   # Max field-level OutboundRedactionGate rewrite rounds before fail-closed block (default 2, max 3).
   max_redaction_retries: 2
+  # Consecutive OUTBOUND_REDACTION_BLOCKED results (all L1 connections) before
+  # l2_worker_run fails closed for the cooldown; -1 disables.
+  redaction_breaker_threshold: 5
+  redaction_breaker_cooldown_seconds: 300
   # Token budget for OutboundRedactionGate compliance rewrites (default 8192).
   rewrite_max_tokens: 8192
   # Default L2 worker pool for research/code and dedicated pool for doc authoring.

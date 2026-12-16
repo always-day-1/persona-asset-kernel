@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
+	"github.com/always-day-1/persona-asset-kernel/internal/procenv"
 )
 
 // CompletionRequest is a single stateless bounded call to an inner_llm pool.
@@ -935,6 +936,12 @@ func parseAnthropicSSE(r io.Reader, poolName, model string, audit *CallAudit) (C
 	}, nil
 }
 
+// Output caps of one command-pool call.
+const (
+	commandOutputLimit = 16 << 20
+	commandStderrLimit = 1 << 20
+)
+
 func (r *Router) callCommand(ctx context.Context, poolName string, pool config.LLMPoolConfig, req CompletionRequest, maxTokens int) (CompletionResponse, error) {
 	if strings.TrimSpace(pool.Command) == "" {
 		return CompletionResponse{}, fmt.Errorf("pool %q missing command", poolName)
@@ -955,7 +962,9 @@ func (r *Router) callCommand(ctx context.Context, poolName string, pool config.L
 	audit := auditFrom(ctx)
 	audit.RequestSHA256 = sha256Hex(inBytes)
 	cmd.Stdin = bytes.NewReader(inBytes)
-	var stdout, stderr bytes.Buffer
+	cmd.Env = procenv.Scrubbed(os.Environ())
+	stdout := procenv.LimitedBuffer{Max: commandOutputLimit}
+	stderr := procenv.LimitedBuffer{Max: commandStderrLimit}
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	runErr := cmd.Run()
@@ -963,6 +972,9 @@ func (r *Router) callCommand(ctx context.Context, poolName string, pool config.L
 	audit.ResponseBytes = int64(stdout.Len())
 	if runErr != nil {
 		return CompletionResponse{}, fmt.Errorf("inner_llm command failed: %w", runErr)
+	}
+	if stdout.Exceeded() {
+		return CompletionResponse{}, fmt.Errorf("inner_llm command: %w", procenv.ErrOutputLimit)
 	}
 	var out struct {
 		ID      string `json:"id"`

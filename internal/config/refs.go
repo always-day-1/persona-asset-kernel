@@ -42,6 +42,18 @@ func (d *DomainsConfig) validateRefs() error {
 			return fmt.Errorf("unknown read-only handle")
 		}
 	}
+	// A writable handle on the same tree as a read-only one would let
+	// mode=code publish into it under a second name.
+	for name, root := range d.RepoRefs {
+		if slices.Contains(d.ReadOnlyRefs, name) {
+			continue
+		}
+		for _, ro := range d.ReadOnlyRefs {
+			if roRoot := d.RepoRefs[ro]; roRoot != "" && pathsOverlap(root, roRoot) {
+				return fmt.Errorf("domains.repo_refs.%s overlaps read-only handle %s", name, ro)
+			}
+		}
+	}
 	for name, id := range d.DocRefs {
 		if !refName.MatchString(name) || !slices.Contains(d.ControlledDocs, id) {
 			return fmt.Errorf("domains.doc_refs.%s must map a lowercase handle to a controlled_docs ID", name)
@@ -99,4 +111,19 @@ func (d DomainsConfig) Secrets() []string {
 	out = append(out, d.AllowedFolders...)
 	out = append(out, d.ControlledHosts...)
 	return append(out, d.DocumentHosts...)
+}
+
+// pathsOverlap reports whether two cleaned absolute paths are equal or one
+// lies below the other, as written or after resolving symlinks.
+func pathsOverlap(a, b string) bool {
+	sep := string(filepath.Separator)
+	within := func(x, y string) bool {
+		return x == y || strings.HasPrefix(x, y+sep) || strings.HasPrefix(y, x+sep)
+	}
+	if within(a, b) {
+		return true
+	}
+	ra, errA := filepath.EvalSymlinks(a)
+	rb, errB := filepath.EvalSymlinks(b)
+	return errA == nil && errB == nil && within(ra, rb)
 }

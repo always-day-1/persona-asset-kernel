@@ -49,6 +49,7 @@ type Server struct {
 	tools         []toolDef
 	sidecarWorker SidecarWorker
 	sidecarGate   *redaction.Gate
+	breaker       *redactionBreaker
 	// idleTimeout overrides DefaultIdleTimeout when positive (tests).
 	idleTimeout time.Duration
 }
@@ -83,6 +84,8 @@ func NewServer(cfg *config.Config, docs *dockernel.Kernel, repo *repokernel.Kern
 			StrictLegacySlash:       cfg.Sidecar.StrictLegacySlash,
 		}),
 	}
+	s.breaker = newRedactionBreaker(cfg.Sidecar.RedactionBreakerThreshold,
+		time.Duration(cfg.Sidecar.RedactionBreakerCooldownSeconds)*time.Second)
 	s.tools = s.buildSidecarTools()
 	return s
 }
