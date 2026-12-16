@@ -22,6 +22,15 @@ const (
 	HardSidecarMaxRedactionRetries    = 3
 	DefaultSidecarRewriteMaxTokens    = 8192
 
+	// The outbound redaction breaker refuses l2_worker_run for a cooldown
+	// after this many consecutive OUTBOUND_REDACTION_BLOCKED results across
+	// every L1 connection; -1 turns it off.
+	DefaultSidecarRedactionBreakerThreshold       = 5
+	HardSidecarRedactionBreakerThreshold          = 100
+	DefaultSidecarRedactionBreakerCooldownSeconds = 300
+	MinSidecarRedactionBreakerCooldownSeconds     = 30
+	MaxSidecarRedactionBreakerCooldownSeconds     = 3600
+
 	// DefaultCodeSessionTimeoutSeconds is the floor for one mode=code worker
 	// session when sidecar.mode_timeout_seconds.code is unset. A full eval
 	// round hit the 480 s pool limit on 52 code sessions running race tests and
@@ -76,13 +85,19 @@ type Config struct {
 // SidecarConfig configures the 2-tool lightweight Sidecar L1 surface
 // (`list_assets` + `l2_worker_run`) and its L2 native worker guardrails.
 type SidecarConfig struct {
-	MaxWorkerCalls      int               `json:"max_worker_calls,omitempty"`
-	MaxRedactionRetries int               `json:"max_redaction_retries,omitempty"`
-	RewriteMaxTokens    int               `json:"rewrite_max_tokens,omitempty"`
-	DefaultPool         string            `json:"default_pool,omitempty"`
-	DocPool             string            `json:"doc_pool,omitempty"`
-	ModePools           map[string]string `json:"mode_pools,omitempty"`
-	AllowedPools        []string          `json:"allowed_pools,omitempty"`
+	MaxWorkerCalls      int `json:"max_worker_calls,omitempty"`
+	MaxRedactionRetries int `json:"max_redaction_retries,omitempty"`
+	RewriteMaxTokens    int `json:"rewrite_max_tokens,omitempty"`
+	// RedactionBreakerThreshold counts consecutive OUTBOUND_REDACTION_BLOCKED
+	// worker results across all L1 connections before l2_worker_run fails
+	// closed for RedactionBreakerCooldownSeconds. The per-connection
+	// max_worker_calls budget alone resets on reconnect. -1 disables.
+	RedactionBreakerThreshold       int               `json:"redaction_breaker_threshold,omitempty"`
+	RedactionBreakerCooldownSeconds int               `json:"redaction_breaker_cooldown_seconds,omitempty"`
+	DefaultPool                     string            `json:"default_pool,omitempty"`
+	DocPool                         string            `json:"doc_pool,omitempty"`
+	ModePools                       map[string]string `json:"mode_pools,omitempty"`
+	AllowedPools                    []string          `json:"allowed_pools,omitempty"`
 	// ModeAllowedPools narrows explicit pool overrides per mode. When a mode has
 	// a non-empty list, it is the only authority for that mode: allowed_pools,
 	// default_pool and doc_pool no longer allow other pools.
@@ -362,10 +377,12 @@ func Default() *Config {
 			Pools: map[string]LLMPoolConfig{},
 		},
 		Sidecar: SidecarConfig{
-			MaxWorkerCalls:          DefaultSidecarMaxWorkerCalls,
-			MaxRedactionRetries:     DefaultSidecarMaxRedactionRetries,
-			RewriteMaxTokens:        DefaultSidecarRewriteMaxTokens,
-			DependencyByproductDirs: append([]string(nil), DefaultDependencyByproductDirs...),
+			MaxWorkerCalls:                  DefaultSidecarMaxWorkerCalls,
+			MaxRedactionRetries:             DefaultSidecarMaxRedactionRetries,
+			RewriteMaxTokens:                DefaultSidecarRewriteMaxTokens,
+			RedactionBreakerThreshold:       DefaultSidecarRedactionBreakerThreshold,
+			RedactionBreakerCooldownSeconds: DefaultSidecarRedactionBreakerCooldownSeconds,
+			DependencyByproductDirs:         append([]string(nil), DefaultDependencyByproductDirs...),
 		},
 	}
 }
@@ -632,6 +649,20 @@ func (c *Config) normalizeAndValidateSidecar() error {
 	}
 	if sc.RewriteMaxTokens == 0 {
 		sc.RewriteMaxTokens = DefaultSidecarRewriteMaxTokens
+	}
+	if sc.RedactionBreakerThreshold < -1 || sc.RedactionBreakerThreshold > HardSidecarRedactionBreakerThreshold {
+		return fmt.Errorf("sidecar.redaction_breaker_threshold must be -1 (off) or between 1 and %d", HardSidecarRedactionBreakerThreshold)
+	}
+	if sc.RedactionBreakerThreshold == 0 {
+		sc.RedactionBreakerThreshold = DefaultSidecarRedactionBreakerThreshold
+	}
+	if sc.RedactionBreakerCooldownSeconds == 0 {
+		sc.RedactionBreakerCooldownSeconds = DefaultSidecarRedactionBreakerCooldownSeconds
+	}
+	if sc.RedactionBreakerCooldownSeconds < MinSidecarRedactionBreakerCooldownSeconds ||
+		sc.RedactionBreakerCooldownSeconds > MaxSidecarRedactionBreakerCooldownSeconds {
+		return fmt.Errorf("sidecar.redaction_breaker_cooldown_seconds must be between %d and %d",
+			MinSidecarRedactionBreakerCooldownSeconds, MaxSidecarRedactionBreakerCooldownSeconds)
 	}
 	if len(sc.DependencyByproductDirs) == 0 {
 		sc.DependencyByproductDirs = append([]string(nil), DefaultDependencyByproductDirs...)

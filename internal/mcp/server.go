@@ -26,7 +26,7 @@ import (
 
 const (
 	ServerName                  = "persona-asset-kernel"
-	ServerVersion               = "0.3.10"
+	ServerVersion               = "0.3.11"
 	ProtocolVersion             = "2024-11-05"
 	CodeControlPlaneLeakBlocked = "CONTROL_PLANE_LEAK_BLOCKED"
 )
@@ -49,6 +49,7 @@ type Server struct {
 	tools         []toolDef
 	sidecarWorker SidecarWorker
 	sidecarGate   *redaction.Gate
+	breaker       *redactionBreaker
 	// idleTimeout overrides DefaultIdleTimeout when positive (tests).
 	idleTimeout time.Duration
 }
@@ -83,6 +84,8 @@ func NewServer(cfg *config.Config, docs *dockernel.Kernel, repo *repokernel.Kern
 			StrictLegacySlash:       cfg.Sidecar.StrictLegacySlash,
 		}),
 	}
+	s.breaker = newRedactionBreaker(cfg.Sidecar.RedactionBreakerThreshold,
+		time.Duration(cfg.Sidecar.RedactionBreakerCooldownSeconds)*time.Second)
 	s.tools = s.buildSidecarTools()
 	return s
 }

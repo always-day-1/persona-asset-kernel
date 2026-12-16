@@ -2,7 +2,7 @@
   "manifest_version": 1,
   "id": "asset-kernel",
   "name": "Asset Kernel",
-  "version": "0.3.10",
+  "version": "0.3.11",
   "description": "2-tool lightweight Sidecar + L2 native Worker asset kernel: L1 external commander discovers controlled assets via list_assets and dispatches research, doc, or code briefs via l2_worker_run using registered asset_ref handles; isolated L2 native workers operate inside bwrap/doc sandboxes with harvestAgent scope filtering, optimistic-locked doc commits, and deterministic OutboundRedactionGate.",
   "publisher": "always-day-1",
   "homepage": "https://github.com/always-day-1/persona-asset-kernel",

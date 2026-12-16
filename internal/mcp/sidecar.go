@@ -386,6 +386,10 @@ func (s *Server) buildSidecarTools() []toolDef {
 					return nil, errors.New("L2_WORKER_UNCONFIGURED")
 				}
 
+				if !s.breaker.allow() {
+					return nil, errors.New(CodeRedactionCircuitOpen)
+				}
+
 				// Enforce hard per-session max_worker_calls guardrail.
 				maxCalls := s.sidecarMaxWorkerCalls()
 				used, allowed := reserveWorkerCall(ctx, maxCalls)
@@ -395,6 +399,9 @@ func (s *Server) buildSidecarTools() []toolDef {
 
 				res, err := s.sidecarWorker.Run(ctx, req)
 				if err != nil {
+					if err.Error() == redaction.CodeBlocked {
+						s.breaker.record(true)
+					}
 					return nil, err
 				}
 				out := make(map[string]any, len(res.Payload)+3)
@@ -412,9 +419,11 @@ func (s *Server) buildSidecarTools() []toolDef {
 				// Final deterministic redaction backstop before emitting to L1.
 				if s.sidecarGate != nil {
 					if v := s.sidecarGate.InspectJSON(out); !v.Passed {
+						s.breaker.record(true)
 						return nil, errors.New(redaction.CodeBlocked)
 					}
 				}
+				s.breaker.record(false)
 				return out, nil
 			},
 		},

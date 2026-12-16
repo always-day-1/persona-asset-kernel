@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
+	"github.com/always-day-1/persona-asset-kernel/internal/procenv"
 )
 
 type OutlineNode struct {
@@ -82,6 +84,13 @@ func NewCommandDocProvider(cfg config.CommandProviderConfig) *CommandDocProvider
 	return &CommandDocProvider{cfg: cfg}
 }
 
+// Output caps of one doc provider call; a whole-document snapshot stays far
+// below the stdout cap.
+const (
+	providerOutputLimit = 64 << 20
+	providerStderrLimit = 1 << 20
+)
+
 func (p *CommandDocProvider) call(ctx context.Context, action string, params map[string]any, dst any) error {
 	if strings.TrimSpace(p.cfg.Command) == "" {
 		return errors.New("DOC_PROVIDER_UNCONFIGURED: no doc provider command configured")
@@ -102,10 +111,15 @@ func (p *CommandDocProvider) call(ctx context.Context, action string, params map
 		return err
 	}
 	cmd.Stdin = bytes.NewReader(reqBytes)
-	var stdout, stderr bytes.Buffer
+	cmd.Env = procenv.Scrubbed(os.Environ())
+	stdout := procenv.LimitedBuffer{Max: providerOutputLimit}
+	stderr := procenv.LimitedBuffer{Max: providerStderrLimit}
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	runErr := cmd.Run()
+	if stdout.Exceeded() {
+		return fmt.Errorf("doc provider %s: %w", action, procenv.ErrOutputLimit)
+	}
 	var env struct {
 		OK        bool            `json:"ok"`
 		ErrorCode string          `json:"error_code,omitempty"`

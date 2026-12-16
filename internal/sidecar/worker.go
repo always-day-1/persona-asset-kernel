@@ -122,6 +122,11 @@ func isPolicyDenied(err error) bool {
 // pool for the mode, the whole request is re-executed once on that pool, through
 // the same OutboundRedactionGate. The retry is part of the same L1 worker call.
 func (w *Worker) Run(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp.SidecarWorkerResult, error) {
+	// The MCP surface already refuses code on read-only handles; the worker
+	// repeats the check so no other caller can publish into a read-only tree.
+	if req.Mode == "code" && w.cfg != nil && slices.Contains(w.cfg.Domains.ReadOnlyRefs, req.AssetRef) {
+		return mcp.SidecarWorkerResult{}, errors.New("MODE_DENIED")
+	}
 	res, err := w.runOnce(ctx, req)
 	fallback := ""
 	if w.cfg != nil {
