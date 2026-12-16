@@ -141,10 +141,17 @@ sidecar:
   # agent_timeout_seconds, 900); research and doc keep the pool value.
   mode_timeout_seconds:
     code: 900
+  # Optional per-mode safety cap in seconds for pools in idle mode
+  # (keys: research | doc | code, 300..7200). Overrides pool
+  # agent_max_session_seconds for that mode. When research is unset it
+  # defaults to min(600, pool agent_max_session_seconds); code and doc keep
+  # the pool safety cap (default 1800).
+  # mode_max_session_seconds:
+  #   research: 600
   # Optional per-mode L2 turn cap (keys: research | doc | code, 4..100).
-  # Defaults when unset: research=20, doc=18, code=36 (capped by pool agent_max_turns).
+  # Defaults when unset: research=16, doc=18, code=36 (capped by pool agent_max_turns).
   # mode_max_turns:
-  #   research: 20
+  #   research: 16
   # Optional host-registered OutboundRedactionGate rules: rule ID -> Go regexp,
   # refused in every L2->L1 field (reported as CUSTOM_<ID>). Use them for
   # business entity ID formats, internal service and tool names, and codenames

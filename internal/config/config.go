@@ -39,14 +39,15 @@ const (
 	// output, or at the DefaultAgentMaxSessionSeconds safety limit. The fixed
 	// 300 s pool wall clock truncated 17 of 50 deep research sessions in the
 	// 48 h CSA replay.
-	AgentTimeoutModeIdle           = "idle"
-	AgentTimeoutModeWall           = "wall"
-	DefaultAgentIdleTimeoutSeconds = 300
-	DefaultAgentMaxSessionSeconds  = 1800
-	MinAgentIdleTimeoutSeconds     = 60
-	MaxAgentIdleTimeoutSeconds     = 1800
-	MinAgentMaxSessionSeconds      = 300
-	MaxAgentMaxSessionSeconds      = 7200
+	AgentTimeoutModeIdle             = "idle"
+	AgentTimeoutModeWall             = "wall"
+	DefaultAgentIdleTimeoutSeconds   = 300
+	DefaultAgentMaxSessionSeconds    = 1800
+	DefaultResearchMaxSessionSeconds = 600
+	MinAgentIdleTimeoutSeconds       = 60
+	MaxAgentIdleTimeoutSeconds       = 1800
+	MinAgentMaxSessionSeconds        = 300
+	MaxAgentMaxSessionSeconds        = 7200
 )
 
 var customRuleID = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,47}$`)
@@ -107,6 +108,11 @@ type SidecarConfig struct {
 	// mode, replacing the pool's agent_timeout_seconds for that mode. When code
 	// is unset it runs for max(pool limit, DefaultCodeSessionTimeoutSeconds).
 	ModeTimeoutSeconds map[string]int `json:"mode_timeout_seconds,omitempty"`
+	// ModeMaxSessionSeconds sets the idle-mode safety cap of one worker session
+	// per mode (keys: research | doc | code, 300..7200), overriding the pool's
+	// agent_max_session_seconds for that mode. When research is unset it
+	// defaults to min(DefaultResearchMaxSessionSeconds, pool safety cap).
+	ModeMaxSessionSeconds map[string]int `json:"mode_max_session_seconds,omitempty"`
 	// ModeMaxTurns optionally overrides the default L2 turn cap per mode
 	// (keys: research | doc | code, 4..100). Pool agent_max_turns still acts as
 	// an upper bound when lower.
@@ -696,6 +702,14 @@ func (c *Config) normalizeAndValidateSidecar() error {
 			return fmt.Errorf("sidecar.mode_timeout_seconds[%q] must be between %d and %d", mode, MinModeTimeoutSeconds, MaxModeTimeoutSeconds)
 		}
 	}
+	for mode, seconds := range sc.ModeMaxSessionSeconds {
+		if !validModes[mode] {
+			return fmt.Errorf("sidecar.mode_max_session_seconds has unsupported mode %q", mode)
+		}
+		if seconds < MinAgentMaxSessionSeconds || seconds > MaxAgentMaxSessionSeconds {
+			return fmt.Errorf("sidecar.mode_max_session_seconds[%q] must be between %d and %d", mode, MinAgentMaxSessionSeconds, MaxAgentMaxSessionSeconds)
+		}
+	}
 	for mode, turns := range sc.ModeMaxTurns {
 		if !validModes[mode] {
 			return fmt.Errorf("sidecar.mode_max_turns has unsupported mode %q", mode)
@@ -786,6 +800,21 @@ func (c *Config) SidecarSessionTimeout(mode, pool string) int {
 		return 0
 	}
 	return max(DefaultCodeSessionTimeoutSeconds, c.InnerLLM.Pools[pool].AgentTimeoutSeconds)
+}
+
+// SidecarMaxSessionSeconds returns the idle-mode safety cap in seconds for a
+// worker running mode on pool, or 0 to keep the pool's agent_max_session_seconds.
+func (c *Config) SidecarMaxSessionSeconds(mode, pool string) int {
+	if seconds := c.Sidecar.ModeMaxSessionSeconds[mode]; seconds > 0 {
+		return seconds
+	}
+	if mode != "research" {
+		return 0
+	}
+	if p, ok := c.InnerLLM.Pools[pool]; ok {
+		return min(DefaultResearchMaxSessionSeconds, p.AgentSessionCap())
+	}
+	return DefaultResearchMaxSessionSeconds
 }
 
 // SidecarModeMaxTurns returns the configured per-mode L2 turn cap, or 0 to use

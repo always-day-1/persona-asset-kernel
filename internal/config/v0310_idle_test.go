@@ -57,3 +57,50 @@ func TestAgentTimeoutSettingsRejectInvalidValues(t *testing.T) {
 		}
 	}
 }
+
+func TestModeMaxSessionSecondsDefaultsAndValidation(t *testing.T) {
+	cfg, err := ParseBytes(agentPoolYAML(""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.SidecarMaxSessionSeconds("research", "worker"); got != DefaultResearchMaxSessionSeconds {
+		t.Fatalf("default research cap: got %d, want %d", got, DefaultResearchMaxSessionSeconds)
+	}
+	if got := cfg.SidecarMaxSessionSeconds("code", "worker"); got != 0 {
+		t.Fatalf("default code cap must delegate to pool, got %d", got)
+	}
+	if got := cfg.SidecarMaxSessionSeconds("doc", "worker"); got != 0 {
+		t.Fatalf("default doc cap must delegate to pool, got %d", got)
+	}
+
+	// Lower pool cap bounds default research cap.
+	cfgLow, err := ParseBytes(agentPoolYAML("      agent_idle_timeout_seconds: 120\n      agent_max_session_seconds: 480\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfgLow.SidecarMaxSessionSeconds("research", "worker"); got != 480 {
+		t.Fatalf("lower pool cap must bound research default: got %d, want 480", got)
+	}
+
+	// Explicit sidecar.mode_max_session_seconds overrides default.
+	cfgExp, err := ParseBytes(agentPoolYAML("sidecar:\n  mode_max_session_seconds:\n    research: 540\n    code: 2400\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfgExp.SidecarMaxSessionSeconds("research", "worker"); got != 540 {
+		t.Fatalf("explicit research cap: got %d, want 540", got)
+	}
+	if got := cfgExp.SidecarMaxSessionSeconds("code", "worker"); got != 2400 {
+		t.Fatalf("explicit code cap: got %d, want 2400", got)
+	}
+
+	for extra, want := range map[string]string{
+		"sidecar:\n  mode_max_session_seconds:\n    audit: 600\n":    "unsupported mode",
+		"sidecar:\n  mode_max_session_seconds:\n    research: 120\n": "mode_max_session_seconds",
+		"sidecar:\n  mode_max_session_seconds:\n    code: 9000\n":    "mode_max_session_seconds",
+	} {
+		if _, err := ParseBytes(agentPoolYAML(extra)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("%q: expected error naming %q, got %v", extra, want, err)
+		}
+	}
+}

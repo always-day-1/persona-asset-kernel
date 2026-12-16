@@ -80,11 +80,14 @@ func TestIdleStoppedResearchKeepsTimeoutRecoveryAndLabelsStop(t *testing.T) {
 	if gate := res.Payload["redaction_gate"].(map[string]any); gate["passed"] != true {
 		t.Fatalf("recovered result skipped the outbound gate: %+v", gate)
 	}
-	// In idle mode the research prompt names the idle and safety limits, not
-	// the 300 s pool wall clock the model cannot pace against.
+	// In idle mode the research prompt names the idle and per-mode research
+	// safety limits (600 s), not the 300 s pool wall clock.
 	system := client.reqs[0].SystemPrompt
-	if strings.Contains(system, "300s wall-clock") || !strings.Contains(system, "no progress for 300s") || !strings.Contains(system, "1800s safety limit") {
-		t.Fatalf("research prompt still paces by the wall clock: %s", system)
+	if strings.Contains(system, "300s wall-clock") || !strings.Contains(system, "no progress for 300s") || !strings.Contains(system, "600s safety limit") {
+		t.Fatalf("research prompt still paces by the wall clock or wrong cap: %s", system)
+	}
+	if client.reqs[0].Agent.SessionCapSeconds != config.DefaultResearchMaxSessionSeconds || client.reqs[0].Agent.MaxTurns != defaultResearchMaxTurns {
+		t.Fatalf("research agent spec mismatch: cap=%d turns=%d", client.reqs[0].Agent.SessionCapSeconds, client.reqs[0].Agent.MaxTurns)
 	}
 }
 

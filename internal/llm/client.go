@@ -353,11 +353,16 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 }
 
 // agentSessionLimit returns the deadline of one agent session. In wall mode
-// it is the pool or per-mode wall clock; in idle mode it is only the safety
-// limit, and the idle watchdog in callAgent ends a stalled session earlier.
+// it is the pool or per-mode wall clock; in idle mode it is the pool or
+// per-mode safety limit, and the idle watchdog in callAgent ends a stalled
+// session earlier.
 func agentSessionLimit(pool config.LLMPoolConfig, spec *AgentSpec) time.Duration {
 	if !pool.WallClockAgentTimeout() {
-		return time.Duration(pool.AgentSessionCap()) * time.Second
+		capSec := pool.AgentSessionCap()
+		if spec != nil && spec.SessionCapSeconds > 0 {
+			capSec = spec.SessionCapSeconds
+		}
+		return time.Duration(capSec) * time.Second
 	}
 	timeout := time.Duration(pool.AgentTimeoutSeconds) * time.Second
 	if spec != nil && spec.SessionTimeoutSeconds > 0 {

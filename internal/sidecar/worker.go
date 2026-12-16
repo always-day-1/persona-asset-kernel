@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	defaultResearchMaxTurns = 20
+	defaultResearchMaxTurns = 16
 	defaultDocMaxTurns      = 18
 	defaultCodeMaxTurns     = 36
 	maxSynthesisNoteRunes   = 28000
@@ -1434,6 +1434,19 @@ func (e *defaultSessionExecutor) sessionTimeout(req mcp.SidecarWorkerRequest) in
 	return e.cfg.SidecarSessionTimeout(req.Mode, pool)
 }
 
+// sessionCap returns the configured per-mode idle safety cap, or 0 to keep the
+// pool's agent_max_session_seconds.
+func (e *defaultSessionExecutor) sessionCap(req mcp.SidecarWorkerRequest) int {
+	if e.cfg == nil {
+		return 0
+	}
+	pool := strings.TrimSpace(req.Pool)
+	if pool == "" {
+		pool = e.cfg.InnerLLM.DefaultPool
+	}
+	return e.cfg.SidecarMaxSessionSeconds(req.Mode, pool)
+}
+
 // effectiveSessionTimeoutSeconds resolves the wall-clock limit actually
 // enforced for this session so prompts can state a realistic soft-stop budget.
 func (e *defaultSessionExecutor) effectiveSessionTimeoutSeconds(req mcp.SidecarWorkerRequest) int {
@@ -1494,9 +1507,13 @@ type sessionPrompt struct {
 func (e *defaultSessionExecutor) sessionBudget(req mcp.SidecarWorkerRequest, softPct, minSoft int) sessionPrompt {
 	pool, ok := e.agentPool(req)
 	if ok && !pool.WallClockAgentTimeout() {
+		capSec := e.sessionCap(req)
+		if capSec <= 0 {
+			capSec = pool.AgentSessionCap()
+		}
 		return sessionPrompt{
 			limits: fmt.Sprintf(" (the kernel also ends a session that shows no progress for %ds, and any session at its %ds safety limit)",
-				pool.AgentIdleTimeout(), pool.AgentSessionCap()),
+				pool.AgentIdleTimeout(), capSec),
 		}
 	}
 	timeoutSec := e.effectiveSessionTimeoutSeconds(req)
@@ -1723,6 +1740,7 @@ func (e *defaultSessionExecutor) executeResearchAgent(ctx context.Context, req m
 			ReadOnly:              true,
 			MaxTurns:              maxTurns,
 			SessionTimeoutSeconds: e.sessionTimeout(req),
+			SessionCapSeconds:     e.sessionCap(req),
 		},
 	})
 	if isPolicyDenied(err) {
@@ -1811,6 +1829,7 @@ func (e *defaultSessionExecutor) runDocAgentInWorkspace(
 			ReadOnly:              false,
 			MaxTurns:              maxTurns,
 			SessionTimeoutSeconds: e.sessionTimeout(req),
+			SessionCapSeconds:     e.sessionCap(req),
 			ExtraMounts:           roMounts,
 		},
 	})
@@ -1901,6 +1920,7 @@ func (e *defaultSessionExecutor) runCodeAgentInCopy(ctx context.Context, req mcp
 			ReadOnly:              false,
 			MaxTurns:              maxTurns,
 			SessionTimeoutSeconds: e.sessionTimeout(req),
+			SessionCapSeconds:     e.sessionCap(req),
 		},
 	})
 	if err != nil {

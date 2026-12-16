@@ -175,12 +175,84 @@ func TestAgentSessionLimitByMode(t *testing.T) {
 	if got := agentSessionLimit(pool, spec); got != 2400*time.Second {
 		t.Fatalf("configured safety limit ignored, got %s", got)
 	}
+	specCap := &AgentSpec{SessionTimeoutSeconds: 900, SessionCapSeconds: 600}
+	if got := agentSessionLimit(pool, specCap); got != 600*time.Second {
+		t.Fatalf("per-mode idle safety cap ignored, got %s", got)
+	}
 	pool.AgentTimeoutMode = config.AgentTimeoutModeWall
 	if got := agentSessionLimit(pool, nil); got != 300*time.Second {
 		t.Fatalf("wall mode must keep the pool wall clock, got %s", got)
 	}
-	if got := agentSessionLimit(pool, spec); got != 900*time.Second {
-		t.Fatalf("wall mode must keep the per-mode wall clock, got %s", got)
+	if got := agentSessionLimit(pool, specCap); got != 900*time.Second {
+		t.Fatalf("wall mode must ignore SessionCapSeconds and keep per-mode wall clock, got %s", got)
+	}
+}
+
+func TestIdleModePerModeSessionCapEndsSession(t *testing.T) {
+	gateway, _ := fakeGateway(t)
+	t.Setenv("ASSET_KERNEL_INNER_API_KEY", "fixture")
+	pool := idlePool(t, gateway.URL)
+	pool.AgentIdleTimeoutSeconds = 60
+	pool.AgentMaxSessionSeconds = 60
+	router := NewRouter(config.InnerLLMConfig{DefaultPool: "worker", Pools: map[string]config.LLMPoolConfig{"worker": pool}})
+	spec := scriptLauncher(t, "set -- route-a\n"+callRelay+"while true; do echo '{\"type\":\"system\"}'; sleep 0.2; done\n", nil)
+	spec.SessionCapSeconds = 2
+	started := time.Now()
+	resp, err := router.Complete(context.Background(), CompletionRequest{UserPrompt: "run", Agent: spec})
+	took := time.Since(started)
+	if !errors.Is(err, context.DeadlineExceeded) || IsAgentIdleTimeout(err) || took > 6*time.Second {
+		t.Fatalf("per-mode cap did not end session: %v after %s", err, took)
+	}
+	if resp.Agent == nil || resp.Agent.StopReason != StopReasonSessionCap {
+		t.Fatalf("per-mode cap stop not labelled: %+v", resp.Agent)
+	}
+}
+
+func TestTruncatedSessionRecordsRelayUsageInTrace(t *testing.T) {
+	var calls int
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls <= 2 {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":1000,\"cache_read_input_tokens\":4000,\"cache_creation_input_tokens\":500}}}\n\n"))
+			_, _ = w.Write([]byte("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":250}}\n\n"))
+			_, _ = w.Write([]byte("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"type":"message","usage":{"input_tokens":300,"output_tokens":100,"cache_read_input_tokens":2000}}`))
+	}))
+	t.Cleanup(gateway.Close)
+	t.Setenv("ASSET_KERNEL_INNER_API_KEY", "fixture")
+	trace := filepath.Join(t.TempDir(), "trace")
+	t.Setenv(TraceFileEnv, trace)
+
+	pool := idlePool(t, gateway.URL)
+	pool.AgentIdleTimeoutSeconds = 1
+	// Three completed upstream calls with zero usage in CLI stdout, then stall until idle kill.
+	script := "set -- route-a\n" +
+		callRelay + callRelay + callRelay +
+		`echo '{"type":"assistant","message":{"model":"route-a","content":[{"type":"text","text":"probing"}]}}'` + "\n" +
+		"sleep 30\n"
+	resp, err, _ := runIdleSession(t, context.Background(), pool, script)
+	if !IsAgentIdleTimeout(err) {
+		t.Fatalf("expected idle timeout, got %v", err)
+	}
+	// Expected totals: 2*(1000+250+4000+500) + (300+100+2000) = 11500 + 2400 = 13900
+	if resp.Usage.PromptTokens != 2300 || resp.Usage.CompletionTokens != 600 ||
+		resp.Usage.CacheReadTokens != 10000 || resp.Usage.CacheCreationTokens != 1000 ||
+		resp.Usage.TotalTokens != 13900 {
+		t.Fatalf("truncated session lost relay usage: %+v", resp.Usage)
+	}
+	lines := readTraceLines(t, trace)
+	if len(lines) != 1 {
+		t.Fatalf("expected 1 trace line, got %d", len(lines))
+	}
+	if got := int(lines[0]["total_tokens"].(float64)); got != 13900 {
+		t.Fatalf("trace total_tokens: got %d, want 13900 (%+v)", got, lines[0])
+	}
+	if got := int(lines[0]["cache_read_tokens"].(float64)); got != 10000 {
+		t.Fatalf("trace cache_read_tokens: got %d, want 10000", got)
 	}
 }
 
