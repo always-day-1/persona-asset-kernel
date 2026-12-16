@@ -146,7 +146,7 @@ func parseAgentStreamWithWorkDir(raw []byte, workDir string) agentStream {
 	editTools := make(map[string]bool)
 	workPrefix := ""
 	if trimmed := strings.TrimSpace(workDir); trimmed != "" {
-		if real, err := filepath.EvalSymlinks(trimmed); err == nil && real != "" {
+		if real, err := canonicalPath(trimmed); err == nil && real != "" {
 			workPrefix = filepath.Clean(real)
 		} else {
 			workPrefix = filepath.Clean(trimmed)
@@ -768,18 +768,19 @@ func (relay *modelRelay) validSessionToken(r *http.Request) bool {
 }
 
 func (relay *modelRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodHead && r.URL.Path == "/" && r.URL.RawQuery == "" && !r.URL.ForceQuery {
-		// Newer Claude Code builds send a bare HEAD / liveness probe to
-		// ANTHROPIC_BASE_URL during multi-turn sessions; answer locally without
-		// forwarding upstream or flagging a model-whitelist violation.
-		w.WriteHeader(http.StatusNoContent)
+	if !relay.validSessionToken(r) {
+		// Reject unauthenticated probes on shared loopback before handling
+		// HEAD / or model routes, without tripping relay.violations so foreign
+		// same-user processes cannot DoS or fingerprint the active L2 session
+		// (this also safely absorbs Claude Code's fire-and-forget HEAD / warm-up).
+		http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
 		return
 	}
-	if !relay.validSessionToken(r) {
-		// Reject unauthenticated probes on shared loopback without tripping
-		// relay.violations so foreign same-user processes cannot DoS the
-		// active L2 session or hijack the upstream credential.
-		http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
+	if r.Method == http.MethodHead && r.URL.Path == "/" && r.URL.RawQuery == "" && !r.URL.ForceQuery {
+		// Newer Claude Code builds send a bare HEAD / liveness/preconnect probe
+		// to ANTHROPIC_BASE_URL; answer locally after session authentication
+		// without forwarding upstream or flagging a model-whitelist violation.
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	if r.Method != http.MethodPost || r.URL.Path != "/v1/messages" && r.URL.Path != "/v1/messages/count_tokens" {
@@ -1009,7 +1010,7 @@ func darwinScratchBase() string {
 		return ""
 	}
 	tmp := os.TempDir()
-	if real, err := filepath.EvalSymlinks(tmp); err == nil && real != "" {
+	if real, err := canonicalPath(tmp); err == nil && real != "" {
 		tmp = real
 	}
 	// macOS sockaddr_un.sun_path limit is 104 bytes (103 + NUL). Keep ample room
@@ -1047,7 +1048,7 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 	}
 	self, err := os.Executable()
 	if err == nil {
-		self, err = filepath.EvalSymlinks(self)
+		self, err = canonicalPath(self)
 	}
 	if err != nil {
 		return resp, denied
@@ -1062,7 +1063,7 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 		return resp, err
 	}
 	defer forceRemoveAll(scratch)
-	if real, rerr := filepath.EvalSymlinks(scratch); rerr == nil {
+	if real, rerr := canonicalPath(scratch); rerr == nil {
 		scratch = real
 	}
 	run, home := filepath.Join(scratch, "run"), filepath.Join(scratch, "home")

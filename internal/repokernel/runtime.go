@@ -15,6 +15,9 @@ import (
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
 )
 
+// isTrustedDarwinPackageDir allows Homebrew's 0775 admin/wheel install
+// subtrees under /opt/homebrew and /usr/local while explicitly excluding
+// mutable runtime state/config directories such as etc, var, and tmp.
 func isTrustedDarwinPackageDir(dir string, info os.FileInfo, stat *syscall.Stat_t, uid uint32) bool {
 	if runtime.GOOS != "darwin" {
 		return false
@@ -28,8 +31,22 @@ func isTrustedDarwinPackageDir(dir string, info os.FileInfo, stat *syscall.Stat_
 	if stat.Gid != 0 && stat.Gid != 80 {
 		return false
 	}
-	return dir == "/opt/homebrew" || strings.HasPrefix(dir, "/opt/homebrew/") ||
-		dir == "/usr/local" || strings.HasPrefix(dir, "/usr/local/")
+	lower := strings.ToLower(filepath.Clean(dir))
+	for _, prefix := range []string{"/opt/homebrew", "/usr/local"} {
+		if lower == prefix {
+			return true
+		}
+		if !strings.HasPrefix(lower, prefix+"/") {
+			continue
+		}
+		first, _, _ := strings.Cut(strings.TrimPrefix(lower, prefix+"/"), "/")
+		switch first {
+		case "bin", "sbin", "cellar", "caskroom", "opt", "frameworks", "lib", "libexec", "include", "share":
+			return true
+		}
+		return false
+	}
+	return false
 }
 
 func trustedDirectoryFor(dir string, allowCurrentUser bool) bool {
@@ -71,7 +88,7 @@ func trustedExecutable(name string) (string, error) {
 		if !trustedDirectoryFor(dir, allowUser) {
 			continue
 		}
-		real, err := filepath.EvalSymlinks(filepath.Join(dir, name))
+		real, err := canonicalPath(filepath.Join(dir, name))
 		if err != nil || !trustedDirectoryFor(filepath.Dir(real), allowUser) {
 			continue
 		}

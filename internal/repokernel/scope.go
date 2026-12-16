@@ -18,7 +18,7 @@ func canonicalDir(path string) (string, error) {
 	if !filepath.IsAbs(path) {
 		return "", errScope
 	}
-	real, err := filepath.EvalSymlinks(path)
+	real, err := canonicalPath(path)
 	if err != nil || real == string(filepath.Separator) {
 		return "", errScope
 	}
@@ -114,7 +114,7 @@ func safeJoin(base, rel string) (string, error) {
 		if err != nil || (!info.IsDir() && !info.Mode().IsRegular()) {
 			return "", errScope
 		}
-		real, err := filepath.EvalSymlinks(current)
+		real, err := canonicalPath(current)
 		if err != nil || real != current || !hasPathPrefix(real, root) {
 			return "", errScope
 		}

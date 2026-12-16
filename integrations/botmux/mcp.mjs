@@ -559,7 +559,7 @@ export default async function register(pi) {
 
 function invokedDirectly() {
   try {
-    return !!process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
+    return !!process.argv[1] && (realpathSync.native ?? realpathSync)(process.argv[1]) === fileURLToPath(import.meta.url);
   } catch {
     return false;
   }

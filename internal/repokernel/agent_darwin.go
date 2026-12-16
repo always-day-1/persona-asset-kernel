@@ -29,7 +29,7 @@ func resolveRealPath(p string) (string, bool, error) {
 	if p == "" || !filepath.IsAbs(p) || strings.ContainsAny(p, "\x00\r\n") {
 		return "", false, errScope
 	}
-	real, err := filepath.EvalSymlinks(p)
+	real, err := canonicalPath(p)
 	if err != nil {
 		return "", false, err
 	}
@@ -580,7 +580,7 @@ func buildDarwinSeatbeltProfile(spec darwinSeatbeltSpec) (string, error) {
 				".ssh", ".aws", ".gnupg", ".kube", ".persona", ".docker",
 				".claude", ".codex", ".netrc", ".git-credentials", "Library/Keychains",
 			} {
-				fullSecret := filepath.Join(realHome, secretDir)
+				fullSecret := canonicalizeDarwinPath(filepath.Join(realHome, secretDir))
 				q, err := sbQuote(fullSecret)
 				if err != nil {
 					return "", err
@@ -590,7 +590,7 @@ func buildDarwinSeatbeltProfile(spec darwinSeatbeltSpec) (string, error) {
 			// If a single-binary CLI executable lives under ~/.claude, re-allow
 			// read-only access to that exact binary path only (npm installs with
 			// sibling node_modules should be placed outside ~/.claude).
-			claudeRoot := filepath.Join(realHome, ".claude")
+			claudeRoot := canonicalizeDarwinPath(filepath.Join(realHome, ".claude"))
 			for _, rf := range spec.readFiles {
 				if hasPathPrefix(rf, claudeRoot) {
 					q, err := sbQuote(rf)
@@ -603,7 +603,7 @@ func buildDarwinSeatbeltProfile(spec darwinSeatbeltSpec) (string, error) {
 		}
 	}
 	for _, f := range spec.denySensitiveFiles {
-		q, err := sbQuote(f)
+		q, err := sbQuote(canonicalizeDarwinPath(f))
 		if err != nil {
 			return "", err
 		}

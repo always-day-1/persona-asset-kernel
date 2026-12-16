@@ -16,6 +16,7 @@ import {
   checkedFile,
   checkedTree,
   detectHostConflicts,
+  isTrustedDarwinPackageDir,
   loadConfig,
   runPreflightCheck,
   withKernelMcp,
@@ -1128,4 +1129,110 @@ test('v0.3.10 default L1 call timeout outlasts the kernel session safety limit',
   assert.equal(callTimeout(), 2_400_000);
   process.env.ASSET_KERNEL_L1_CALL_TIMEOUT_MS = '3000000';
   assert.equal(callTimeout(), 3_000_000);
+});
+
+test('darwin APFS case-insensitive canonicalization via realpathSync.native blocks controlled-cwd and mismatched-case Seatbelt bypasses', { skip: !isDarwin || sandboxSkip }, async t => {
+  const dir = mkdtempSync(join('/private/tmp', 'bm-apfs-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const realDir = realpathSync.native(dir);
+  const mixedControlled = join(realDir, 'MixedCaseControlled');
+  const workDir = join(realDir, 'OpenWork');
+  const sockDir = join(realDir, 'run');
+  const homeDir = join(realDir, 'home');
+  for (const d of [mixedControlled, workDir, sockDir, homeDir]) mkdirSync(d, { recursive: true });
+  chmodSync(sockDir, 0o700);
+  const secretFile = join(mixedControlled, 'Secret.txt');
+  writeFileSync(secretFile, 'APFS_BOTMUX_CANARY\n');
+
+  const lowerControlled = join(realDir, 'mixedcasecontrolled');
+  const upperControlled = join(realDir, 'MIXEDCASECONTROLLED');
+  if (!existsSync(lowerControlled)) {
+    t.skip('filesystem is case-sensitive');
+    return;
+  }
+
+  const l1 = join(sockDir, 'l1.sock');
+  const kernel = await startKernel(l1);
+  t.after(() => kernel.close());
+
+  // Configure controlled_paths with wrong lowercase casing.
+  const cfgPath = writeConfig(realDir, {
+    socket: l1,
+    node,
+    ...sandboxConfigField(),
+    controlled_paths: [lowerControlled],
+  });
+
+  // 1. Launching with exact-case or uppercase cwd inside controlled_paths MUST be denied.
+  for (const badCwd of [mixedControlled, lowerControlled, upperControlled]) {
+    await assert.rejects(
+      () => beforeAgentSpawn(
+        { cliId: 'claude-code', bin: node, args: ['-v'], cwd: badCwd, env: { HOME: homeDir, PATH: process.env.PATH } },
+        { configPath: cfgPath, home: homeDir },
+      ),
+      /Agent working directory is a controlled path/,
+    );
+  }
+
+  // 2. Seatbelt profile uses exact on-disk APFS case and denies exact, lower, and upper reads.
+  const probe = join(workDir, 'probe.mjs');
+  writeFileSync(probe, `
+import { readFileSync } from 'node:fs';
+const tryRead = p => { try { return readFileSync(p, 'utf8'); } catch (e) { return 'ERR:' + e.code; } };
+process.stdout.write(JSON.stringify({
+  exact: tryRead(${JSON.stringify(secretFile)}),
+  lower: tryRead(${JSON.stringify(join(lowerControlled, 'secret.txt'))}),
+  upper: tryRead(${JSON.stringify(join(upperControlled, 'SECRET.TXT'))}),
+}));
+`);
+  const plan = await beforeAgentSpawn(
+    { cliId: 'claude-code', bin: node, args: [probe], cwd: workDir, env: { HOME: homeDir, PATH: process.env.PATH } },
+    { configPath: cfgPath, home: homeDir },
+  );
+  const profile = plan.args[1];
+  assert.ok(profile.includes(mixedControlled), `expected exact APFS case ${mixedControlled} in profile`);
+  assert.ok(!profile.includes(lowerControlled), `unexpected wrong lowercase path ${lowerControlled} in profile`);
+
+  const res = await new Promise((resolve, reject) => {
+    const child = spawn(plan.bin, plan.args, { cwd: plan.cwd, env: plan.env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', c => { stdout += c; });
+    child.stderr.on('data', c => { stderr += c; });
+    child.on('error', reject);
+    child.on('exit', code => resolve({ code, stdout, stderr }));
+  });
+  assert.equal(res.code, 0, res.stderr);
+  const out = JSON.parse(res.stdout);
+  assert.equal(out.exact, 'ERR:EPERM');
+  assert.equal(out.lower, 'ERR:EPERM');
+  assert.equal(out.upper, 'ERR:EPERM');
+});
+
+test('darwin Homebrew trust allowlist excludes mutable etc, var, and tmp directories', { skip: !isDarwin }, () => {
+  const uid = process.getuid();
+  const brewInfo = { uid, gid: 80, mode: 0o40775 };
+  for (const dir of [
+    '/opt/homebrew',
+    '/opt/homebrew/bin',
+    '/opt/homebrew/Cellar',
+    '/opt/homebrew/Cellar/node/20/bin',
+    '/opt/homebrew/opt/node/bin',
+    '/usr/local',
+    '/usr/local/bin',
+  ]) {
+    assert.equal(isTrustedDarwinPackageDir(dir, brewInfo), true, `expected ${dir} trusted`);
+  }
+  for (const dir of [
+    '/opt/homebrew/etc',
+    '/opt/homebrew/etc/openssl',
+    '/opt/homebrew/var',
+    '/opt/homebrew/var/log',
+    '/opt/homebrew/VAR/run',
+    '/opt/homebrew/tmp',
+    '/usr/local/etc',
+    '/usr/local/var',
+  ]) {
+    assert.equal(isTrustedDarwinPackageDir(dir, brewInfo), false, `expected ${dir} denied`);
+  }
 });

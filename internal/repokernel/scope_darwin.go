@@ -86,7 +86,7 @@ func pinDir(root, dirRel string, created *[]string) (*os.File, error) {
 		if err != nil {
 			return nil, err
 		}
-		nextReal, err := filepath.EvalSymlinks(nextPath)
+		nextReal, err := darwinFGetPathFD(int(next.Fd()))
 		if err != nil || nextReal != nextPath || !hasPathPrefix(nextReal, root) {
 			next.Close()
 			return nil, errScope

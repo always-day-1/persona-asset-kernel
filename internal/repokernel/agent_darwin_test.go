@@ -11,7 +11,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/llm"
 )
@@ -362,5 +364,154 @@ func TestDarwinExecutableRejectsGoInsideControlledPaths(t *testing.T) {
 	k := New(repoTestConfig(realCtrl), nil)
 	if got, err := k.executable("go"); err == nil {
 		t.Fatalf("trusted go inside controlled_paths: %q", got)
+	}
+}
+
+func TestDarwinAPFSCaseInsensitiveCanonicalAndSeatbeltDeny(t *testing.T) {
+	base, err := os.MkdirTemp("/private/tmp", "ak-apfs-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	realBase, err := canonicalPath(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mixedCtrl := filepath.Join(realBase, "MixedCaseControlled")
+	siblingSecret := filepath.Join(mixedCtrl, "SiblingSecretRepo")
+	workRepo := filepath.Join(mixedCtrl, "WorkRepo")
+	for _, d := range []string{siblingSecret, workRepo} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	secretFile := filepath.Join(siblingSecret, "TopSecret.txt")
+	if err := os.WriteFile(secretFile, []byte("APFS_CASE_CANARY_991\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workRepo, "ok.txt"), []byte("WORK_OK\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify F_GETPATH canonicalization recovers exact disk case even for
+	// mode 0000 files and Unix domain sockets on case-insensitive APFS.
+	zeroFile := filepath.Join(siblingSecret, "ZeroMode.key")
+	if err := os.WriteFile(zeroFile, []byte("k"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(zeroFile, 0o600) })
+
+	sockPath := filepath.Join(siblingSecret, "TestSock.sock")
+	sockLn, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sockLn.Close() })
+
+	lowerCtrl := filepath.Join(realBase, "mixedcasecontrolled")
+	lowerZero := filepath.Join(lowerCtrl, "siblingsecretrepo", "zeromode.key")
+	lowerSock := filepath.Join(lowerCtrl, "siblingsecretrepo", "testsock.sock")
+
+	// Skip case-insensitive assertions only if this test volume is case-sensitive APFS.
+	if _, statErr := os.Stat(lowerCtrl); statErr != nil {
+		t.Skip("filesystem is case-sensitive")
+	}
+	gotCtrl, err := canonicalPath(lowerCtrl)
+	if err != nil || gotCtrl != mixedCtrl {
+		t.Fatalf("canonicalPath(lowerCtrl) = %q (err=%v), want exact disk case %q", gotCtrl, err, mixedCtrl)
+	}
+	gotZero, err := canonicalPath(lowerZero)
+	if err != nil || gotZero != zeroFile {
+		t.Fatalf("canonicalPath(0000 file) = %q (err=%v), want %q", gotZero, err, zeroFile)
+	}
+	gotSock, err := canonicalPath(lowerSock)
+	if err != nil || gotSock != sockPath {
+		t.Fatalf("canonicalPath(unix socket) = %q (err=%v), want %q", gotSock, err, sockPath)
+	}
+
+	// Configure controlled_paths with wrong lowercase casing; kernel & Seatbelt
+	// must still canonicalize to MixedCaseControlled and deny sibling reads across
+	// exact, lowercase, and uppercase paths while allowing WorkRepo.
+	k := New(repoTestConfig(lowerCtrl), nil)
+	if _, err := k.executable("sandbox-exec"); err != nil {
+		t.Skip(err)
+	}
+	probe := `set -u
+cat "` + filepath.Join(workRepo, "ok.txt") + `" >/dev/null && echo "work=OK" || echo "work=FAIL"
+cat "` + secretFile + `" 2>/dev/null && echo "exact=LEAK" || echo "exact=DENIED"
+cat "` + filepath.Join(lowerCtrl, "siblingsecretrepo", "topsecret.txt") + `" 2>/dev/null && echo "lower=LEAK" || echo "lower=DENIED"
+cat "` + filepath.Join(realBase, "MIXEDCASECONTROLLED", "SIBLINGSECRETREPO", "TOPSECRET.TXT") + `" 2>/dev/null && echo "upper=LEAK" || echo "upper=DENIED"
+`
+	launcher := k.ReadOnlyAgentLauncher(workRepo, "")
+	cmd, err := launcher(context.Background(), nil, []string{"/bin/sh", "-c", probe}, []string{"PATH=/usr/bin:/bin"})
+	if err != nil {
+		t.Fatalf("launcher failed: %v", err)
+	}
+	if len(cmd.Args) < 3 || !strings.Contains(cmd.Args[2], mixedCtrl) {
+		t.Fatalf("expected Seatbelt profile to contain exact APFS case %q:\n%s", mixedCtrl, strings.Join(cmd.Args, " "))
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("sandbox probe failed: %v\n%s", err, string(out))
+	}
+	text := string(out)
+	for _, want := range []string{"work=OK", "exact=DENIED", "lower=DENIED", "upper=DENIED"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing %q in APFS sandbox probe output:\n%s", want, text)
+		}
+	}
+}
+
+type fakeBrewDirInfo struct {
+	mode os.FileMode
+	stat *syscall.Stat_t
+}
+
+func (f fakeBrewDirInfo) Name() string       { return "dir" }
+func (f fakeBrewDirInfo) Size() int64        { return 0 }
+func (f fakeBrewDirInfo) Mode() os.FileMode  { return os.ModeDir | f.mode }
+func (f fakeBrewDirInfo) ModTime() time.Time { return time.Time{} }
+func (f fakeBrewDirInfo) IsDir() bool        { return true }
+func (f fakeBrewDirInfo) Sys() any           { return f.stat }
+
+func TestDarwinHomebrewTrustExcludesEtcAndVar(t *testing.T) {
+	uid := uint32(os.Geteuid())
+	stat := &syscall.Stat_t{Uid: uid, Gid: 80}
+	info := fakeBrewDirInfo{mode: 0o775, stat: stat}
+
+	allowed := []string{
+		"/opt/homebrew",
+		"/opt/homebrew/bin",
+		"/opt/homebrew/Cellar",
+		"/opt/homebrew/Cellar/go/1.23.0/libexec/bin",
+		"/opt/homebrew/opt/node/bin",
+		"/opt/homebrew/Frameworks",
+		"/usr/local",
+		"/usr/local/bin",
+		"/usr/local/Cellar/git/2.46/bin",
+	}
+	for _, dir := range allowed {
+		if !isTrustedDarwinPackageDir(dir, info, stat, uid) {
+			t.Fatalf("expected Homebrew package dir %q to be trusted", dir)
+		}
+	}
+	denied := []string{
+		"/opt/homebrew/etc",
+		"/opt/homebrew/etc/openssl@3",
+		"/opt/homebrew/var",
+		"/opt/homebrew/var/log",
+		"/opt/homebrew/VAR/run",
+		"/opt/homebrew/ETC/certs",
+		"/opt/homebrew/tmp",
+		"/usr/local/etc",
+		"/usr/local/var",
+		"/usr/local/var/run",
+		"/Users/other/bin",
+	}
+	for _, dir := range denied {
+		if isTrustedDarwinPackageDir(dir, info, stat, uid) {
+			t.Fatalf("mutable/non-package dir %q must NOT be trusted", dir)
+		}
 	}
 }

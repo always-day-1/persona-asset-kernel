@@ -406,25 +406,37 @@ func TestHostLoopbackRelayRequiresSessionTokenAndStripsHostWorkDir(t *testing.T)
 	t.Setenv("ASSET_KERNEL_INNER_API_KEY", "fixture")
 	pool := agentPool(t, gateway.URL)
 	router := NewRouter(config.InnerLLMConfig{DefaultPool: "worker", Pools: map[string]config.LLMPoolConfig{"worker": pool}})
-	hostWork := filepath.Join(t.TempDir(), "host-controlled-repo")
+	hostWork := filepath.Join(t.TempDir(), "HostControlledRepo")
 	if err := os.MkdirAll(hostWork, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	realWork, err := filepath.EvalSymlinks(hostWork)
+	realWork, err := canonicalPath(hostWork)
 	if err != nil {
 		realWork = hostWork
 	}
+	specWorkDir := realWork
+	if runtime.GOOS == "darwin" {
+		// Pass mismatched APFS casing to verify canonicalPath (F_GETPATH)
+		// still strips realWork from collected AgentToolNotes.
+		lowerWork := filepath.Join(filepath.Dir(realWork), strings.ToLower(filepath.Base(realWork)))
+		if _, statErr := os.Stat(lowerWork); statErr == nil {
+			specWorkDir = lowerWork
+		}
+	}
 
-	// 1. Foreign unauthenticated request (wrong/missing token) gets 401 and must
-	//    neither reach upstream nor abort the legitimate session.
+	// 1. Foreign unauthenticated requests (including unauthenticated HEAD /)
+	//    get 401 before route handling and must neither reach upstream nor
+	//    abort the legitimate session; authenticated bare HEAD / returns 204.
 	script := `set -eu
 test "$ANTHROPIC_API_KEY" != "sandbox"
 test "${#ANTHROPIC_API_KEY}" -ge 32
 unauth_code=$(curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d '{"model":"route-a"}' "$ANTHROPIC_BASE_URL/v1/messages")
 test "$unauth_code" = "401"
+unauth_head=$(curl -s -o /dev/null -w '%{http_code}' -I "$ANTHROPIC_BASE_URL/")
+test "$unauth_head" = "401"
 foreign_probe=$(curl -s -o /dev/null -w '%{http_code}' -H 'x-api-key: wrong-token' "$ANTHROPIC_BASE_URL/v1/models")
 test "$foreign_probe" = "401"
-head_code=$(curl -s -o /dev/null -w '%{http_code}' -I "$ANTHROPIC_BASE_URL/")
+head_code=$(curl -s -o /dev/null -w '%{http_code}' -H "x-api-key: $ANTHROPIC_API_KEY" -I "$ANTHROPIC_BASE_URL/")
 test "$head_code" = "204"
 ok_code=$(curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -H "x-api-key: $ANTHROPIC_API_KEY" -d '{"model":"route-a"}' "$ANTHROPIC_BASE_URL/v1/messages")
 test "$ok_code" = "200"
@@ -434,7 +446,7 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"ok","num_turns":1,
 `
 	spec := scriptLauncher(t, script, nil)
 	spec.HostLoopbackRelay = true
-	spec.WorkDir = realWork
+	spec.WorkDir = specWorkDir
 	resp, err := router.Complete(context.Background(), CompletionRequest{UserPrompt: "check", Agent: spec})
 	if err != nil || resp.Content != "ok" {
 		t.Fatalf("host loopback relay session failed: resp=%+v err=%v", resp, err)
@@ -446,7 +458,21 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"ok","num_turns":1,
 		t.Fatalf("expected WorkDir stripped from AgentToolNotes, got %+v", resp.AgentToolNotes)
 	}
 
-	// 2. Authenticated request with an un-whitelisted model MUST still fail closed with POLICY_DENIED.
+	// 2. Authenticated HEAD / with query MUST fail closed with 403 POLICY_DENIED.
+	badHeadScript := `set -eu
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "x-api-key: $ANTHROPIC_API_KEY" -I "$ANTHROPIC_BASE_URL/?leak=1")
+test "$code" = "403"
+ok_code=$(curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -H "x-api-key: $ANTHROPIC_API_KEY" -d '{"model":"route-a"}' "$ANTHROPIC_BASE_URL/v1/messages")
+test "$ok_code" = "200"
+printf '%s\n' '{"type":"result","subtype":"success","result":"ok","num_turns":1,"modelUsage":{"route-a":{}}}'
+`
+	badHeadSpec := scriptLauncher(t, badHeadScript, nil)
+	badHeadSpec.HostLoopbackRelay = true
+	if _, err := router.Complete(context.Background(), CompletionRequest{UserPrompt: "head-query", Agent: badHeadSpec}); err == nil || !strings.Contains(err.Error(), "POLICY_DENIED") {
+		t.Fatalf("expected POLICY_DENIED for authenticated HEAD /?leak=1, got %v", err)
+	}
+
+	// 3. Authenticated request with an un-whitelisted model MUST still fail closed with POLICY_DENIED.
 	badModelScript := `set -eu
 code=$(curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -H "x-api-key: $ANTHROPIC_API_KEY" -d '{"model":"route-b"}' "$ANTHROPIC_BASE_URL/v1/messages")
 test "$code" = "403"

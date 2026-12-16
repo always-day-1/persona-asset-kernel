@@ -4,7 +4,8 @@ import { basename, dirname, isAbsolute, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_CALL_TIMEOUT_MS, inspectKernel, preflightPolicy } from './mcp.mjs';
 
-const entryFile = realpathSync(fileURLToPath(import.meta.url));
+const canonicalRealpath = realpathSync.native ?? realpathSync;
+const entryFile = canonicalRealpath(fileURLToPath(import.meta.url));
 const root = dirname(entryFile);
 const SUPPORTED_CLIS = ['codex', 'claude-code', 'antigravity', 'pi'];
 const LOCAL_BACKENDS = ['pty', 'tmux'];
@@ -84,22 +85,33 @@ function checkedCanonicalPath(path, errMessage) {
   if (typeof path !== 'string' || !isAbsolute(path) || hasNul(path)) {
     throw Error(errMessage);
   }
-  const real = realpathSync(path);
+  const real = canonicalRealpath(path);
   if (real !== path && !isDarwinSystemAlias(path, real)) {
     throw Error(errMessage);
   }
   return real;
 }
 
-function isTrustedDarwinPackageDir(dir, info) {
+const TRUSTED_DARWIN_BREW_SUBDIRS = new Set([
+  'bin', 'sbin', 'cellar', 'caskroom', 'opt', 'frameworks', 'lib', 'libexec', 'include', 'share',
+]);
+
+export function isTrustedDarwinPackageDir(dir, info) {
   if (!IS_DARWIN) return false;
-  // Homebrew on macOS creates /opt/homebrew and /usr/local subdirectories with
-  // mode 0775 owned by root/current user and group wheel (0) or admin (80).
-  return trustedOwner(info)
-    && (info.gid === 0 || info.gid === 80)
-    && !(info.mode & 0o002)
-    && (dir === '/opt/homebrew' || dir.startsWith('/opt/homebrew/')
-      || dir === '/usr/local' || dir.startsWith('/usr/local/'));
+  // Homebrew on macOS creates /opt/homebrew and /usr/local install subtrees
+  // with mode 0775 owned by root/current user and group wheel (0) or admin (80).
+  // Explicitly exclude mutable runtime state/config dirs such as etc, var, tmp.
+  if (!trustedOwner(info) || (info.gid !== 0 && info.gid !== 80) || (info.mode & 0o002)) {
+    return false;
+  }
+  const lower = dir.toLowerCase();
+  for (const prefix of ['/opt/homebrew', '/usr/local']) {
+    if (lower === prefix) return true;
+    if (!lower.startsWith(`${prefix}/`)) continue;
+    const first = lower.slice(prefix.length + 1).split('/', 1)[0];
+    return TRUSTED_DARWIN_BREW_SUBDIRS.has(first);
+  }
+  return false;
 }
 
 // No directory on the way to a runtime file may be writable by other users
@@ -140,7 +152,7 @@ export function checkedTree(top) {
     const path = pending.pop();
     const info = lstatSync(path);
     if (info.isSymbolicLink()) {
-      if (!inside(realpathSync(path), realTop)) throw Error('Untrusted runtime tree');
+      if (!inside(canonicalRealpath(path), realTop)) throw Error('Untrusted runtime tree');
       continue;
     }
     if (!trustedOwner(info) || (info.mode & 0o022)) throw Error('Untrusted runtime tree');
@@ -521,7 +533,7 @@ export function loadConfig(configPath = join(root, 'config.json')) {
     socket: raw.socket,
     bwrap: raw.bwrap,
     sandboxExec: raw.sandbox_exec ?? (IS_DARWIN ? DEFAULT_DARWIN_SANDBOX_EXEC : undefined),
-    node: raw.node ?? realpathSync(process.execPath),
+    node: raw.node ?? canonicalRealpath(process.execPath),
     callTimeoutMs: raw.call_timeout_seconds ? raw.call_timeout_seconds * 1000 : DEFAULT_CALL_TIMEOUT_MS,
     instructionsFile: raw.instructions_file?.trim(),
     l1PathGuidance: raw.l1_path_guidance !== false,
@@ -568,7 +580,7 @@ function masks(config, home) {
   for (const path of [...config.controlled_paths, ...config.controlled_credential_paths, config.path]) {
     let real;
     try {
-      real = realpathSync(expand(path, home));
+      real = canonicalRealpath(expand(path, home));
     } catch (err) {
       if (err.code === 'ENOENT') continue; // nothing to hide yet
       throw err;
@@ -654,7 +666,7 @@ function verifyL1SocketPath(socket) {
   if (typeof socket !== 'string' || !isAbsolute(socket) || hasNul(socket) || basename(socket) !== 'l1.sock') {
     throw Error('L1 socket path must be a canonical absolute path ending in l1.sock');
   }
-  const realSocket = realpathSync(socket);
+  const realSocket = canonicalRealpath(socket);
   if (realSocket !== socket && !isDarwinSystemAlias(socket, realSocket)) {
     throw Error('L1 socket path must be a canonical absolute path ending in l1.sock');
   }
@@ -796,8 +808,8 @@ export async function beforeAgentSpawn(launch, { configPath, home, botmuxHome, b
   const env = sanitizeEnv(rawEnv);
   const hidden = masks(config, effectiveHome);
   const covered = path => hidden.some(mask => (mask.dir ? inside(path, mask.path) : path === mask.path));
-  if ([...runtime.map(p => realpathSync(p)), socketDir].some(covered)) throw Error('Runtime files must stay outside controlled paths');
-  if (covered(realpathSync(cwd))) throw Error('Agent working directory is a controlled path; launch denied');
+  if ([...runtime.map(p => canonicalRealpath(p)), socketDir].some(covered)) throw Error('Runtime files must stay outside controlled paths');
+  if (covered(canonicalRealpath(cwd))) throw Error('Agent working directory is a controlled path; launch denied');
 
   const instructions = loadInstructions(config, effectiveHome);
   const policy = preflightPolicy([...config.controlled_domains, ...config.secrets]);
@@ -910,7 +922,7 @@ export async function runPreflightCheck({
 
 function invokedDirectly() {
   try {
-    return !!process.argv[1] && realpathSync(process.argv[1]) === entryFile;
+    return !!process.argv[1] && canonicalRealpath(process.argv[1]) === entryFile;
   } catch {
     return false;
   }
