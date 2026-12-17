@@ -1462,6 +1462,13 @@ test('L2 temp-root mask folding preserves protection under missing credential an
   assert.ok(bwrapArgs.includes(missingCred), `expected folded ancestor ${missingCred} masked in bwrap args: ${bwrapArgs.join(' ')}`);
   assert.equal(statSync(missingCred).mode & 0o777, 0o700, 'folded missing ancestor must be created 0700');
 
+  const l1 = join(sockDir, 'l1.sock');
+  let kernel;
+  if (!sandboxSkip) {
+    kernel = await startKernel(l1);
+    t.after(() => kernel.close());
+  }
+
   // 2. Mandatory env-derived ASSET_KERNEL_L2_TEMP_ROOT that cannot be created
   //    (read-only 0500 parent dir) MUST fail closed instead of silently skipping.
   if (typeof process.getuid === 'function' && process.getuid() !== 0) {
@@ -1471,7 +1478,7 @@ test('L2 temp-root mask folding preserves protection under missing credential an
     t.after(() => { try { chmodSync(roParent, 0o700); } catch {} });
     const badEnvL2 = join(roParent, 'l2-tmp');
     const envHidden = masks(
-      loadConfig(writeConfig(realBase, { socket: join(sockDir, 'l1.sock'), node, ...sandboxConfigField() })),
+      loadConfig(writeConfig(realBase, { socket: l1, node, ...sandboxConfigField() })),
       homeDir,
       [{ path: badEnvL2, required: true }],
     );
@@ -1481,10 +1488,7 @@ test('L2 temp-root mask folding preserves protection under missing credential an
     );
 
     // On Linux with bwrap, verify beforeAgentSpawn fails closed end-to-end too.
-    if (!isDarwin && !sandboxSkip) {
-      const l1 = join(sockDir, 'l1.sock');
-      const kernel = await startKernel(l1);
-      t.after(() => kernel.close());
+    if (!isDarwin && kernel) {
       const envCfgPath = writeConfig(realBase, {
         socket: l1,
         node,
@@ -1542,10 +1546,7 @@ test('L2 temp-root mask folding preserves protection under missing credential an
   //    folding on pre-existing wide-mode (0755), restrictive (0500), symlink,
   //    or regular-file L2 temp roots (configured, env-derived, or short fallback),
   //    and on uncreatable short-fallback roots.
-  if (!sandboxSkip) {
-    const l1 = join(sockDir, 'l1.sock');
-    const kernel = await startKernel(l1);
-    t.after(() => kernel.close());
+  if (kernel) {
     const baseCfg = writeConfig(realBase, {
       socket: l1,
       node,
