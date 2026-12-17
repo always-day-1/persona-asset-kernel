@@ -34,13 +34,15 @@ import (
 // socket; nothing else inside the sandbox can reach a network.
 const (
 	AgentRelayCommand = "agent-relay"
-	agentWorkDir      = "/work"
-	agentHome         = "/home/agent"
-	agentRunDir       = "/run/agent"
-	agentKernel       = "/opt/kernel/persona-asset-kernel"
-	agentCLI          = "/opt/claude/claude"
-	agentSettings     = "/etc/agent/settings.json"
-	agentListen       = "127.0.0.1:17080"
+	// AgentCLITarget is the canonical virtual mount target of the agent CLI
+	// executable shared between llm.callAgent and platform sandbox launchers.
+	AgentCLITarget = "/opt/claude/claude"
+	agentWorkDir   = "/work"
+	agentHome      = "/home/agent"
+	agentRunDir    = "/run/agent"
+	agentKernel    = "/opt/kernel/persona-asset-kernel"
+	agentSettings  = "/etc/agent/settings.json"
+	agentListen    = "127.0.0.1:17080"
 	// Streaming output carries every turn, not just a final result, so the
 	// stdout cap is sized for a full session rather than one JSON object.
 	agentMaxStdout = 64 << 20
@@ -972,7 +974,7 @@ func agentArgs(pool config.LLMPoolConfig, readOnly bool, maxTurns int, hostLoopb
 		args = []string{agentKernel, AgentRelayCommand, "--listen", agentListen, "--socket", agentRunDir + "/llm.sock", "--"}
 	}
 	args = append(args,
-		agentCLI, "-p", "--output-format", "stream-json", "--verbose",
+		AgentCLITarget, "-p", "--output-format", "stream-json", "--verbose",
 		"--model", pool.Model, "--max-turns", strconv.Itoa(maxTurns),
 		"--setting-sources", "", "--strict-mcp-config", "--mcp-config", `{"mcpServers":{}}`,
 		"--no-session-persistence", "--permission-mode", "bypassPermissions",
@@ -1127,7 +1129,7 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 	defer server.Close()
 
 	mounts := []AgentMount{
-		{Source: self, Target: agentKernel}, {Source: binary, Target: agentCLI},
+		{Source: self, Target: agentKernel}, {Source: binary, Target: AgentCLITarget},
 		{Source: home, Target: agentHome, Writable: true},
 	}
 	if !req.Agent.HostLoopbackRelay {

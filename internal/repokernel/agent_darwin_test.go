@@ -701,3 +701,157 @@ cat "` + filepath.Join(futureCtrl, "late.txt") + `" 2>/dev/null && echo "future=
 		t.Fatalf("verified CLI executable under ~/.claude was not re-allowed:\n%s", profCred)
 	}
 }
+
+// TestDarwinLauncherCLIMountExceptionStrictlyScopedToAgentCLITarget exercises
+// AgentLauncher() end-to-end with real []llm.AgentMount inputs, verifying that:
+//  1. A legitimate read-only executable mounted at llm.AgentCLITarget inside
+//     ~/.claude receives the literal read exception AFTER the ~/.claude deny
+//     and can actually execute under real sandbox-exec while sibling
+//     credentials remain denied.
+//  2. Sibling credentials, writable mounts at llm.AgentCLITarget, wrong mount
+//     targets (such as /opt/kernel/agent-cli), and non-executable files at
+//     llm.AgentCLITarget never receive an exception after the ~/.claude deny.
+func TestDarwinLauncherCLIMountExceptionStrictlyScopedToAgentCLITarget(t *testing.T) {
+	base, err := os.MkdirTemp("/private/tmp", "ak-rk-climnt-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	realBase, err := canonicalDir(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workDir := filepath.Join(realBase, "work")
+	fakeHome := filepath.Join(realBase, "home")
+	claudeLocal := filepath.Join(fakeHome, ".claude", "local")
+	sandboxHome := filepath.Join(realBase, "sbhome")
+	sandboxTmp := filepath.Join(realBase, "sbtmp")
+	for _, d := range []string{workDir, claudeLocal, sandboxHome, sandboxTmp} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	siblingCred := filepath.Join(fakeHome, ".claude", ".credentials.json")
+	if err := os.WriteFile(siblingCred, []byte(`{"token":"CLAUDE_CRED_CANARY"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cliBin := filepath.Join(claudeLocal, "claude")
+	cliScript := "#!/bin/sh\nset -u\necho \"cli=OK\"\nif cat \"" + siblingCred + "\" >/dev/null 2>&1; then echo \"cred=LEAK\"; else echo \"cred=DENIED\"; fi\n"
+	if err := os.WriteFile(cliBin, []byte(cliScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("HOME", fakeHome)
+	k := New(repoTestConfig(workDir), nil)
+	if _, err := k.executable("sandbox-exec"); err != nil {
+		t.Skip(err)
+	}
+	launch := k.AgentLauncher(workDir, "")
+
+	baseMounts := []llm.AgentMount{
+		{Source: sandboxHome, Target: "/home/agent", Writable: true},
+		{Source: sandboxTmp, Target: "/tmp", Writable: true},
+	}
+	claudeDeny := `(deny file-read* file-write* file-read-metadata file-test-existence (subpath "` + filepath.Join(fakeHome, ".claude") + `"))`
+	allowFor := func(p string) string {
+		return `(allow file-read* file-read-metadata file-test-existence (literal "` + p + `"))`
+	}
+	extractProfile := func(cmd *exec.Cmd) string {
+		t.Helper()
+		for i := 0; i+1 < len(cmd.Args); i++ {
+			if cmd.Args[i] == "-p" {
+				return cmd.Args[i+1]
+			}
+		}
+		t.Fatalf("sandbox-exec args missing -p profile: %v", cmd.Args)
+		return ""
+	}
+	afterClaudeDeny := func(prof string) string {
+		t.Helper()
+		idx := strings.Index(prof, claudeDeny)
+		if idx < 0 {
+			t.Fatalf("profile missing ~/.claude deny %s", claudeDeny)
+		}
+		return prof[idx+len(claudeDeny):]
+	}
+
+	// 1. Legitimate read-only executable at llm.AgentCLITarget + sibling credential
+	//    mounted read-only at an unrelated target: ONLY cliBin gets the post-deny
+	//    literal exception, and real sandbox-exec executes cliBin while denying siblingCred.
+	cmd, err := launch(
+		context.Background(),
+		append(append([]llm.AgentMount(nil), baseMounts...),
+			llm.AgentMount{Source: cliBin, Target: llm.AgentCLITarget, Writable: false},
+			llm.AgentMount{Source: siblingCred, Target: "/etc/agent/extra.json", Writable: false},
+		),
+		[]string{llm.AgentCLITarget},
+		[]string{"HOME=/home/agent"},
+	)
+	if err != nil {
+		t.Fatalf("AgentLauncher legitimate CLI mount failed: %v", err)
+	}
+	tail := afterClaudeDeny(extractProfile(cmd))
+	if !strings.Contains(tail, allowFor(cliBin)) {
+		t.Fatalf("missing post-deny literal read exception for llm.AgentCLITarget %s:\n%s", cliBin, tail)
+	}
+	if strings.Contains(tail, allowFor(siblingCred)) {
+		t.Fatalf("sibling credential mount inside ~/.claude received post-deny exception:\n%s", tail)
+	}
+	out, runErr := cmd.CombinedOutput()
+	if runErr != nil {
+		t.Fatalf("sandbox-exec running CLI inside ~/.claude failed: %v\n%s", runErr, string(out))
+	}
+	outStr := string(out)
+	if !strings.Contains(outStr, "cli=OK") || !strings.Contains(outStr, "cred=DENIED") || strings.Contains(outStr, "cred=LEAK") {
+		t.Fatalf("unexpected sandbox-exec output for ~/.claude CLI execution:\n%s", outStr)
+	}
+
+	// 2. Writable mount at llm.AgentCLITarget MUST NOT get the post-deny exception.
+	cmdWritable, err := launch(
+		context.Background(),
+		append(append([]llm.AgentMount(nil), baseMounts...),
+			llm.AgentMount{Source: cliBin, Target: llm.AgentCLITarget, Writable: true},
+		),
+		[]string{"/bin/sh", "-c", "true"},
+		[]string{"HOME=/home/agent"},
+	)
+	if err != nil {
+		t.Fatalf("AgentLauncher writable mount failed: %v", err)
+	}
+	if tail := afterClaudeDeny(extractProfile(cmdWritable)); strings.Contains(tail, allowFor(cliBin)) {
+		t.Fatalf("writable mount at llm.AgentCLITarget received post-deny exception:\n%s", tail)
+	}
+
+	// 3. Wrong target (such as stale /opt/kernel/agent-cli) MUST NOT get the exception.
+	cmdWrongTarget, err := launch(
+		context.Background(),
+		append(append([]llm.AgentMount(nil), baseMounts...),
+			llm.AgentMount{Source: cliBin, Target: "/opt/kernel/agent-cli", Writable: false},
+		),
+		[]string{"/bin/sh", "-c", "true"},
+		[]string{"HOME=/home/agent"},
+	)
+	if err != nil {
+		t.Fatalf("AgentLauncher wrong target failed: %v", err)
+	}
+	if tail := afterClaudeDeny(extractProfile(cmdWrongTarget)); strings.Contains(tail, allowFor(cliBin)) {
+		t.Fatalf("wrong mount target received post-deny exception:\n%s", tail)
+	}
+
+	// 4. Non-executable regular file at llm.AgentCLITarget MUST NOT get the exception.
+	cmdNonExec, err := launch(
+		context.Background(),
+		append(append([]llm.AgentMount(nil), baseMounts...),
+			llm.AgentMount{Source: siblingCred, Target: llm.AgentCLITarget, Writable: false},
+		),
+		[]string{"/bin/sh", "-c", "true"},
+		[]string{"HOME=/home/agent"},
+	)
+	if err != nil {
+		t.Fatalf("AgentLauncher non-exec target failed: %v", err)
+	}
+	if tail := afterClaudeDeny(extractProfile(cmdNonExec)); strings.Contains(tail, allowFor(siblingCred)) {
+		t.Fatalf("non-executable credential file at llm.AgentCLITarget received post-deny exception:\n%s", tail)
+	}
+}

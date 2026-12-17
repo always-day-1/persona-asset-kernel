@@ -15,9 +15,10 @@ type Kernel struct {
 	cfg *config.Config
 	llm llm.Client
 
-	mu      sync.Mutex
-	wtLocks map[string]*sync.Mutex
-	roots   map[string]os.FileInfo
+	mu                 sync.Mutex
+	wtLocks            map[string]*sync.Mutex
+	roots              map[string]os.FileInfo
+	onWorktreeLockWait func(root string)
 }
 
 func New(cfg *config.Config, llmClient llm.Client) *Kernel {
@@ -47,7 +48,11 @@ func (k *Kernel) lockWorktree(root string) func() {
 		l = &sync.Mutex{}
 		k.wtLocks[root] = l
 	}
+	waitHook := k.onWorktreeLockWait
 	k.mu.Unlock()
+	if waitHook != nil {
+		waitHook(root)
+	}
 	l.Lock()
 	return l.Unlock
 }

@@ -10,7 +10,6 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
-	"time"
 )
 
 // TestPublishConfinementAndRollbackUnderConcurrentDirectorySwap stresses
@@ -328,15 +327,28 @@ func TestHarvestWorktreeInPlaceRevalidatesIdentityUnderWorktreeLock(t *testing.T
 	}
 
 	// Case 1: Hold lockWorktree(realRepoA), launch HarvestWorktreeInPlaceForTarget,
-	// flip activeLink to a DIFFERENT writable repo (repoB) while it waits on the
-	// lock, then release. MUST return WORKTREE_BASE_CHANGED and preserve repoB.
+	// wait deterministically until it reaches lockWorktree(realRepoA), flip
+	// activeLink to a DIFFERENT writable repo (repoB), then release. MUST return
+	// REPO_BASE_CHANGED and preserve repoB.
 	unlock := k.lockWorktree(realRepoA)
+	waiting := make(chan struct{}, 1)
+	k.mu.Lock()
+	k.onWorktreeLockWait = func(string) {
+		select {
+		case waiting <- struct{}{}:
+		default:
+		}
+	}
+	k.mu.Unlock()
 	errCh := make(chan error, 1)
 	go func() {
 		_, herr := k.HarvestWorktreeInPlaceForTarget(context.Background(), activeLink, "", []string{"calc/"}, nil, "active", realRepoA, repoAInfo)
 		errCh <- herr
 	}()
-	time.Sleep(50 * time.Millisecond)
+	<-waiting
+	k.mu.Lock()
+	k.onWorktreeLockWait = nil
+	k.mu.Unlock()
 	_ = os.Remove(activeLink)
 	if err := os.Symlink(repoB, activeLink); err != nil {
 		unlock()
@@ -344,7 +356,7 @@ func TestHarvestWorktreeInPlaceRevalidatesIdentityUnderWorktreeLock(t *testing.T
 	}
 	unlock()
 	if herr := <-errCh; !errors.Is(herr, errBaseChanged) {
-		t.Fatalf("expected WORKTREE_BASE_CHANGED after locked swap to different writable repo, got %v", herr)
+		t.Fatalf("expected REPO_BASE_CHANGED after locked swap to different writable repo, got %v", herr)
 	}
 	if data, rerr := os.ReadFile(repoBSentinel); rerr != nil || string(data) != "DO_NOT_DELETE_B\n" {
 		t.Fatalf("repoB untracked sentinel deleted despite locked identity mismatch: %q %v", string(data), rerr)
@@ -357,11 +369,23 @@ func TestHarvestWorktreeInPlaceRevalidatesIdentityUnderWorktreeLock(t *testing.T
 		t.Fatal(err)
 	}
 	unlock = k.lockWorktree(realRepoA)
+	waiting = make(chan struct{}, 1)
+	k.mu.Lock()
+	k.onWorktreeLockWait = func(string) {
+		select {
+		case waiting <- struct{}{}:
+		default:
+		}
+	}
+	k.mu.Unlock()
 	go func() {
 		_, herr := k.HarvestWorktreeInPlaceForTarget(context.Background(), activeLink, "", []string{"calc/"}, nil, "active", realRepoA, repoAInfo)
 		errCh <- herr
 	}()
-	time.Sleep(50 * time.Millisecond)
+	<-waiting
+	k.mu.Lock()
+	k.onWorktreeLockWait = nil
+	k.mu.Unlock()
 	_ = os.Remove(activeLink)
 	if err := os.Symlink(roRepo, activeLink); err != nil {
 		unlock()
@@ -433,14 +457,26 @@ func TestHarvestPublishRevalidatesTargetIdentityUnderWorktreeLock(t *testing.T) 
 		t.Fatal(err)
 	}
 	unlock := k.lockWorktree(baseSnap.root)
+	waiting := make(chan struct{}, 1)
+	k.mu.Lock()
+	k.onWorktreeLockWait = func(string) {
+		select {
+		case waiting <- struct{}{}:
+		default:
+		}
+	}
+	k.mu.Unlock()
 	errCh := make(chan error, 1)
 	go func() {
 		_, herr := k.HarvestCopyResultForTarget(context.Background(), baseSnap, workCopy, nil, nil, true, "active", activeLink)
 		errCh <- herr
 	}()
-	// Give the goroutine time to reach lockWorktree(baseSnap.root), then flip
-	// activeLink to roRepo before releasing the lock.
-	time.Sleep(50 * time.Millisecond)
+	// Wait deterministically until HarvestCopyResultForTarget reaches
+	// lockWorktree(baseSnap.root), then flip activeLink to roRepo before releasing.
+	<-waiting
+	k.mu.Lock()
+	k.onWorktreeLockWait = nil
+	k.mu.Unlock()
 	_ = os.Remove(activeLink)
 	if err := os.Symlink(roRepo, activeLink); err != nil {
 		unlock()

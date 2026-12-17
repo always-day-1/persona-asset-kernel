@@ -155,7 +155,7 @@ func (k *Kernel) agentLauncherWithMode(work, workdir string, readOnly bool) func
 				if m.Writable {
 					writeFiles = append(writeFiles, realSrc)
 				}
-				if m.Target == "/opt/kernel/agent-cli" && !m.Writable {
+				if m.Target == llm.AgentCLITarget && !m.Writable {
 					if info, serr := os.Lstat(realSrc); serr == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 {
 						verifiedCLIBinary = realSrc
 					}
@@ -636,7 +636,7 @@ func buildDarwinSeatbeltProfile(spec darwinSeatbeltSpec) (string, error) {
 			sb.WriteString("(deny file-read* file-write* file-read-metadata file-test-existence (subpath " + q + "))\n")
 		}
 		// Limit the ~/.claude credential-directory exception strictly to the
-		// verified CLI executable mounted at /opt/kernel/agent-cli (never
+		// verified CLI executable mounted at llm.AgentCLITarget (never
 		// arbitrary extra read mounts).
 		claudeRoot, cerr := resolveDarwinBoundaryPath(filepath.Join(realHome, ".claude"))
 		if cerr != nil {

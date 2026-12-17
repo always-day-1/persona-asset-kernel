@@ -1547,11 +1547,12 @@ test('L2 temp-root mask folding preserves protection under missing credential an
   //    or regular-file L2 temp roots (configured, env-derived, or short fallback),
   //    and on uncreatable short-fallback roots.
   if (kernel) {
-    const baseCfg = writeConfig(realBase, {
-      socket: l1,
-      node,
-      ...sandboxConfigField(),
-    });
+    const mkSubCfg = (name, extra = {}) => {
+      const cfgDir = join(realBase, `cfg-${name}`);
+      mkdirSync(cfgDir, { recursive: true });
+      return writeConfig(cfgDir, { socket: l1, node, ...sandboxConfigField(), ...extra });
+    };
+    const baseCfg = mkSubCfg('base');
     const tryLaunch = (cfgFile, extraEnv = {}, opts = {}) => beforeAgentSpawn(
       {
         cliId: 'claude-code',
@@ -1564,7 +1565,7 @@ test('L2 temp-root mask folding preserves protection under missing credential an
     );
 
     // Pre-existing 0755 dir as configured l2_temp_root
-    const wideCfg = writeConfig(realBase, { socket: l1, node, ...sandboxConfigField(), l2_temp_root: wideTarget });
+    const wideCfg = mkSubCfg('wide', { l2_temp_root: wideTarget });
     await assert.rejects(() => tryLaunch(wideCfg), /L2 temp root unavailable; launch denied/);
     assert.equal(statSync(wideTarget).mode & 0o777, 0o755);
 
@@ -1573,7 +1574,7 @@ test('L2 temp-root mask folding preserves protection under missing credential an
     assert.equal(statSync(restrictiveTarget).mode & 0o777, 0o500);
 
     // Pre-existing symlink to valid 0700 dir as configured l2_temp_root
-    const symCfg = writeConfig(realBase, { socket: l1, node, ...sandboxConfigField(), l2_temp_root: symToValid });
+    const symCfg = mkSubCfg('sym', { l2_temp_root: symToValid });
     await assert.rejects(() => tryLaunch(symCfg), /L2 temp root unavailable; launch denied/);
 
     // Pre-existing regular file via ASSET_KERNEL_L2_TEMP_ROOT
