@@ -145,7 +145,7 @@ func TestWorkerRefusesCodeOnReadOnlyAliasAndPrePublishShift(t *testing.T) {
 	wShift := NewWorker(flipCfg, nil, repokernel.New(flipCfg, nil), nil, shiftExec)
 	if _, err := wShift.Run(context.Background(), mcp.SidecarWorkerRequest{
 		Mode: "code", AssetRef: "active", AssetType: "repo", TargetPath: flipLink, TaskBrief: "edit",
-	}); err == nil || !strings.Contains(err.Error(), "WORKTREE_BASE_CHANGED") {
+	}); err == nil || !strings.Contains(err.Error(), "REPO_BASE_CHANGED") {
 		t.Fatalf("pre-publish shift to different writable repo accepted: %v", err)
 	}
 }

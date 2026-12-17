@@ -203,11 +203,15 @@ type createdDir struct {
 }
 
 func replaceObject(snap *wtSnapshot, rel string, expected, target fileState, created *[]createdDir) error {
+	return replaceObjectChecked(snap, rel, expected, target, created, nil)
+}
+
+func replaceObjectChecked(snap *wtSnapshot, rel string, expected, target fileState, created *[]createdDir, expectedDirs map[string]createdDir) error {
 	current, err := os.Lstat(snap.root)
 	if err != nil || !os.SameFile(current, snap.info) {
 		return errBaseChanged
 	}
-	parent, full, err := pinParent(snap.root, rel, created)
+	parent, full, err := pinParentChecked(snap.root, rel, created, expectedDirs)
 	if err != nil {
 		return err
 	}
@@ -242,12 +246,58 @@ func replaceObject(snap *wtSnapshot, rel string, expected, target fileState, cre
 	return renameInPinned(parent, tempHandle, full)
 }
 
+func hasTaintedAncestor(rel string, tainted map[string]bool) bool {
+	if len(tainted) == 0 {
+		return false
+	}
+	norm := filepath.ToSlash(filepath.Clean(rel))
+	for cur := norm; cur != "." && cur != "/" && cur != ""; cur = filepath.ToSlash(filepath.Dir(cur)) {
+		if tainted[cur] {
+			return true
+		}
+		if !strings.Contains(cur, "/") {
+			break
+		}
+	}
+	return false
+}
+
 func restorePaths(before, after *wtSnapshot, paths []string, created []createdDir) error {
 	var failed bool
+	expectedDirs := make(map[string]createdDir, len(created))
+	for _, entry := range created {
+		key := filepath.ToSlash(filepath.Clean(entry.rel))
+		entry.rel = key
+		expectedDirs[key] = entry
+	}
+	// Verify every newly created directory's (dev, ino) identity on a pinned
+	// descriptor BEFORE modifying or unlinking any descendant file. Any mismatch
+	// taints that created subtree so rollback never touches replacement contents.
+	tainted := map[string]bool{}
+	for _, entry := range created {
+		key := filepath.ToSlash(filepath.Clean(entry.rel))
+		if hasTaintedAncestor(key, tainted) {
+			tainted[key] = true
+			failed = true
+			continue
+		}
+		dir, err := pinDirChecked(before.root, key, nil, expectedDirs)
+		if err != nil {
+			tainted[key] = true
+			failed = true
+			continue
+		}
+		_ = dir.Close()
+	}
 	for index := len(paths) - 1; index >= 0; index-- {
 		rel := paths[index]
-		if err := replaceObject(before, rel, after.files[rel], before.files[rel], nil); err != nil {
+		if hasTaintedAncestor(rel, tainted) {
 			failed = true
+			continue
+		}
+		if err := replaceObjectChecked(before, rel, after.files[rel], before.files[rel], nil, expectedDirs); err != nil {
+			failed = true
+			continue
 		}
 		state, err := readState(before.root, rel)
 		if err != nil || !state.equal(before.files[rel]) {
@@ -256,7 +306,12 @@ func restorePaths(before, after *wtSnapshot, paths []string, created []createdDi
 	}
 	for index := len(created) - 1; index >= 0; index-- {
 		entry := created[index]
-		parent, path, err := pinParent(before.root, entry.rel, nil)
+		key := filepath.ToSlash(filepath.Clean(entry.rel))
+		if hasTaintedAncestor(key, tainted) {
+			failed = true
+			continue
+		}
+		parent, path, err := pinParentChecked(before.root, key, nil, expectedDirs)
 		if err != nil {
 			failed = true
 			continue

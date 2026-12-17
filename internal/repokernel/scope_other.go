@@ -15,7 +15,15 @@ func pinParent(_, _ string, _ *[]createdDir) (*os.File, string, error) {
 	return nil, "", errUnsupportedPlatform
 }
 
+func pinParentChecked(_, _ string, _ *[]createdDir, _ map[string]createdDir) (*os.File, string, error) {
+	return nil, "", errUnsupportedPlatform
+}
+
 func pinDir(_, _ string, _ *[]createdDir) (*os.File, error) {
+	return nil, errUnsupportedPlatform
+}
+
+func pinDirChecked(_, _ string, _ *[]createdDir, _ map[string]createdDir) (*os.File, error) {
 	return nil, errUnsupportedPlatform
 }
 

@@ -90,7 +90,7 @@ func openVerifiedPrivateDir(dirPath string, created bool) (os.FileInfo, error) {
 			return nil, fmt.Errorf("L2_TEMP_ROOT_UNAVAILABLE: verify fstat temp root: %w", err)
 		}
 	}
-	if st.Mode&0o077 != 0 {
+	if st.Mode&0o777 != 0o700 {
 		return nil, errors.New("L2_TEMP_ROOT_INVALID: temp root must have mode 0700")
 	}
 	info, err := f.Stat()

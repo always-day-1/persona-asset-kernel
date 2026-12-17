@@ -22,6 +22,7 @@ import {
   loadConfig,
   masks,
   runPreflightCheck,
+  verifyExistingSecureL2TempDir,
   withKernelMcp,
   withL1Instructions,
 } from './index.mjs';
@@ -1505,16 +1506,93 @@ test('L2 temp-root mask folding preserves protection under missing credential an
     }
   }
 
-  // 3. ensureSecureL2TempDir MUST verify directory identity before any chmod:
-  //    symlink and pre-existing 0755 targets are rejected without altering their mode.
+  // 3. ensureSecureL2TempDir & verifyExistingSecureL2TempDir MUST enforce exact
+  //    mode 0700 without mutating pre-existing directories (rejecting 0755, 0500,
+  //    symlinks, and regular files).
   const wideTarget = join(realBase, 'wide-existing');
   mkdirSync(wideTarget, { mode: 0o755 });
   chmodSync(wideTarget, 0o755);
   assert.throws(() => ensureSecureL2TempDir(wideTarget), /mode 0700/);
+  assert.throws(() => verifyExistingSecureL2TempDir(wideTarget), /mode 0700/);
   assert.equal(statSync(wideTarget).mode & 0o777, 0o755, 'pre-existing wide dir mode was modified before verification');
+
+  const restrictiveTarget = join(realBase, 'restrictive-0500');
+  mkdirSync(restrictiveTarget, { mode: 0o500 });
+  chmodSync(restrictiveTarget, 0o500);
+  t.after(() => { try { chmodSync(restrictiveTarget, 0o700); } catch {} });
+  assert.throws(() => ensureSecureL2TempDir(restrictiveTarget), /mode 0700/);
+  assert.throws(() => verifyExistingSecureL2TempDir(restrictiveTarget), /mode 0700/);
+  assert.equal(statSync(restrictiveTarget).mode & 0o777, 0o500, 'pre-existing 0500 dir mode was modified');
 
   const symTarget = join(realBase, 'sym-to-wide');
   symlinkSync(wideTarget, symTarget);
   assert.throws(() => ensureSecureL2TempDir(symTarget));
+  assert.throws(() => verifyExistingSecureL2TempDir(symTarget));
   assert.equal(statSync(wideTarget).mode & 0o777, 0o755, 'symlink target mode was modified');
+
+  const validTarget = join(realBase, 'valid-0700');
+  mkdirSync(validTarget, { mode: 0o700 });
+  chmodSync(validTarget, 0o700);
+  const symToValid = join(realBase, 'sym-to-valid');
+  symlinkSync(validTarget, symToValid);
+  const regFile = join(realBase, 'reg-file-l2');
+  writeFileSync(regFile, 'not-a-dir\n');
+
+  // 4. Launch-level regressions: beforeAgentSpawn MUST fail closed BEFORE
+  //    folding on pre-existing wide-mode (0755), restrictive (0500), symlink,
+  //    or regular-file L2 temp roots (configured, env-derived, or short fallback),
+  //    and on uncreatable short-fallback roots.
+  if (!sandboxSkip) {
+    const l1 = join(sockDir, 'l1.sock');
+    const kernel = await startKernel(l1);
+    t.after(() => kernel.close());
+    const baseCfg = writeConfig(realBase, {
+      socket: l1,
+      node,
+      ...sandboxConfigField(),
+    });
+    const tryLaunch = (cfgFile, extraEnv = {}, opts = {}) => beforeAgentSpawn(
+      {
+        cliId: 'claude-code',
+        bin: node,
+        args: ['-v'],
+        cwd: workDir,
+        env: { HOME: homeDir, PATH: process.env.PATH, ...extraEnv },
+      },
+      { configPath: cfgFile, home: homeDir, ...opts },
+    );
+
+    // Pre-existing 0755 dir as configured l2_temp_root
+    const wideCfg = writeConfig(realBase, { socket: l1, node, ...sandboxConfigField(), l2_temp_root: wideTarget });
+    await assert.rejects(() => tryLaunch(wideCfg), /L2 temp root unavailable; launch denied/);
+    assert.equal(statSync(wideTarget).mode & 0o777, 0o755);
+
+    // Pre-existing 0500 dir via ASSET_KERNEL_L2_TEMP_ROOT
+    await assert.rejects(() => tryLaunch(baseCfg, { ASSET_KERNEL_L2_TEMP_ROOT: restrictiveTarget }), /L2 temp root unavailable; launch denied/);
+    assert.equal(statSync(restrictiveTarget).mode & 0o777, 0o500);
+
+    // Pre-existing symlink to valid 0700 dir as configured l2_temp_root
+    const symCfg = writeConfig(realBase, { socket: l1, node, ...sandboxConfigField(), l2_temp_root: symToValid });
+    await assert.rejects(() => tryLaunch(symCfg), /L2 temp root unavailable; launch denied/);
+
+    // Pre-existing regular file via ASSET_KERNEL_L2_TEMP_ROOT
+    await assert.rejects(() => tryLaunch(baseCfg, { ASSET_KERNEL_L2_TEMP_ROOT: regFile }), /L2 temp root unavailable; launch denied/);
+
+    // Short fallback root (/tmp/ak-l2-<uid> analog) pre-existing with mode 0755 MUST fail closed
+    await assert.rejects(() => tryLaunch(baseCfg, {}, { shortL2TempRoot: wideTarget }), /L2 temp root unavailable; launch denied/);
+
+    // Uncreatable short fallback root under 0500 parent MUST fail closed on Linux bwrap
+    if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const roShortParent = join(realBase, 'ro-short-parent');
+      mkdirSync(roShortParent, { mode: 0o500 });
+      chmodSync(roShortParent, 0o500);
+      t.after(() => { try { chmodSync(roShortParent, 0o700); } catch {} });
+      const badShort = join(roShortParent, 'ak-l2-test');
+      const shortHidden = masks(loadConfig(baseCfg), homeDir, [{ path: badShort, required: true }]);
+      assert.throws(() => buildLinuxBwrapMasks(shortHidden, sockDir), /L2 temp root unavailable; launch denied/);
+      if (!isDarwin) {
+        await assert.rejects(() => tryLaunch(baseCfg, {}, { shortL2TempRoot: badShort }), /L2 temp root unavailable; launch denied/);
+      }
+    }
+  }
 });

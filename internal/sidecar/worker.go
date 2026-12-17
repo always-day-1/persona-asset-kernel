@@ -412,26 +412,15 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp
 			if err != nil {
 				return mcp.SidecarWorkerResult{}, err
 			}
-			if w.cfg != nil && w.cfg.Domains.IsReadOnlyTarget(req.AssetRef, req.TargetPath) {
-				return mcp.SidecarWorkerResult{}, errors.New("MODE_DENIED")
-			}
-			curRoot, valErr := w.repo.ValidateGitRepo(ctx, req.TargetPath)
-			if valErr != nil {
-				return mcp.SidecarWorkerResult{}, valErr
-			}
-			if w.cfg != nil && w.cfg.Domains.IsReadOnlyTarget(req.AssetRef, req.TargetPath, curRoot) {
-				return mcp.SidecarWorkerResult{}, errors.New("MODE_DENIED")
-			}
-			curRepoInfo, statErr := os.Lstat(curRoot)
-			if statErr != nil || !os.SameFile(curRepoInfo, initialRepoInfo) {
-				return mcp.SidecarWorkerResult{}, errors.New("WORKTREE_BASE_CHANGED")
-			}
-			harvestRes, harvestErr := w.repo.HarvestWorktreeInPlace(
+			harvestRes, harvestErr := w.repo.HarvestWorktreeInPlaceForTarget(
 				ctx,
 				req.TargetPath,
 				"",
 				req.AllowedPaths,
 				w.cfg.Sidecar.DependencyByproductDirs,
+				req.AssetRef,
+				validatedRoot,
+				initialRepoInfo,
 			)
 			if harvestErr != nil {
 				return mcp.SidecarWorkerResult{}, harvestErr

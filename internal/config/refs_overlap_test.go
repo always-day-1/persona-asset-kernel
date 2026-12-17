@@ -169,6 +169,21 @@ func TestL2TempRootIsolationValidation(t *testing.T) {
 		t.Fatalf("wide temp root permissions mutated before verification: st=%v err=%v", st, err)
 	}
 
+	// Reject restrictive pre-existing directory (mode 0500) without chmodding it
+	// (enforcing exact mode 0700 contract so MkdirTemp cannot fail later).
+	roTmp := filepath.Join(realBase, "restrictive-0500-tmp")
+	if err := os.MkdirAll(roTmp, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(roTmp, 0o500)
+	t.Cleanup(func() { _ = os.Chmod(roTmp, 0o700) })
+	if _, err := EnsureL2TempRoot(roTmp, []string{ctrl}); err == nil {
+		t.Fatal("accepted 0500 temp root")
+	}
+	if st, err := os.Stat(roTmp); err != nil || st.Mode().Perm() != 0o500 {
+		t.Fatalf("0500 temp root permissions mutated before verification: st=%v err=%v", st, err)
+	}
+
 	// Long primary temp root (>80 bytes) MUST fall back to ShortL2TempRoot on
 	// both Linux (108-byte sun_path cap) and Darwin (104-byte sun_path cap) so
 	// inner agent Unix sockets can bind cleanly.

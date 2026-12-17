@@ -166,7 +166,7 @@ func TestPublishRollbackIntegrityWhenSealFails(t *testing.T) {
 
 	next := snap.edit()
 	next.files["newdir/sub/added.txt"] = fileState{exists: true, mode: 0o644, data: []byte("temp\n")}
-	next.files["calc/calc.go"] = fileState{exists: true, mode: 0o644, data: []byte("package calc\n\nfunc Add(a, b int) int { return a - b }\n")}
+	next.files["calc/calc.go"] = fileState{exists: true, mode: 0o644, data: []byte("package calc\n\nfunc Add(a, b int) int { return a + b }\n")}
 	view := repoSnapshotView{before: snap, after: next}
 	changes := view.changes()
 
@@ -199,30 +199,180 @@ func TestPublishRollbackIntegrityWhenSealFails(t *testing.T) {
 	if _, statErr := os.Stat(outsideTarget); statErr != nil {
 		t.Fatalf("rollback followed symlink and deleted outsideTarget: %v", statErr)
 	}
-	// Clean up swapped symlink before next sub-case.
+	// Clean up swapped symlink before next sub-cases.
 	_ = os.RemoveAll(filepath.Join(snap.root, "newdir"))
 
-	// 3. Swap created directory with a brand-new REAL directory (different inode!)
-	//    inside seal(): rollback MUST detect the (dev, ino) mismatch, return
-	//    errUncertain (REPO_STATE_UNCERTAIN), and NOT remove the replacement dir.
+	// Keep renamed-aside original directories alive in asideRoot so the OS
+	// cannot reuse their (dev, ino) when creating replacement directories.
+	asideRoot := t.TempDir()
+
+	// 3a. Empty replacement directory (different inode, zero files inside — an
+	//     old rmdir without (dev, ino) verification would delete it!).
+	var emptyReplInfo os.FileInfo
 	err = view.publish(context.Background(), changes, func() error {
 		subPath := filepath.Join(snap.root, "newdir", "sub")
-		if rmErr := os.RemoveAll(subPath); rmErr != nil {
-			t.Fatal(rmErr)
+		origInfo, sErr := os.Lstat(subPath)
+		if sErr != nil {
+			t.Fatal(sErr)
+		}
+		if mvErr := os.Rename(subPath, filepath.Join(asideRoot, "orig-sub-empty")); mvErr != nil {
+			t.Fatal(mvErr)
 		}
 		if mkErr := os.Mkdir(subPath, 0o755); mkErr != nil {
 			t.Fatal(mkErr)
 		}
-		if wrErr := os.WriteFile(filepath.Join(subPath, "keep.txt"), []byte("new-owner\n"), 0o644); wrErr != nil {
+		replInfo, sErr := os.Lstat(subPath)
+		if sErr != nil {
+			t.Fatal(sErr)
+		}
+		if os.SameFile(origInfo, replInfo) {
+			t.Fatal("replacement directory reused original inode")
+		}
+		emptyReplInfo = replInfo
+		return sealErr
+	})
+	if !errors.Is(err, errUncertain) {
+		t.Fatalf("expected errUncertain when created dir replaced by empty real dir, got %v", err)
+	}
+	if afterInfo, sErr := os.Lstat(filepath.Join(snap.root, "newdir", "sub")); sErr != nil || !os.SameFile(afterInfo, emptyReplInfo) {
+		t.Fatalf("rollback deleted or altered empty replacement directory: info=%v err=%v", afterInfo, sErr)
+	}
+	_ = os.RemoveAll(filepath.Join(snap.root, "newdir"))
+
+	// 3b. Replacement directory containing a file with the EXACT same name,
+	//     mode (0644), and contents ("temp\n") written by publish: rollback MUST
+	//     verify created-ancestor (dev, ino) BEFORE touching descendants so the
+	//     replacement file is NOT deleted!
+	var matchReplInfo os.FileInfo
+	err = view.publish(context.Background(), changes, func() error {
+		subPath := filepath.Join(snap.root, "newdir", "sub")
+		origInfo, sErr := os.Lstat(subPath)
+		if sErr != nil {
+			t.Fatal(sErr)
+		}
+		if mvErr := os.Rename(subPath, filepath.Join(asideRoot, "orig-sub-match")); mvErr != nil {
+			t.Fatal(mvErr)
+		}
+		if mkErr := os.Mkdir(subPath, 0o755); mkErr != nil {
+			t.Fatal(mkErr)
+		}
+		replInfo, sErr := os.Lstat(subPath)
+		if sErr != nil {
+			t.Fatal(sErr)
+		}
+		if os.SameFile(origInfo, replInfo) {
+			t.Fatal("replacement directory reused original inode")
+		}
+		matchReplInfo = replInfo
+		// Exact match of published file: added.txt, 0644, "temp\n"
+		if wrErr := os.WriteFile(filepath.Join(subPath, "added.txt"), []byte("temp\n"), 0o644); wrErr != nil {
 			t.Fatal(wrErr)
 		}
 		return sealErr
 	})
 	if !errors.Is(err, errUncertain) {
-		t.Fatalf("expected errUncertain when created dir replaced by different real dir, got %v", err)
+		t.Fatalf("expected errUncertain when created dir replaced with matching file, got %v", err)
 	}
-	if data, rerr := os.ReadFile(filepath.Join(snap.root, "newdir", "sub", "keep.txt")); rerr != nil || string(data) != "new-owner\n" {
-		t.Fatalf("rollback deleted or modified replacement directory: data=%q err=%v", string(data), rerr)
+	if afterInfo, sErr := os.Lstat(filepath.Join(snap.root, "newdir", "sub")); sErr != nil || !os.SameFile(afterInfo, matchReplInfo) {
+		t.Fatalf("rollback deleted or altered replacement dir: info=%v err=%v", afterInfo, sErr)
+	}
+	if data, rerr := os.ReadFile(filepath.Join(snap.root, "newdir", "sub", "added.txt")); rerr != nil || string(data) != "temp\n" {
+		t.Fatalf("rollback deleted or modified matching file inside replacement dir: data=%q err=%v", string(data), rerr)
+	}
+	// Unrelated edited file outside the replaced directory must still be restored to baseline ("a - b").
+	if calcData, rerr := os.ReadFile(filepath.Join(snap.root, "calc", "calc.go")); rerr != nil || !strings.Contains(string(calcData), "a - b") {
+		t.Fatalf("unrelated file calc/calc.go was not restored during rollback: %q %v", string(calcData), rerr)
+	}
+}
+
+// TestHarvestWorktreeInPlaceRevalidatesIdentityUnderWorktreeLock verifies that
+// HarvestWorktreeInPlaceForTarget reauthorizes and checks os.SameFile +
+// read-only policy INSIDE lockWorktree before any destructive cleanup runs.
+func TestHarvestWorktreeInPlaceRevalidatesIdentityUnderWorktreeLock(t *testing.T) {
+	repoA := initTempGitGoRepo(t, "")
+	repoB := initTempGitGoRepo(t, "")
+	roRepo := initTempGitGoRepo(t, "")
+	// Place an untracked out-of-scope sentinel in repoB and roRepo that in-place
+	// harvest would delete if it ever ran against the swapped repository.
+	repoBSentinel := filepath.Join(repoB, "untracked_precious.txt")
+	if err := os.WriteFile(repoBSentinel, []byte("DO_NOT_DELETE_B\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	roSentinel := filepath.Join(roRepo, "untracked_ro.txt")
+	if err := os.WriteFile(roSentinel, []byte("DO_NOT_DELETE_RO\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	baseDir := t.TempDir()
+	activeLink := filepath.Join(baseDir, "active")
+	if err := os.Symlink(repoA, activeLink); err != nil {
+		t.Fatal(err)
+	}
+	cfg := repoTestConfig(repoA)
+	cfg.Domains.ControlledPaths = []string{filepath.Dir(repoA), filepath.Dir(repoB), filepath.Dir(roRepo), baseDir}
+	cfg.Domains.RepoRefs = map[string]string{
+		"ro":     roRepo,
+		"repo_b": repoB,
+		"active": activeLink,
+	}
+	cfg.Domains.ReadOnlyRefs = []string{"ro"}
+	k := New(cfg, nil)
+
+	realRepoA, err := canonicalDir(repoA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoAInfo, err := os.Lstat(realRepoA)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: Hold lockWorktree(realRepoA), launch HarvestWorktreeInPlaceForTarget,
+	// flip activeLink to a DIFFERENT writable repo (repoB) while it waits on the
+	// lock, then release. MUST return WORKTREE_BASE_CHANGED and preserve repoB.
+	unlock := k.lockWorktree(realRepoA)
+	errCh := make(chan error, 1)
+	go func() {
+		_, herr := k.HarvestWorktreeInPlaceForTarget(context.Background(), activeLink, "", []string{"calc/"}, nil, "active", realRepoA, repoAInfo)
+		errCh <- herr
+	}()
+	time.Sleep(50 * time.Millisecond)
+	_ = os.Remove(activeLink)
+	if err := os.Symlink(repoB, activeLink); err != nil {
+		unlock()
+		t.Fatal(err)
+	}
+	unlock()
+	if herr := <-errCh; !errors.Is(herr, errBaseChanged) {
+		t.Fatalf("expected WORKTREE_BASE_CHANGED after locked swap to different writable repo, got %v", herr)
+	}
+	if data, rerr := os.ReadFile(repoBSentinel); rerr != nil || string(data) != "DO_NOT_DELETE_B\n" {
+		t.Fatalf("repoB untracked sentinel deleted despite locked identity mismatch: %q %v", string(data), rerr)
+	}
+
+	// Case 2: Flip activeLink from repoA to read-only roRepo while waiting on
+	// lockWorktree(realRepoA). MUST return MODE_DENIED and preserve roRepo.
+	_ = os.Remove(activeLink)
+	if err := os.Symlink(repoA, activeLink); err != nil {
+		t.Fatal(err)
+	}
+	unlock = k.lockWorktree(realRepoA)
+	go func() {
+		_, herr := k.HarvestWorktreeInPlaceForTarget(context.Background(), activeLink, "", []string{"calc/"}, nil, "active", realRepoA, repoAInfo)
+		errCh <- herr
+	}()
+	time.Sleep(50 * time.Millisecond)
+	_ = os.Remove(activeLink)
+	if err := os.Symlink(roRepo, activeLink); err != nil {
+		unlock()
+		t.Fatal(err)
+	}
+	unlock()
+	if herr := <-errCh; herr == nil || herr.Error() != "MODE_DENIED" {
+		t.Fatalf("expected MODE_DENIED after locked flip to read-only repo, got %v", herr)
+	}
+	if data, rerr := os.ReadFile(roSentinel); rerr != nil || string(data) != "DO_NOT_DELETE_RO\n" {
+		t.Fatalf("roRepo untracked sentinel deleted despite locked read-only flip: %q %v", string(data), rerr)
 	}
 }
 

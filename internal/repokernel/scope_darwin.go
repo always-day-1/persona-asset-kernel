@@ -164,11 +164,15 @@ func verifyPinnedParent(root string, parent *os.File, full string) error {
 }
 
 func pinParent(root, rel string, created *[]createdDir) (*os.File, string, error) {
+	return pinParentChecked(root, rel, created, nil)
+}
+
+func pinParentChecked(root, rel string, created *[]createdDir, expectedDirs map[string]createdDir) (*os.File, string, error) {
 	full, err := safeJoin(root, rel)
 	if err != nil || full == root {
 		return nil, "", errScope
 	}
-	dir, err := pinDir(root, filepath.Dir(filepath.Clean(rel)), created)
+	dir, err := pinDirChecked(root, filepath.Dir(filepath.Clean(rel)), created, expectedDirs)
 	if err != nil {
 		return nil, "", err
 	}
@@ -183,8 +187,12 @@ func pinParent(root, rel string, created *[]createdDir) (*os.File, string, error
 // descriptor-relative mkdirat and openat(O_DIRECTORY|O_NOFOLLOW), verifies each
 // opened directory descriptor's canonical path via F_GETPATH before advancing,
 // and records (dev, ino) identity for newly created directories so rollback can
-// verify identity before unlinking.
+// verify identity before touching descendants or unlinking.
 func pinDir(root, dirRel string, created *[]createdDir) (*os.File, error) {
+	return pinDirChecked(root, dirRel, created, nil)
+}
+
+func pinDirChecked(root, dirRel string, created *[]createdDir, expectedDirs map[string]createdDir) (*os.File, error) {
 	const flags = syscall.O_RDONLY | syscall.O_CLOEXEC | syscall.O_DIRECTORY | syscall.O_NOFOLLOW
 	dir, err := os.OpenFile(root, flags, 0)
 	if err != nil {
@@ -206,10 +214,10 @@ func pinDir(root, dirRel string, created *[]createdDir) (*os.File, error) {
 			dir.Close()
 			return nil, errScope
 		}
+		relative = filepath.ToSlash(filepath.Join(relative, part))
 		nextPath := filepath.Join(curPath, part)
 		justCreated := false
 		if created != nil {
-			relative = filepath.Join(relative, part)
 			err := darwinMkdirat(int(dir.Fd()), part, 0o755)
 			runtime.KeepAlive(dir)
 			if err == nil {
@@ -232,7 +240,8 @@ func pinDir(root, dirRel string, created *[]createdDir) (*os.File, error) {
 			next.Close()
 			return nil, errScope
 		}
-		if justCreated {
+		exp, needCheck := expectedDirs[relative]
+		if justCreated || needCheck {
 			info, statErr := next.Stat()
 			if statErr != nil {
 				next.Close()
@@ -243,12 +252,18 @@ func pinDir(root, dirRel string, created *[]createdDir) (*os.File, error) {
 				next.Close()
 				return nil, errScope
 			}
-			*created = append(*created, createdDir{
-				rel:   relative,
-				dev:   uint64(st.Dev),
-				ino:   uint64(st.Ino),
-				hasID: true,
-			})
+			if needCheck && (!exp.hasID || uint64(st.Dev) != exp.dev || uint64(st.Ino) != exp.ino) {
+				next.Close()
+				return nil, errUncertain
+			}
+			if justCreated {
+				*created = append(*created, createdDir{
+					rel:   relative,
+					dev:   uint64(st.Dev),
+					ino:   uint64(st.Ino),
+					hasID: true,
+				})
+			}
 		}
 		dir = next
 		curPath = nextPath

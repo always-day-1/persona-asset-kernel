@@ -700,28 +700,108 @@ export function masks(config, home, extraL2TempRoots = []) {
   return kept;
 }
 
-function defaultL2TempRoots(config, home, rawEnv) {
+function defaultL2TempRoots(config, home, rawEnv, shortL2TempRoot) {
   const roots = [];
   if (config.l2TempRoot) roots.push({ path: config.l2TempRoot, required: true });
   const envTemp = typeof rawEnv?.ASSET_KERNEL_L2_TEMP_ROOT === 'string' ? rawEnv.ASSET_KERNEL_L2_TEMP_ROOT.trim() : '';
   if (envTemp) roots.push({ path: envTemp, required: true });
   if (home && isAbsolute(home)) {
-    roots.push({ path: join(home, '.cache', 'persona-asset-kernel', 'l2-tmp'), required: false });
+    roots.push({ path: join(home, '.cache', 'persona-asset-kernel', 'l2-tmp'), required: true });
   }
-  if (typeof process.getuid === 'function') {
+  if (shortL2TempRoot) {
+    roots.push({ path: shortL2TempRoot, required: true });
+  } else if (typeof process.getuid === 'function') {
     roots.push({
       path: IS_DARWIN ? `/private/tmp/ak-l2-${process.getuid()}` : `/tmp/ak-l2-${process.getuid()}`,
-      required: false,
+      required: true,
     });
   }
   return roots;
 }
 
 /**
+ * Verifies an already-existing L2 temp root directory via O_DIRECTORY|O_NOFOLLOW
+ * and fstatSync without mutating permissions: must be a real directory (not a
+ * symlink or regular file), owned by the current user, with exact mode 0700
+ * (rejecting both overly permissive modes such as 0755 and restrictive modes
+ * such as 0500/0600).
+ */
+export function verifyExistingSecureL2TempDir(targetPath) {
+  if (typeof targetPath !== 'string' || !isAbsolute(targetPath) || hasNul(targetPath) || targetPath === sep) {
+    throw Error('L2 temp root must be a non-root absolute path');
+  }
+  const info = lstatSync(targetPath);
+  if (info.isSymbolicLink() || !info.isDirectory()) {
+    throw Error('L2 temp root must be a real directory, not a symlink or file');
+  }
+  const openFlags = fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW;
+  const fd = openSync(targetPath, openFlags);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isDirectory()) {
+      throw Error('L2 temp root must be a real directory');
+    }
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+      throw Error('L2 temp root must be owned by current user');
+    }
+    if ((st.mode & 0o777) !== 0o700) {
+      throw Error('L2 temp root must have mode 0700');
+    }
+  } finally {
+    closeSync(fd);
+  }
+  const real = canonicalRealpath(targetPath);
+  if (real !== targetPath && !isDarwinSystemAlias(targetPath, real)) {
+    throw Error('L2 temp root must not traverse symlinks');
+  }
+  return real;
+}
+
+/**
+ * Validates all mandatory L2 temp roots BEFORE path folding in masks() so that
+ * a pre-existing wide-mode directory, restrictive 0500 directory, symlink, or
+ * regular file at any configured, env-derived, default, or short-fallback L2
+ * temp root fails closed immediately on launch.
+ */
+function validateMandatoryL2TempRoots(l2TempRoots, home) {
+  for (const item of l2TempRoots) {
+    const rawPath = typeof item === 'string' ? item : item?.path;
+    if (!rawPath) continue;
+    const expanded = expand(rawPath, home);
+    if (!isAbsolute(expanded) || hasNul(expanded) || expanded === sep) {
+      throw Error('L2 temp root unavailable; launch denied');
+    }
+    let exists = false;
+    try {
+      lstatSync(expanded);
+      exists = true;
+    } catch (err) {
+      if (err.code !== 'ENOENT') {
+        throw Error('L2 temp root unavailable; launch denied', { cause: err });
+      }
+    }
+    if (exists) {
+      try {
+        verifyExistingSecureL2TempDir(expanded);
+      } catch (err) {
+        throw Error('L2 temp root unavailable; launch denied', { cause: err });
+      }
+    } else {
+      try {
+        resolveBoundaryPath(rawPath, home);
+      } catch (err) {
+        throw Error('L2 temp root unavailable; launch denied', { cause: err });
+      }
+    }
+  }
+}
+
+/**
  * Creates (if missing) and verifies a dedicated 0700 L2 temp root directory
  * without following symlinks or running path-based chmod after EEXIST races.
  * Any mode tightening runs via fchmodSync on a verified O_DIRECTORY|O_NOFOLLOW
- * file descriptor owned by the current user.
+ * file descriptor owned by the current user; pre-existing directories are never
+ * chmodded and must already have exact mode 0700.
  */
 export function ensureSecureL2TempDir(targetPath) {
   if (typeof targetPath !== 'string' || !isAbsolute(targetPath) || hasNul(targetPath) || targetPath === sep) {
@@ -770,7 +850,7 @@ export function ensureSecureL2TempDir(targetPath) {
       fchmodSync(fd, 0o700);
       st = fstatSync(fd);
     }
-    if ((st.mode & 0o077) !== 0) {
+    if ((st.mode & 0o777) !== 0o700) {
       throw Error('L2 temp root must have mode 0700');
     }
   } finally {
@@ -784,10 +864,10 @@ export function ensureSecureL2TempDir(targetPath) {
 }
 
 /**
- * Builds Linux bwrap mask flags from resolved hidden entries. Ensures missing
- * dedicated L2 temp roots exist with verified 0700 ownership before mounting
- * read-only empty tmpfs overlays, and fails closed whenever any mandatory
- * (configured or env-derived) L2 temp root cannot be created/verified.
+ * Builds Linux bwrap mask flags from resolved hidden entries. Ensures every
+ * usable L2 temp root exists and passes exact-0700 FD verification before
+ * mounting read-only empty tmpfs overlays, failing closed whenever any
+ * mandatory L2 temp root cannot be created or verified.
  */
 export function buildLinuxBwrapMasks(hidden, socketDir) {
   const bwrapMasks = [];
@@ -797,6 +877,15 @@ export function buildLinuxBwrapMasks(hidden, socketDir) {
       if (!entry.isL2Temp) continue;
       try {
         ensureSecureL2TempDir(entry.path);
+      } catch (err) {
+        if (entry.requiredL2Temp) {
+          throw Error('L2 temp root unavailable; launch denied', { cause: err });
+        }
+        continue;
+      }
+    } else if (entry.isL2Temp && !entry.isControlled) {
+      try {
+        verifyExistingSecureL2TempDir(entry.path);
       } catch (err) {
         if (entry.requiredL2Temp) {
           throw Error('L2 temp root unavailable; launch denied', { cause: err });
@@ -976,7 +1065,7 @@ export function buildDarwinSeatbeltProfile(hidden, realSocket) {
  * configured controlled paths, credentials and environment keys, the plugin
  * config and l2.sock are hidden, and l1.sock is the one kernel entry.
  */
-export async function beforeAgentSpawn(launch, { configPath, home, botmuxHome, botsConfigPath } = {}) {
+export async function beforeAgentSpawn(launch, { configPath, home, botmuxHome, botsConfigPath, shortL2TempRoot } = {}) {
   if (!launch || typeof launch !== 'object') throw Error('Invalid launch request');
   const { cliId, bin, cwd, args: original = [] } = launch;
   if (!SUPPORTED_CLIS.includes(cliId)) throw Error('Unsupported isolated CLI');
@@ -1024,7 +1113,8 @@ export async function beforeAgentSpawn(launch, { configPath, home, botmuxHome, b
   const socketDir = dirname(realSocket);
 
   const env = sanitizeEnv(rawEnv);
-  const l2TempRoots = defaultL2TempRoots(config, effectiveHome, rawEnv);
+  const l2TempRoots = defaultL2TempRoots(config, effectiveHome, rawEnv, shortL2TempRoot);
+  validateMandatoryL2TempRoots(l2TempRoots, effectiveHome);
   const hidden = masks(config, effectiveHome, l2TempRoots);
   const covered = path => hidden.some(mask => (mask.dir ? inside(path, mask.path) : path === mask.path));
   if ([...runtime.map(p => canonicalRealpath(p)), socketDir].some(p => hidden.some(mask => mask.isControlled && (mask.dir ? inside(p, mask.path) : p === mask.path)))) {

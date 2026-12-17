@@ -219,25 +219,67 @@ func (k *Kernel) HarvestWorktreeInPlace(
 	allowedPaths []string,
 	depDirsOverride []string,
 ) (HarvestScopeResult, error) {
+	return k.HarvestWorktreeInPlaceForTarget(ctx, worktree, baseCommit, allowedPaths, depDirsOverride, "", "", nil)
+}
+
+// HarvestWorktreeInPlaceForTarget enforces allowed_paths and dependency/byproduct
+// stripping directly on a git worktree while holding lockWorktree. When
+// expectedRoot / expectedInfo are supplied, it reauthorizes worktree and
+// verifies both read-only policy and os.SameFile directory identity under the
+// worktree lock before any destructive cleanup or git checkout runs.
+func (k *Kernel) HarvestWorktreeInPlaceForTarget(
+	ctx context.Context,
+	worktree string,
+	baseCommit string,
+	allowedPaths []string,
+	depDirsOverride []string,
+	assetRef string,
+	expectedRoot string,
+	expectedInfo os.FileInfo,
+) (HarvestScopeResult, error) {
+	lockKey := strings.TrimSpace(expectedRoot)
+	if lockKey == "" {
+		var err error
+		lockKey, err = canonicalDir(worktree)
+		if err != nil {
+			return HarvestScopeResult{}, err
+		}
+	}
+	if k != nil {
+		unlock := k.lockWorktree(lockKey)
+		defer unlock()
+	}
+	if k != nil && k.cfg != nil && k.cfg.Domains.IsReadOnlyTarget(assetRef, worktree, expectedRoot) {
+		return HarvestScopeResult{}, errors.New("MODE_DENIED")
+	}
 	root, err := canonicalDir(worktree)
 	if err != nil {
 		return HarvestScopeResult{}, err
 	}
-	// When the kernel has configured controlled_paths, enforce authorization;
-	// standalone CLI callers without controlled_paths operate on the validated git repo.
+	// When the kernel has configured controlled_paths, enforce authorization
+	// inside the worktree lock; standalone CLI callers without controlled_paths
+	// operate on the validated git repo.
 	if k != nil && len(k.roots) > 0 {
-		authRoot, authErr := k.authorizedRepo(ctx, root)
+		authRoot, authErr := k.authorizedRepo(ctx, worktree)
 		if authErr != nil {
 			return HarvestScopeResult{}, authErr
 		}
 		root = authRoot
 	}
-	if k != nil {
-		unlock := k.lockWorktree(root)
-		defer unlock()
-	}
-	if k != nil && k.cfg != nil && k.cfg.Domains.IsReadOnlyTarget("", worktree, root) {
+	if k != nil && k.cfg != nil && k.cfg.Domains.IsReadOnlyTarget(assetRef, worktree, root, expectedRoot) {
 		return HarvestScopeResult{}, errors.New("MODE_DENIED")
+	}
+	if expectedInfo != nil {
+		curInfo, statErr := os.Lstat(root)
+		if statErr != nil || !os.SameFile(curInfo, expectedInfo) {
+			return HarvestScopeResult{}, errBaseChanged
+		}
+		if expectedRoot != "" {
+			expCurInfo, statErr := os.Lstat(expectedRoot)
+			if statErr != nil || !os.SameFile(expCurInfo, expectedInfo) || !os.SameFile(curInfo, expCurInfo) {
+				return HarvestScopeResult{}, errBaseChanged
+			}
+		}
 	}
 	if strings.TrimSpace(baseCommit) == "" {
 		headOut, err := k.gitCommand(ctx, root, "rev-parse", "HEAD").Output()
