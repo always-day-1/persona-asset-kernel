@@ -155,6 +155,15 @@ func TestMCPStdioLifecycleAndPureTwoToolSurface(t *testing.T) {
 	if len(lines) != 6 {
 		t.Fatalf("expected 6 JSON-RPC responses (notification excluded), got %d:\n%s", len(lines), out.String())
 	}
+	// tools/call responses may complete in any order; correlate by id.
+	byID := map[string]string{}
+	for _, line := range lines {
+		var head struct {
+			ID json.RawMessage `json:"id"`
+		}
+		_ = json.Unmarshal([]byte(line), &head)
+		byID[string(head.ID)] = line
+	}
 
 	var listResp struct {
 		Result struct {
@@ -163,7 +172,7 @@ func TestMCPStdioLifecycleAndPureTwoToolSurface(t *testing.T) {
 			} `json:"tools"`
 		} `json:"result"`
 	}
-	if err := json.Unmarshal([]byte(lines[1]), &listResp); err != nil {
+	if err := json.Unmarshal([]byte(byID["2"]), &listResp); err != nil {
 		t.Fatal(err)
 	}
 	var names []string
@@ -177,16 +186,16 @@ func TestMCPStdioLifecycleAndPureTwoToolSurface(t *testing.T) {
 
 	// Legacy tool `repo_tree` must be unknown (-32601).
 	var legacyResp rpcResponse
-	_ = json.Unmarshal([]byte(lines[4]), &legacyResp)
+	_ = json.Unmarshal([]byte(byID["5"]), &legacyResp)
 	if legacyResp.Error == nil || legacyResp.Error.Code != CodeUnknownTool {
-		t.Fatalf("legacy tool repo_tree must return unknown tool: %s", lines[4])
+		t.Fatalf("legacy tool repo_tree must return unknown tool: %s", byID["5"])
 	}
 
 	// Self-declared caller_tier must be rejected (-32002).
 	var tierResp rpcResponse
-	_ = json.Unmarshal([]byte(lines[5]), &tierResp)
+	_ = json.Unmarshal([]byte(byID["6"]), &tierResp)
 	if tierResp.Error == nil || tierResp.Error.Code != CodeTierClaimForbidden {
-		t.Fatalf("caller_tier claim must return -32002: %s", lines[5])
+		t.Fatalf("caller_tier claim must return -32002: %s", byID["6"])
 	}
 }
 

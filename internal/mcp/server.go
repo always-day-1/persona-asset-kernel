@@ -110,33 +110,175 @@ type rpcError struct {
 	Data    map[string]any `json:"data,omitempty"`
 }
 
+// MaxSessionInflightCalls bounds concurrently running tools/call requests on
+// one session. When it is reached the session stops reading until a call
+// finishes, so a flooding client is back-pressured instead of spawning work.
+const MaxSessionInflightCalls = 16
+
 // ServeStdio serves newline-delimited JSON-RPC 2.0 MCP requests over reader/writer.
 // The session tier is chosen by the operator that spawned the process.
-func (s *Server) ServeStdio(ctx context.Context, caller tier.Tier, r io.Reader, w io.Writer) error {
+//
+// tools/call requests that carry an id run concurrently, so independent
+// l2_worker_run calls issued in one turn overlap instead of queueing behind
+// each other. Every other message (initialize, tools/list, ping,
+// notifications, parse errors) is answered inline before the next line is
+// read, which keeps the handshake ahead of any call. doc and code runs on the
+// same asset are writes, so they still run one after another in arrival
+// order, exactly as on a serial session. Response frames are
+// written whole under one lock. When the input ends, in-flight calls finish
+// and their responses are still written; when ctx is cancelled or the output
+// fails, in-flight calls are cancelled. ServeStdio returns only after every
+// call it started has returned.
+func (s *Server) ServeStdio(ctx context.Context, caller tier.Tier, r io.Reader, w io.Writer) (result error) {
 	if _, ok := ctx.Value(sessionKey{}).(*session); !ok {
 		ctx = withSession(ctx)
 	}
+	sess := ctx.Value(sessionKey{}).(*session)
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
-	enc := json.NewEncoder(w)
+
+	callCtx, cancelCalls := context.WithCancel(ctx)
+	var (
+		encMu    sync.Mutex
+		enc      = json.NewEncoder(w)
+		writeErr error
+		calls    sync.WaitGroup
+		slots    = make(chan struct{}, MaxSessionInflightCalls)
+		// writeTail holds, per asset, the completion signal of the last
+		// queued write; only the reading loop touches it.
+		writeTail = map[string]chan struct{}{}
+	)
+	write := func(resp *rpcResponse) error {
+		encMu.Lock()
+		defer encMu.Unlock()
+		if writeErr == nil {
+			writeErr = enc.Encode(resp)
+		}
+		return writeErr
+	}
+	defer func() {
+		if result != nil {
+			cancelCalls()
+		}
+		calls.Wait()
+		cancelCalls()
+		encMu.Lock()
+		if result == nil {
+			result = writeErr
+		}
+		encMu.Unlock()
+	}()
 
 	for sc.Scan() {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
 			continue
 		}
-		resp := s.HandleMessage(ctx, caller, []byte(line))
-		if resp == nil {
+		var req rpcRequest
+		if err := json.Unmarshal(line, &req); err != nil {
+			if err := write(parseErrorResponse()); err != nil {
+				return err
+			}
 			continue
 		}
-		if err := enc.Encode(resp); err != nil {
-			return err
+		if req.Method == "notifications/cancelled" {
+			sess.cancelCall(cancelledRequestID(req.Params))
 		}
+		if req.Method != "tools/call" || len(req.ID) == 0 {
+			if resp := s.dispatch(ctx, caller, req); resp != nil {
+				if err := write(resp); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		reqCtx, done := sess.startCall(callCtx, canonicalID(req.ID))
+		var after <-chan struct{}
+		var finished chan struct{}
+		if asset := s.writeAsset(req.Params); asset != "" {
+			after, finished = writeTail[asset], make(chan struct{})
+			writeTail[asset] = finished
+		}
+		calls.Add(1)
+		go func(req rpcRequest) {
+			defer calls.Done()
+			defer func() { <-slots }()
+			defer done()
+			if finished != nil {
+				defer close(finished)
+			}
+			if after != nil {
+				select {
+				case <-after:
+				case <-reqCtx.Done():
+					if write(requestCancelled(req.ID)) != nil {
+						cancelCalls()
+					}
+					return
+				}
+			}
+			if resp := s.dispatch(reqCtx, caller, req); resp != nil {
+				if write(resp) != nil {
+					cancelCalls()
+				}
+			}
+		}(req)
 	}
 	return sc.Err()
+}
+
+// writeAsset returns the registered asset a tools/call writes to (an
+// l2_worker_run in doc or code mode), or "" for read-only calls.
+func (s *Server) writeAsset(params json.RawMessage) string {
+	var call struct {
+		Name      string `json:"name"`
+		Arguments struct {
+			Mode     string `json:"mode"`
+			AssetRef string `json:"asset_ref"`
+		} `json:"arguments"`
+	}
+	if json.Unmarshal(params, &call) != nil || call.Name != "l2_worker_run" {
+		return ""
+	}
+	mode, ref := strings.TrimSpace(call.Arguments.Mode), strings.TrimSpace(call.Arguments.AssetRef)
+	if mode != "doc" && mode != "code" {
+		return ""
+	}
+	_, repo := s.cfg.Domains.RepoRefs[ref]
+	_, doc := s.cfg.Domains.DocRefs[ref]
+	if !repo && !doc {
+		return ""
+	}
+	return ref
+}
+
+// requestCancelled answers a queued write that was cancelled before it ran;
+// it consumed no worker call.
+func requestCancelled(id json.RawMessage) *rpcResponse {
+	return &rpcResponse{JSONRPC: "2.0", ID: id, Result: map[string]any{
+		"isError": true,
+		"content": []map[string]any{{"type": "text", "text": "REQUEST_CANCELLED"}},
+	}}
+}
+
+// cancelledRequestID reads the requestId of a notifications/cancelled message.
+func cancelledRequestID(params json.RawMessage) string {
+	var p struct {
+		RequestID json.RawMessage `json:"requestId"`
+	}
+	if json.Unmarshal(params, &p) != nil || len(p.RequestID) == 0 {
+		return ""
+	}
+	return canonicalID(p.RequestID)
 }
 
 // TierListener is a Unix socket whose sessions are all bound to one tier.
@@ -190,13 +332,33 @@ const DefaultIdleTimeout = 15 * time.Minute
 type idleConn struct {
 	net.Conn
 	idle time.Duration
+	sess *session
 }
 
+// Read waits at most idle for the next request. The wait is extended while a
+// tool call is running and restarts when the last one finishes, so only the
+// gap after the last response counts as idle.
 func (c idleConn) Read(p []byte) (int, error) {
-	if err := c.Conn.SetReadDeadline(time.Now().Add(c.idle)); err != nil {
-		return 0, err
+	deadline := time.Now().Add(c.idle)
+	for {
+		if err := c.Conn.SetReadDeadline(deadline); err != nil {
+			return 0, err
+		}
+		n, err := c.Conn.Read(p)
+		var timeout net.Error
+		if n > 0 || c.sess == nil || !errors.As(err, &timeout) || !timeout.Timeout() {
+			return n, err
+		}
+		busy, lastDone := c.sess.activity()
+		switch {
+		case busy:
+			deadline = time.Now().Add(c.idle)
+		case time.Since(lastDone) < c.idle:
+			deadline = lastDone.Add(c.idle)
+		default:
+			return n, err
+		}
 	}
-	return c.Conn.Read(p)
 }
 
 func (s *Server) idle() time.Duration {
@@ -265,6 +427,7 @@ func (s *Server) ServeListeners(ctx context.Context, listeners ...*TierListener)
 				connMu.Unlock()
 				wg.Add(1)
 				go func(c net.Conn) {
+					sctx := withSession(ctx)
 					defer wg.Done()
 					defer func() {
 						connMu.Lock()
@@ -273,7 +436,8 @@ func (s *Server) ServeListeners(ctx context.Context, listeners ...*TierListener)
 						connMu.Unlock()
 						_ = c.Close()
 					}()
-					_ = s.ServeStdio(ctx, tl.Tier, idleConn{Conn: c, idle: s.idle()}, c)
+					sess := sctx.Value(sessionKey{}).(*session)
+					_ = s.ServeStdio(sctx, tl.Tier, idleConn{Conn: c, idle: s.idle(), sess: sess}, c)
 				}(conn)
 			}
 		}(tl)
@@ -305,11 +469,19 @@ func (s *Server) ServeListeners(ctx context.Context, listeners ...*TierListener)
 func (s *Server) HandleMessage(ctx context.Context, caller tier.Tier, raw []byte) *rpcResponse {
 	var req rpcRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
-		return &rpcResponse{
-			JSONRPC: "2.0",
-			Error:   &rpcError{Code: -32700, Message: "parse error"},
-		}
+		return parseErrorResponse()
 	}
+	return s.dispatch(ctx, caller, req)
+}
+
+func parseErrorResponse() *rpcResponse {
+	return &rpcResponse{
+		JSONRPC: "2.0",
+		Error:   &rpcError{Code: -32700, Message: "parse error"},
+	}
+}
+
+func (s *Server) dispatch(ctx context.Context, caller tier.Tier, req rpcRequest) *rpcResponse {
 	// Notifications carry no ID.
 	if len(req.ID) == 0 && strings.HasPrefix(req.Method, "notifications/") {
 		return nil
@@ -612,13 +784,66 @@ func spec(name, desc string, schema map[string]any) map[string]any {
 
 type sessionKey struct{}
 
-// session carries per-connection argument repair state and the per-session
-// Sidecar worker call counter.
+// session carries per-connection argument repair state, the per-session
+// Sidecar worker call counter and the tools/call requests in flight.
 type session struct {
 	mu          sync.Mutex
 	lastProblem string
 	repeats     int
 	workerCalls int
+	inflight    map[string][]*inflightCall
+	running     int
+	lastDone    time.Time
+}
+
+type inflightCall struct {
+	cancel context.CancelFunc
+}
+
+// startCall registers a running tools/call under its request id and returns
+// its context plus the function that must run when the call returns.
+func (sess *session) startCall(ctx context.Context, id string) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	call := &inflightCall{cancel: cancel}
+	sess.mu.Lock()
+	if sess.inflight == nil {
+		sess.inflight = map[string][]*inflightCall{}
+	}
+	sess.inflight[id] = append(sess.inflight[id], call)
+	sess.running++
+	sess.mu.Unlock()
+	return ctx, func() {
+		cancel()
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		calls := slices.DeleteFunc(sess.inflight[id], func(c *inflightCall) bool { return c == call })
+		if len(calls) == 0 {
+			delete(sess.inflight, id)
+		} else {
+			sess.inflight[id] = calls
+		}
+		sess.running--
+		sess.lastDone = time.Now()
+	}
+}
+
+// cancelCall cancels every running tools/call with the given request id.
+func (sess *session) cancelCall(id string) {
+	if id == "" {
+		return
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	for _, call := range sess.inflight[id] {
+		call.cancel()
+	}
+}
+
+// activity reports whether a tools/call is running and when the last one ended.
+func (sess *session) activity() (bool, time.Time) {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return sess.running > 0, sess.lastDone
 }
 
 // withSession attaches a fresh per-connection session to ctx.

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
@@ -14,12 +15,15 @@ import (
 )
 
 type stubSidecarWorker struct {
+	mu    sync.Mutex
 	calls []SidecarWorkerRequest
 	fn    func(req SidecarWorkerRequest) (SidecarWorkerResult, error)
 }
 
 func (w *stubSidecarWorker) Run(_ context.Context, req SidecarWorkerRequest) (SidecarWorkerResult, error) {
+	w.mu.Lock()
 	w.calls = append(w.calls, req)
+	w.mu.Unlock()
 	if w.fn != nil {
 		return w.fn(req)
 	}
