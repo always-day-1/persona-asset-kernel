@@ -173,6 +173,11 @@ sidecar:
   strict_legacy_slash: false
   # Minimum required self-contained visual cards in doc mode (0 disables card count gate).
   min_doc_cards: 0
+  # Optional dedicated private 0700 root for temporary L2 code copies, document
+  # workspaces, and agent scratch (excluded from same-UID L1 sessions). Defaults
+  # to <socketDir>/l2-tmp when serving Unix sockets, $ASSET_KERNEL_L2_TEMP_ROOT
+  # when set, or ~/.cache/persona-asset-kernel/l2-tmp.
+  # temp_root: "/run/asset-kernel/private/l2-tmp"
   # Optional read-only reference files mounted under /work/fixtures/ per doc_ref.
   # doc_reference_files:
   #   weekly:

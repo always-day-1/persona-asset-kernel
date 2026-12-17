@@ -50,6 +50,14 @@ type wtSnapshot struct {
 	links map[string]string
 }
 
+// Root returns the canonical repository root captured by this snapshot.
+func (snap *wtSnapshot) Root() string {
+	if snap == nil {
+		return ""
+	}
+	return snap.root
+}
+
 func readState(root, rel string) (fileState, error) {
 	state, err := readObject(root, rel, maxTreeBytes)
 	if os.IsNotExist(err) {
@@ -197,41 +205,34 @@ func replaceObject(snap *wtSnapshot, rel string, expected, target fileState, cre
 		return err
 	}
 	defer parent.Close()
-	var tempPath string
+	var tempHandle string
 	if target.exists {
-		if err := verifyPinnedParent(parent, full); err != nil {
+		if err := verifyPinnedParent(snap.root, parent, full); err != nil {
 			return err
 		}
-		temp, err := os.CreateTemp(filepath.Dir(full), ".repo-edit-*")
+		var cleanup func()
+		tempHandle, cleanup, err = createTempInPinned(parent, full, target.mode, target.data)
 		if err != nil {
 			return err
 		}
-		tempPath = temp.Name()
-		defer os.Remove(tempPath)
-		if _, err = temp.Write(target.data); err == nil {
-			err = temp.Chmod(target.mode)
-		}
-		if closeErr := temp.Close(); err != nil || closeErr != nil {
-			return errors.New("EDIT_WRITE_FAILED")
-		}
+		defer cleanup()
 	}
-	state, err := readState(snap.root, rel)
+	state, err := readStateInPinned(parent, full)
 	if err != nil || !state.equal(expected) {
 		return errBaseChanged
 	}
 	if state.exists {
-		info, err := os.Lstat(full)
-		if err != nil || !regularFile(info) {
-			return errScope
+		if err := statRegularInPinned(parent, full); err != nil {
+			return err
 		}
 	}
-	if err := verifyPinnedParent(parent, full); err != nil {
+	if err := verifyPinnedParent(snap.root, parent, full); err != nil {
 		return err
 	}
 	if !target.exists {
-		return os.Remove(full)
+		return removeInPinned(parent, full)
 	}
-	return os.Rename(tempPath, full)
+	return renameInPinned(parent, tempHandle, full)
 }
 
 func restorePaths(before, after *wtSnapshot, paths, created []string) error {
@@ -252,9 +253,9 @@ func restorePaths(before, after *wtSnapshot, paths, created []string) error {
 			failed = true
 			continue
 		}
-		if err := verifyPinnedParent(parent, path); err != nil {
+		if err := verifyPinnedParent(before.root, parent, path); err != nil {
 			failed = true
-		} else if info, err := os.Lstat(path); err != nil || !info.IsDir() || os.Remove(path) != nil {
+		} else if err := removeDirInPinned(parent, path); err != nil {
 			failed = true
 		}
 		parent.Close()

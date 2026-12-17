@@ -125,8 +125,9 @@ func isPolicyDenied(err error) bool {
 // the same OutboundRedactionGate. The retry is part of the same L1 worker call.
 func (w *Worker) Run(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp.SidecarWorkerResult, error) {
 	// The MCP surface already refuses code on read-only handles; the worker
-	// repeats the check so no other caller can publish into a read-only tree.
-	if req.Mode == "code" && w.cfg != nil && slices.Contains(w.cfg.Domains.ReadOnlyRefs, req.AssetRef) {
+	// repeats the check by both handle and canonical path/directory identity so
+	// no alias, mixed-case path, or nested root can publish into a read-only tree.
+	if req.Mode == "code" && w.cfg != nil && w.cfg.Domains.IsReadOnlyTarget(req.AssetRef, req.TargetPath) {
 		return mcp.SidecarWorkerResult{}, errors.New("MODE_DENIED")
 	}
 	res, err := w.runOnce(ctx, req)
@@ -291,9 +292,14 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp
 		if w.repo == nil {
 			return mcp.SidecarWorkerResult{}, errors.New("REPO_KERNEL_UNCONFIGURED")
 		}
-		// Pre-validate git repository root BEFORE spending any inner-LLM tokens.
-		if _, valErr := w.repo.ValidateGitRepo(ctx, req.TargetPath); valErr != nil {
+		// Pre-validate git repository root BEFORE spending any inner-LLM tokens
+		// and verify the resolved worktree root does not overlap any read-only handle.
+		validatedRoot, valErr := w.repo.ValidateGitRepo(ctx, req.TargetPath)
+		if valErr != nil {
 			return mcp.SidecarWorkerResult{}, valErr
+		}
+		if w.cfg != nil && w.cfg.Domains.IsReadOnlyTarget(req.AssetRef, req.TargetPath, validatedRoot) {
+			return mcp.SidecarWorkerResult{}, errors.New("MODE_DENIED")
 		}
 		sourceFiles, dataFiles = collectRepoIndexFiles(req.TargetPath)
 
@@ -311,7 +317,19 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp
 
 			// Always harvest the isolated working copy BEFORE cleanup() runs, even
 			// when the agent hit error_max_turns or agent_timeout_seconds.
+			// Revalidate the writable destination immediately before publication
+			// so concurrent symlink/mount/alias shifts cannot publish into a
+			// read-only repository.
 			publish := w.cfg.Sidecar.ShouldPublishCode()
+			if publish {
+				curRoot, valErr := w.repo.ValidateGitRepo(ctx, req.TargetPath)
+				if valErr != nil {
+					return mcp.SidecarWorkerResult{}, valErr
+				}
+				if w.cfg != nil && w.cfg.Domains.IsReadOnlyTarget(req.AssetRef, req.TargetPath, curRoot, baseSnap.Root()) {
+					return mcp.SidecarWorkerResult{}, errors.New("MODE_DENIED")
+				}
+			}
 			harvestRes, harvestErr := w.repo.HarvestCopyResult(
 				ctx,
 				baseSnap,
@@ -396,6 +414,13 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp
 			out, err = w.executor.Execute(ctx, req, nil)
 			if err != nil {
 				return mcp.SidecarWorkerResult{}, err
+			}
+			curRoot, valErr := w.repo.ValidateGitRepo(ctx, req.TargetPath)
+			if valErr != nil {
+				return mcp.SidecarWorkerResult{}, valErr
+			}
+			if w.cfg != nil && w.cfg.Domains.IsReadOnlyTarget(req.AssetRef, req.TargetPath, curRoot) {
+				return mcp.SidecarWorkerResult{}, errors.New("MODE_DENIED")
 			}
 			harvestRes, harvestErr := w.repo.HarvestWorktreeInPlace(
 				ctx,
@@ -731,17 +756,24 @@ func forceRemoveAll(root string) error {
 }
 
 func (w *Worker) runDocAgentSession(ctx context.Context, req mcp.SidecarWorkerRequest, docSnap *dockernel.WorkspaceSnapshot) (SessionOutput, error) {
-	docWorkDir, err := os.MkdirTemp("", "asset-kernel-docwork-")
+	var tempRoot string
+	var ctrlPaths []string
+	if w.cfg != nil {
+		tempRoot = w.cfg.Sidecar.TempRoot
+		ctrlPaths = w.cfg.Domains.ControlledPaths
+	}
+	docWorkDir, err := config.MkdirTempL2(tempRoot, ctrlPaths, "asset-kernel-docwork-")
 	if err != nil {
 		return SessionOutput{}, err
 	}
 	defer forceRemoveAll(docWorkDir)
-	if real, rerr := filepath.EvalSymlinks(docWorkDir); rerr == nil {
-		docWorkDir = real
-	}
 
 	secDir := filepath.Join(docWorkDir, "sections")
 	if err := os.Mkdir(secDir, 0o700); err != nil {
+		return SessionOutput{}, err
+	}
+	secDirInfo, err := os.Lstat(secDir)
+	if err != nil {
 		return SessionOutput{}, err
 	}
 
@@ -836,25 +868,12 @@ func (w *Worker) runDocAgentSession(ctx context.Context, req mcp.SidecarWorkerRe
 		return SessionOutput{}, runErr
 	}
 
-	// Harvest edited non-protected section files BEFORE temp workspace cleanup.
-	docUpdates := make(map[string]string)
-	for _, sec := range docSnap.Sections {
-		if sec.Protected {
-			continue
-		}
-		sp := filepath.Join(secDir, sec.SectionID+".md")
-		info, statErr := os.Lstat(sp)
-		if statErr != nil || !info.Mode().IsRegular() {
-			continue
-		}
-		raw, readErr := os.ReadFile(sp)
-		if readErr != nil {
-			continue
-		}
-		newContent := string(raw)
-		if newContent != sec.Content {
-			docUpdates[sec.SectionID] = newContent
-		}
+	// Harvest edited non-protected section files BEFORE temp workspace cleanup
+	// through verified file descriptors pinned to secDir with per-file and
+	// aggregate size limits, rejecting symlinks, identity changes, and incomplete reads.
+	docUpdates, harvestErr := readVerifiedDocUpdates(secDir, secDirInfo, docSnap.Sections, maxDocSectionBytes, maxDocTotalBytes)
+	if harvestErr != nil {
+		return SessionOutput{}, harvestErr
 	}
 
 	preview, previewErr := w.docs.PreviewWorkspaceUpdates(ctx, *docSnap, docUpdates, w.MinDocCards)
@@ -1607,6 +1626,13 @@ func (e *defaultSessionExecutor) synthesisMaxTokens(poolName string) int {
 	return redaction.DefaultRewriteMaxToken
 }
 
+func (e *defaultSessionExecutor) tempRoot() string {
+	if e != nil && e.cfg != nil {
+		return e.cfg.Sidecar.TempRoot
+	}
+	return ""
+}
+
 func (e *defaultSessionExecutor) Execute(ctx context.Context, req mcp.SidecarWorkerRequest, docSnap *dockernel.WorkspaceSnapshot) (SessionOutput, error) {
 	if e.llm == nil {
 		return SessionOutput{}, errors.New("INNER_LLM_UNCONFIGURED")
@@ -1771,6 +1797,7 @@ func (e *defaultSessionExecutor) executeResearchAgent(ctx context.Context, req m
 			SessionCapSeconds:     e.sessionCap(req),
 			HostLoopbackRelay:     runtime.GOOS == "darwin",
 			WorkDir:               req.TargetPath,
+			TempRoot:              e.tempRoot(),
 		},
 	})
 	if isPolicyDenied(err) {
@@ -1870,6 +1897,7 @@ func (e *defaultSessionExecutor) runDocAgentInWorkspace(
 			ExtraEnv:              extraEnv,
 			HostLoopbackRelay:     runtime.GOOS == "darwin",
 			WorkDir:               docWorkDir,
+			TempRoot:              e.tempRoot(),
 		},
 	})
 	if err != nil {
@@ -1966,6 +1994,7 @@ func (e *defaultSessionExecutor) runCodeAgentInCopy(ctx context.Context, req mcp
 			SessionCapSeconds:     e.sessionCap(req),
 			HostLoopbackRelay:     runtime.GOOS == "darwin",
 			WorkDir:               workCopy,
+			TempRoot:              e.tempRoot(),
 		},
 	})
 	if err != nil {

@@ -38,7 +38,10 @@ func main() {
 		}
 	case llm.AgentRelayCommand:
 		// Runs only inside the worktree agent sandbox.
-		llm.ApplySandboxResourceLimits()
+		if err := llm.ApplySandboxResourceLimits(); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
 		os.Exit(llm.RelayMain(os.Args[2:]))
 	case "harvest-scope":
 		if err := runHarvestScope(os.Args[2:], os.Stdout); err != nil {
@@ -216,6 +219,12 @@ func runMCPServe(args []string) error {
 		if err := llm.CheckAudit(); err != nil {
 			return err
 		}
+	}
+	if len(bindings) > 0 && strings.TrimSpace(cfg.Sidecar.TempRoot) == "" && strings.TrimSpace(os.Getenv(config.EnvL2TempRoot)) == "" {
+		// Default L2 temporary data inside the private 0700 socket directory so
+		// BotMux's realSocketDir exclusion isolates code copies, doc workspaces,
+		// and agent scratch from concurrent same-UID L1 sessions automatically.
+		cfg.Sidecar.TempRoot = filepath.Join(filepath.Dir(bindings[0].path), "l2-tmp")
 	}
 
 	llmRouter := llm.NewRouter(cfg.InnerLLM)

@@ -1236,3 +1236,190 @@ test('darwin Homebrew trust allowlist excludes mutable etc, var, and tmp directo
     assert.equal(isTrustedDarwinPackageDir(dir, brewInfo), false, `expected ${dir} denied`);
   }
 });
+
+test('concurrent same-UID L1 session cannot read or modify L2 temp data (code copies, doc workspaces, agent scratch)', { skip: sandboxSkip }, async t => {
+  const base = mkdtempSync(join(isDarwin ? '/private/tmp' : tmpdir(), 'bm-l2tmp-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const realBase = (realpathSync.native ?? realpathSync)(base);
+  const workDir = join(realBase, 'work');
+  const sockDir = join(realBase, 'run');
+  const homeDir = join(realBase, 'home');
+  const l2TempRoot = join(realBase, 'l2-private-tmp'); // intentionally NOT created yet before L1 starts!
+  for (const d of [workDir, sockDir, homeDir]) mkdirSync(d, { recursive: true });
+  chmodSync(sockDir, 0o700);
+
+  const l1 = join(sockDir, 'l1.sock');
+  const kernel = await startKernel(l1);
+  t.after(() => kernel.close());
+
+  const cfgPath = writeConfig(realBase, {
+    socket: l1,
+    node,
+    ...sandboxConfigField(),
+    l2_temp_root: l2TempRoot,
+  });
+
+  const readyFile = join(workDir, 'l1-ready');
+  const goFile = join(workDir, 'l2-populated');
+  const probe = join(workDir, 'concurrent-probe.mjs');
+  writeFileSync(probe, `
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+writeFileSync(${JSON.stringify(readyFile)}, 'ready');
+while (!existsSync(${JSON.stringify(goFile)})) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+}
+const tryRead = p => { try { return readFileSync(p, 'utf8'); } catch (e) { return 'ERR:' + e.code; } };
+const tryList = p => { try { return readdirSync(p); } catch (e) { return 'ERR:' + e.code; } };
+const tryWrite = p => { try { writeFileSync(p, 'pwn'); return 'written'; } catch (e) { return 'ERR:' + e.code; } };
+const l2 = ${JSON.stringify(l2TempRoot)};
+const sockTmp = ${JSON.stringify(join(sockDir, 'l2-tmp'))};
+process.stdout.write(JSON.stringify({
+  envVar: process.env.ASSET_KERNEL_L2_TEMP_ROOT ?? null,
+  listRoot: tryList(l2),
+  readCodeCopy: tryRead(join(l2, 'asset-kernel-code-copy-1', 'secret.go')),
+  readDocWork: tryRead(join(l2, 'asset-kernel-docwork-1', 'sections', 'sec.md')),
+  readScratch: tryRead(join(l2, 'ak-agent-1', 'home', 'trace.txt')),
+  readSockTmp: tryRead(join(sockTmp, 'asset-kernel-code-copy-2', 'secret.go')),
+  writeRoot: tryWrite(join(l2, 'tamper.txt')),
+  writeSockTmp: tryWrite(join(sockTmp, 'tamper.txt')),
+}));
+`);
+
+  const plan = await beforeAgentSpawn(
+    {
+      cliId: 'claude-code',
+      bin: node,
+      args: [probe],
+      cwd: workDir,
+      env: { HOME: homeDir, PATH: process.env.PATH, ASSET_KERNEL_L2_TEMP_ROOT: l2TempRoot },
+    },
+    { configPath: cfgPath, home: homeDir },
+  );
+
+  const child = spawn(plan.bin, plan.args, { cwd: plan.cwd, env: plan.env, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', c => { stdout += c; });
+  child.stderr.on('data', c => { stderr += c; });
+
+  // Wait until L1 sandboxed process is live, THEN concurrently create L2 temp files!
+  for (let i = 0; i < 120 && !existsSync(readyFile); i++) {
+    await new Promise(r => setTimeout(r, 25));
+  }
+  assert.ok(existsSync(readyFile), 'L1 child did not signal ready');
+
+  const codeCopyDir = join(l2TempRoot, 'asset-kernel-code-copy-1');
+  const docSecDir = join(l2TempRoot, 'asset-kernel-docwork-1', 'sections');
+  const scratchHome = join(l2TempRoot, 'ak-agent-1', 'home');
+  const sockCodeDir = join(sockDir, 'l2-tmp', 'asset-kernel-code-copy-2');
+  for (const d of [codeCopyDir, docSecDir, scratchHome, sockCodeDir]) {
+    mkdirSync(d, { recursive: true, mode: 0o700 });
+  }
+  writeFileSync(join(codeCopyDir, 'secret.go'), 'package secret // L2_CODE_COPY\n');
+  writeFileSync(join(docSecDir, 'sec.md'), 'PROTECTED_DOC_CONTENT\n');
+  writeFileSync(join(scratchHome, 'trace.txt'), 'L2_AGENT_SCRATCH\n');
+  writeFileSync(join(sockCodeDir, 'secret.go'), 'package secret // L2_SOCK_TMP\n');
+  writeFileSync(goFile, 'go');
+
+  const exitCode = await new Promise((resolve, reject) => {
+    child.on('error', reject);
+    child.on('exit', resolve);
+  });
+  assert.equal(exitCode, 0, stderr);
+  const out = JSON.parse(stdout);
+  assert.equal(out.envVar, null, 'ASSET_KERNEL_L2_TEMP_ROOT must be stripped from L1 env');
+  for (const field of ['readCodeCopy', 'readDocWork', 'readScratch', 'readSockTmp']) {
+    assert.match(String(out[field]), /^ERR:(EPERM|ENOENT|EACCES)$/, `${field} leaked L2 temp data: ${out[field]}`);
+  }
+  for (const field of ['writeRoot', 'writeSockTmp']) {
+    assert.match(String(out[field]), /^ERR:(EPERM|EROFS|ENOENT|EACCES)$/, `${field} allowed L1 tamper: ${out[field]}`);
+  }
+  if (isDarwin) {
+    assert.equal(out.listRoot, 'ERR:EPERM');
+    assert.equal(out.readCodeCopy, 'ERR:EPERM');
+    assert.equal(out.readDocWork, 'ERR:EPERM');
+    assert.equal(out.readScratch, 'ERR:EPERM');
+    assert.equal(out.readSockTmp, 'ERR:EPERM');
+  } else {
+    assert.deepEqual(out.listRoot, []);
+  }
+});
+
+test('botmux refuses dangling controlled symlinks and protects post-launch controlled paths on macOS', { skip: sandboxSkip }, async t => {
+  const base = mkdtempSync(join(isDarwin ? '/private/tmp' : tmpdir(), 'bm-p12-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const realBase = (realpathSync.native ?? realpathSync)(base);
+  const workDir = join(realBase, 'work');
+  const sockDir = join(realBase, 'run');
+  const homeDir = join(realBase, 'home');
+  for (const d of [workDir, sockDir, homeDir]) mkdirSync(d, { recursive: true });
+  chmodSync(sockDir, 0o700);
+  const l1 = join(sockDir, 'l1.sock');
+  const kernel = await startKernel(l1);
+  t.after(() => kernel.close());
+
+  // 1. Dangling symlink in controlled_paths MUST refuse launch fail-closed.
+  const dangling = join(realBase, 'dangling-ctrl');
+  symlinkSync(join(realBase, 'missing-target'), dangling);
+  const badCfg = writeConfig(realBase, {
+    socket: l1,
+    node,
+    ...sandboxConfigField(),
+    controlled_paths: [dangling],
+  });
+  await assert.rejects(
+    () => beforeAgentSpawn(
+      { cliId: 'claude-code', bin: node, args: ['-v'], cwd: workDir, env: { HOME: homeDir, PATH: process.env.PATH } },
+      { configPath: badCfg, home: homeDir },
+    ),
+    /dangling symlink/i,
+  );
+
+  // 2. On macOS Seatbelt, a truly missing controlled_paths entry MUST stay denied
+  //    even if created AFTER L1 launches.
+  if (!isDarwin) return;
+  const futureCtrl = join(realBase, 'LateCreatedControlled');
+  const okCfg = writeConfig(realBase, {
+    socket: l1,
+    node,
+    ...sandboxConfigField(),
+    controlled_paths: [futureCtrl],
+  });
+  const ready = join(workDir, 'ready');
+  const go = join(workDir, 'go');
+  const probe = join(workDir, 'late-probe.mjs');
+  writeFileSync(probe, `
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(ready)}, '1');
+while (!existsSync(${JSON.stringify(go)})) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+}
+try {
+  process.stdout.write('LEAK:' + readFileSync(${JSON.stringify(join(futureCtrl, 'secret.txt'))}, 'utf8'));
+} catch (e) {
+  process.stdout.write('ERR:' + e.code);
+}
+`);
+  const plan = await beforeAgentSpawn(
+    { cliId: 'claude-code', bin: node, args: [probe], cwd: workDir, env: { HOME: homeDir, PATH: process.env.PATH } },
+    { configPath: okCfg, home: homeDir },
+  );
+  const child = spawn(plan.bin, plan.args, { cwd: plan.cwd, env: plan.env, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', c => { stdout += c; });
+  child.stderr.on('data', c => { stderr += c; });
+  for (let i = 0; i < 120 && !existsSync(ready); i++) {
+    await new Promise(r => setTimeout(r, 25));
+  }
+  mkdirSync(futureCtrl, { recursive: true, mode: 0o700 });
+  writeFileSync(join(futureCtrl, 'secret.txt'), 'LATE_SECRET\n');
+  writeFileSync(go, '1');
+  const code = await new Promise((resolve, reject) => {
+    child.on('error', reject);
+    child.on('exit', resolve);
+  });
+  assert.equal(code, 0, stderr);
+  assert.equal(stdout, 'ERR:EPERM');
+});

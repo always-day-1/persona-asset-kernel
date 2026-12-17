@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/always-day-1/persona-asset-kernel/internal/config"
 )
 
 // HarvestScopeResult summarizes a deterministic harvestAgent scope enforcement
@@ -55,12 +57,15 @@ func (k *Kernel) MaterializeIsolatedCopy(ctx context.Context, targetPath string)
 	if err != nil {
 		return nil, "", nil, err
 	}
-	copyDir, err := os.MkdirTemp("", "asset-kernel-code-copy-")
+	var tempRoot string
+	var ctrlPaths []string
+	if k != nil && k.cfg != nil {
+		tempRoot = k.cfg.Sidecar.TempRoot
+		ctrlPaths = k.cfg.Domains.ControlledPaths
+	}
+	copyDir, err := config.MkdirTempL2(tempRoot, ctrlPaths, "asset-kernel-code-copy-")
 	if err != nil {
 		return nil, "", nil, err
-	}
-	if real, rerr := canonicalDir(copyDir); rerr == nil {
-		copyDir = real
 	}
 	cleanup := func() { _ = forceRemoveAll(copyDir) }
 	if err := snap.materialize(copyDir); err != nil {
@@ -109,6 +114,9 @@ func (k *Kernel) HarvestCopyResult(
 	view := repoSnapshotView{before: base, after: turn.next}
 	changes := view.changes()
 	if publish && len(changes) > 0 {
+		if k != nil && k.cfg != nil && k.cfg.Domains.IsReadOnlyTarget("", base.root) {
+			return HarvestScopeResult{}, errors.New("MODE_DENIED")
+		}
 		unlock := k.lockWorktree(base.root)
 		defer unlock()
 		if err := view.publish(ctx, changes, func() error { return nil }); err != nil {
@@ -158,6 +166,9 @@ func (k *Kernel) HarvestWorktreeInPlace(
 			return HarvestScopeResult{}, authErr
 		}
 		root = authRoot
+	}
+	if k != nil && k.cfg != nil && k.cfg.Domains.IsReadOnlyTarget("", root) {
+		return HarvestScopeResult{}, errors.New("MODE_DENIED")
 	}
 	if strings.TrimSpace(baseCommit) == "" {
 		headOut, err := k.gitCommand(ctx, root, "rev-parse", "HEAD").Output()

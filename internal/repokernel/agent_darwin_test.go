@@ -515,3 +515,189 @@ func TestDarwinHomebrewTrustExcludesEtcAndVar(t *testing.T) {
 		}
 	}
 }
+
+func TestDarwinCanonicalPathFailsClosedOnUnreadableParentAndSockets(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses 0111 ReadDir restriction")
+	}
+	base, err := os.MkdirTemp("/private/tmp", "ak-rk-enum-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	noList := filepath.Join(base, "NoListParent")
+	zero := filepath.Join(noList, "ZeroMode.key")
+	sock := filepath.Join(noList, "MySock.sock")
+	t.Cleanup(func() {
+		_ = os.Chmod(noList, 0o700)
+		_ = os.Chmod(zero, 0o600)
+		_ = os.RemoveAll(base)
+	})
+	if err := os.MkdirAll(noList, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(zero, []byte("x"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	// Readable parent recovers exact disk case for both mode-0000 file and Unix socket.
+	if got, err := canonicalPath(zero); err != nil || !strings.HasSuffix(got, "/NoListParent/ZeroMode.key") {
+		t.Fatalf("readable parent mode-0000 failed: got=%q err=%v", got, err)
+	}
+	if got, err := canonicalPath(sock); err != nil || !strings.HasSuffix(got, "/NoListParent/MySock.sock") {
+		t.Fatalf("readable parent socket failed: got=%q err=%v", got, err)
+	}
+
+	// Execute-only (0111) parent breaks ReadDir fallback: BOTH mode-0000 and socket MUST fail closed.
+	if err := os.Chmod(noList, 0o111); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := canonicalPath(zero); err == nil {
+		t.Fatalf("mode-0000 entry with unreadable parent must fail closed, got %q", got)
+	}
+	if got, err := canonicalPath(sock); err == nil {
+		t.Fatalf("unix socket with unreadable parent must fail closed, got %q", got)
+	}
+}
+
+func TestDarwinSeatbeltBoundaryErrorsPostLaunchAndReadNarrowing(t *testing.T) {
+	base, err := os.MkdirTemp("/private/tmp", "ak-sb-p1-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	realBase, err := canonicalPath(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workDir := filepath.Join(realBase, "work")
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// P1-2a: Dangling symlink in controlled_paths MUST refuse launch (fail closed).
+	dangling := filepath.Join(realBase, "dangling-ctrl")
+	if err := os.Symlink(filepath.Join(realBase, "missing-target"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := buildDarwinSeatbeltProfile(darwinSeatbeltSpec{
+		realWork:        workDir,
+		controlledPaths: []string{dangling},
+	}); err == nil {
+		t.Fatal("dangling symlink in controlled_paths was silently skipped")
+	}
+
+	// P1-2b: Truly missing controlled_paths entry MUST still be denied so files
+	// created AFTER sandbox launch remain unreachable inside Seatbelt.
+	futureCtrl := filepath.Join(realBase, "FutureControlled")
+	k := New(repoTestConfig(workDir), nil)
+	k.cfg.Domains.ControlledPaths = append(k.cfg.Domains.ControlledPaths, futureCtrl)
+	if _, err := k.executable("sandbox-exec"); err != nil {
+		t.Skip(err)
+	}
+	readyFile := filepath.Join(workDir, "ready")
+	goFile := filepath.Join(workDir, "go")
+	script := `set -u
+touch "` + readyFile + `"
+for _ in $(seq 1 80); do [ -f "` + goFile + `" ] && break; sleep 0.05; done
+cat "` + filepath.Join(futureCtrl, "late.txt") + `" 2>/dev/null && echo "future=LEAK" || echo "future=DENIED"
+`
+	launcher := k.AgentLauncher(workDir, "")
+	cmd, err := launcher(context.Background(), nil, []string{"/bin/sh", "-c", script}, []string{"PATH=/usr/bin:/bin"})
+	if err != nil {
+		t.Fatalf("launcher failed for missing future controlled path: %v", err)
+	}
+	var outBuf strings.Builder
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &outBuf
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start failed: %v", err)
+	}
+	for i := 0; i < 80; i++ {
+		if _, err := os.Stat(readyFile); err == nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	// Create futureCtrl/late.txt AFTER the sandboxed process is already running!
+	if err := os.MkdirAll(futureCtrl, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(futureCtrl, "late.txt"), []byte("POST_LAUNCH_SECRET\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(goFile, []byte("1"), 0o600)
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("sandbox wait failed: %v\n%s", err, outBuf.String())
+	}
+	if !strings.Contains(outBuf.String(), "future=DENIED") {
+		t.Fatalf("post-launch created controlled path was readable: %s", outBuf.String())
+	}
+
+	// P1-3: Narrowed Seatbelt read rules MUST NOT grant blanket /usr, /opt/homebrew,
+	// or /usr/local, and MUST keep mutable Homebrew etc/var/tmp denied.
+	prof, err := buildDarwinSeatbeltProfile(darwinSeatbeltSpec{
+		realWork: workDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbiddenGrant := range []string{
+		`(subpath "/usr")`,
+		`(subpath "/opt/homebrew")`,
+		`(subpath "/usr/local")`,
+	} {
+		if strings.Contains(prof, forbiddenGrant) {
+			t.Fatalf("Seatbelt profile still contains broad read grant %s:\n%s", forbiddenGrant, prof)
+		}
+	}
+	for _, mustDeny := range []string{
+		`(deny file-read* file-write* file-read-metadata file-test-existence (subpath "/opt/homebrew/etc"))`,
+		`(deny file-read* file-write* file-read-metadata file-test-existence (subpath "/opt/homebrew/var"))`,
+		`(deny file-read* file-write* file-read-metadata file-test-existence (subpath "/opt/homebrew/tmp"))`,
+		`(deny file-read* file-write* file-read-metadata file-test-existence (subpath "/usr/local/etc"))`,
+		`(deny file-read* file-write* file-read-metadata file-test-existence (subpath "/usr/local/var"))`,
+		`(deny file-read* file-write* file-read-metadata file-test-existence (subpath "/usr/local/tmp"))`,
+	} {
+		if !strings.Contains(prof, mustDeny) {
+			t.Fatalf("Seatbelt profile missing explicit mutable Homebrew deny %s", mustDeny)
+		}
+	}
+
+	// P1-4: Unrelated read file mount inside ~/.claude MUST NOT override the
+	// credential-directory deny; ONLY verifiedCLIBinary may be re-allowed.
+	fakeHome := filepath.Join(realBase, "home")
+	claudeDir := filepath.Join(fakeHome, ".claude")
+	if err := os.MkdirAll(claudeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	unrelatedCred := filepath.Join(claudeDir, "credentials.json")
+	cliBin := filepath.Join(claudeDir, "claude-cli")
+	if err := os.WriteFile(unrelatedCred, []byte(`{"token":"secret"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cliBin, []byte("#!/bin/sh\necho ok\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", fakeHome)
+	profCred, err := buildDarwinSeatbeltProfile(darwinSeatbeltSpec{
+		realWork:          workDir,
+		readFiles:         []string{unrelatedCred, cliBin},
+		verifiedCLIBinary: cliBin,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowCred := `(allow file-read* file-read-metadata file-test-existence (literal "` + unrelatedCred + `"))`
+	allowCLI := `(allow file-read* file-read-metadata file-test-existence (literal "` + cliBin + `"))`
+	if strings.Contains(profCred, allowCred) {
+		t.Fatalf("unrelated read mount under ~/.claude overrode credential deny:\n%s", profCred)
+	}
+	if !strings.Contains(profCred, allowCLI) {
+		t.Fatalf("verified CLI executable under ~/.claude was not re-allowed:\n%s", profCred)
+	}
+}

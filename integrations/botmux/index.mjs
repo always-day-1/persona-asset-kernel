@@ -1,4 +1,4 @@
-import { accessSync, constants as fsConstants, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { accessSync, chmodSync, constants as fsConstants, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,7 +13,7 @@ const SERVER_NAME = 'asset_kernel';
 const LIST_KEYS = ['controlled_paths', 'controlled_credential_paths', 'controlled_env_keys', 'controlled_domains', 'secrets'];
 const CONFIG_KEYS = new Set([
   'socket', 'bwrap', 'sandbox_exec', 'node', 'call_timeout_seconds', 'enforce_levels',
-  'instructions_file', 'l1_path_guidance', ...LIST_KEYS,
+  'instructions_file', 'l1_path_guidance', 'l2_temp_root', ...LIST_KEYS,
 ]);
 const IS_DARWIN = process.platform === 'darwin';
 const DEFAULT_DARWIN_SANDBOX_EXEC = '/usr/bin/sandbox-exec';
@@ -524,6 +524,7 @@ export function loadConfig(configPath = join(root, 'config.json')) {
     || (raw.call_timeout_seconds !== undefined && (!Number.isInteger(raw.call_timeout_seconds) || raw.call_timeout_seconds <= 0))
     || (raw.instructions_file !== undefined && (typeof raw.instructions_file !== 'string' || !raw.instructions_file.trim() || hasNul(raw.instructions_file)))
     || (raw.l1_path_guidance !== undefined && typeof raw.l1_path_guidance !== 'boolean')
+    || (raw.l2_temp_root !== undefined && (typeof raw.l2_temp_root !== 'string' || !raw.l2_temp_root.trim() || hasNul(raw.l2_temp_root)))
     || (levels !== undefined && (!Array.isArray(levels) || levels.some(level => typeof level !== 'string')))
     || LIST_KEYS.some(key => raw[key] !== undefined && !Array.isArray(raw[key]))) {
     throw Error('Invalid runtime config');
@@ -537,6 +538,7 @@ export function loadConfig(configPath = join(root, 'config.json')) {
     callTimeoutMs: raw.call_timeout_seconds ? raw.call_timeout_seconds * 1000 : DEFAULT_CALL_TIMEOUT_MS,
     instructionsFile: raw.instructions_file?.trim(),
     l1PathGuidance: raw.l1_path_guidance !== false,
+    l2TempRoot: raw.l2_temp_root?.trim(),
   };
   for (const key of LIST_KEYS) {
     config[key] = (raw[key] ?? []).flatMap(entry => {
@@ -574,25 +576,111 @@ function loadInstructions(config, home) {
   return undefined;
 }
 
-/** Existing controlled paths by real path, outermost first, nested ones folded. */
-function masks(config, home) {
-  const found = new Map();
-  for (const path of [...config.controlled_paths, ...config.controlled_credential_paths, config.path]) {
-    let real;
-    try {
-      real = canonicalRealpath(expand(path, home));
-    } catch (err) {
-      if (err.code === 'ENOENT') continue; // nothing to hide yet
-      throw err;
+/**
+ * Resolves a configured boundary path, distinguishing truly missing entries
+ * from dangling symlinks and resolution errors:
+ *  - Existing path: canonicalized via realpathSync.native (exact APFS case).
+ *    Dangling symlinks and non-ENOENT errors throw and refuse launch.
+ *  - Truly missing path (ENOENT, no dangling symlink ancestor): resolves the
+ *    deepest existing ancestor via realpathSync.native and reconstructs the
+ *    canonical future path so Seatbelt protects it even if created after launch.
+ */
+function resolveBoundaryPath(rawPath, home) {
+  const expanded = expand(rawPath, home);
+  let info;
+  try {
+    info = lstatSync(expanded);
+  } catch (err) {
+    if (err.code !== 'ENOENT') {
+      throw Error(`Cannot establish controlled boundary for path: ${err.code || err.message}`, { cause: err });
     }
-    if (real === sep) throw Error('Controlled paths cannot cover the root');
-    found.set(real, lstatSync(real).isDirectory());
+    const tail = [];
+    let cur = expanded;
+    while (true) {
+      const parent = dirname(cur);
+      if (parent === cur) {
+        throw Error('Controlled paths cannot cover the root');
+      }
+      tail.push(basename(cur));
+      cur = parent;
+      let pinfo;
+      try {
+        pinfo = lstatSync(cur);
+      } catch (perr) {
+        if (perr.code === 'ENOENT') continue;
+        throw Error(`Cannot establish controlled boundary ancestor: ${perr.code || perr.message}`, { cause: perr });
+      }
+      let realAnc;
+      try {
+        realAnc = canonicalRealpath(cur);
+      } catch (rerr) {
+        if (pinfo.isSymbolicLink()) {
+          throw Error('Controlled path has a dangling symlink ancestor; launch denied', { cause: rerr });
+        }
+        throw Error(`Cannot resolve controlled boundary ancestor: ${rerr.code || rerr.message}`, { cause: rerr });
+      }
+      const future = join(realAnc, ...tail.reverse());
+      if (future === sep) throw Error('Controlled paths cannot cover the root');
+      return { path: future, dir: true, exists: false };
+    }
+  }
+  let real;
+  try {
+    real = canonicalRealpath(expanded);
+  } catch (err) {
+    if (info.isSymbolicLink()) {
+      throw Error('Controlled path is a dangling symlink; launch denied', { cause: err });
+    }
+    throw Error(`Cannot resolve controlled path: ${err.code || err.message}`, { cause: err });
+  }
+  if (real === sep) throw Error('Controlled paths cannot cover the root');
+  return { path: real, dir: lstatSync(real).isDirectory(), exists: true };
+}
+
+/**
+ * Resolves controlled paths, credential paths, plugin config, and dedicated
+ * L2 temporary data roots, outermost first with nested entries folded.
+ */
+function masks(config, home, extraL2TempRoots = []) {
+  const found = new Map();
+  const addEntry = (entry, isL2Temp = false) => {
+    const prev = found.get(entry.path);
+    if (!prev) {
+      found.set(entry.path, { dir: entry.dir, exists: entry.exists, isL2Temp });
+    } else {
+      prev.dir = prev.dir || entry.dir;
+      prev.exists = prev.exists || entry.exists;
+      prev.isL2Temp = prev.isL2Temp || isL2Temp;
+    }
+  };
+  for (const path of [...config.controlled_paths, ...config.controlled_credential_paths, config.path]) {
+    addEntry(resolveBoundaryPath(path, home), false);
+  }
+  for (const path of extraL2TempRoots) {
+    addEntry(resolveBoundaryPath(path, home), true);
   }
   const kept = [];
   for (const path of [...found.keys()].sort()) {
-    if (!kept.some(mask => mask.dir && inside(path, mask.path))) kept.push({ path, dir: found.get(path) });
+    if (!kept.some(mask => mask.dir && inside(path, mask.path))) {
+      const meta = found.get(path);
+      kept.push({ path, dir: meta.dir, exists: meta.exists, isL2Temp: meta.isL2Temp });
+    }
   }
   return kept;
+}
+
+function defaultL2TempRoots(config, home, rawEnv) {
+  const roots = [];
+  if (config.l2TempRoot) roots.push(config.l2TempRoot);
+  const envTemp = typeof rawEnv?.ASSET_KERNEL_L2_TEMP_ROOT === 'string' ? rawEnv.ASSET_KERNEL_L2_TEMP_ROOT.trim() : '';
+  if (envTemp) roots.push(envTemp);
+  if (home && isAbsolute(home)) {
+    roots.push(join(home, '.cache', 'persona-asset-kernel', 'l2-tmp'));
+  }
+  if (IS_DARWIN && typeof process.getuid === 'function') {
+    roots.push(`/private/tmp/ak-l2-${process.getuid()}`);
+  }
+  return roots;
 }
 
 /**
@@ -806,14 +894,18 @@ export async function beforeAgentSpawn(launch, { configPath, home, botmuxHome, b
   const socketDir = dirname(realSocket);
 
   const env = sanitizeEnv(rawEnv);
-  const hidden = masks(config, effectiveHome);
+  const l2TempRoots = defaultL2TempRoots(config, effectiveHome, rawEnv);
+  const hidden = masks(config, effectiveHome, l2TempRoots);
   const covered = path => hidden.some(mask => (mask.dir ? inside(path, mask.path) : path === mask.path));
-  if ([...runtime.map(p => canonicalRealpath(p)), socketDir].some(covered)) throw Error('Runtime files must stay outside controlled paths');
+  if ([...runtime.map(p => canonicalRealpath(p)), socketDir].some(p => hidden.some(mask => !mask.isL2Temp && (mask.dir ? inside(p, mask.path) : p === mask.path)))) {
+    throw Error('Runtime files must stay outside controlled paths');
+  }
+  if (runtime.map(p => canonicalRealpath(p)).some(covered)) throw Error('Runtime files must stay outside controlled paths');
   if (covered(canonicalRealpath(cwd))) throw Error('Agent working directory is a controlled path; launch denied');
 
   const instructions = loadInstructions(config, effectiveHome);
   const policy = preflightPolicy([...config.controlled_domains, ...config.secrets]);
-  const unset = [...new Set([...config.controlled_env_keys, 'BOTMUX_RUNTIME_PLUGIN'])];
+  const unset = [...new Set([...config.controlled_env_keys, 'BOTMUX_RUNTIME_PLUGIN', 'ASSET_KERNEL_L2_TEMP_ROOT'])];
   for (const key of unset) delete env[key];
   Object.assign(env, {
     ASSET_KERNEL_L1_SOCKET: realSocket,
@@ -837,13 +929,36 @@ export async function beforeAgentSpawn(launch, { configPath, home, botmuxHome, b
     const args = ['-p', profile, '--', bin, ...wrappedCliArgs];
     return { bin: sandboxBin, args, cwd, env };
   }
+  const bwrapMasks = [];
+  for (const entry of hidden) {
+    if (inside(entry.path, socketDir)) continue; // already masked by socketDir tmpfs
+    if (!entry.exists) {
+      if (!entry.isL2Temp) continue;
+      // Ensure dedicated L2 temp root exists with 0700 so bwrap overlays it
+      // with a read-only empty tmpfs before L1 starts.
+      try {
+        mkdirSync(entry.path, { recursive: true, mode: 0o700 });
+        chmodSync(entry.path, 0o700);
+      } catch (err) {
+        if (config.l2TempRoot && entry.path === resolveBoundaryPath(config.l2TempRoot, effectiveHome).path) {
+          throw Error('L2 temp root unavailable; launch denied', { cause: err });
+        }
+        continue;
+      }
+    }
+    if (entry.dir) {
+      bwrapMasks.push('--tmpfs', entry.path, '--remount-ro', entry.path);
+    } else {
+      bwrapMasks.push('--ro-bind', '/dev/null', entry.path);
+    }
+  }
   const args = [
     '--dev-bind', '/', '/',
     // A fresh PID namespace and /proc: /proc/<pid>/root and /cwd of host
     // processes would otherwise reach every masked path.
     '--unshare-pid', '--proc', '/proc',
     '--die-with-parent',
-    ...hidden.flatMap(({ path, dir }) => (dir ? ['--tmpfs', path, '--remount-ro', path] : ['--ro-bind', '/dev/null', path])),
+    ...bwrapMasks,
     '--tmpfs', socketDir, '--ro-bind', realSocket, realSocket, '--remount-ro', socketDir,
     ...unset.flatMap(key => ['--unsetenv', key]),
     '--chdir', cwd,

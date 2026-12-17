@@ -2,5 +2,9 @@
 
 package llm
 
-// ApplySandboxResourceLimits is a no-op on unsupported OS/arch targets.
-func ApplySandboxResourceLimits() {}
+import "errors"
+
+// ApplySandboxResourceLimits fails closed on unsupported OS/arch targets.
+func ApplySandboxResourceLimits() error {
+	return errors.New("SANDBOX_FAILED: sandbox resource limits unsupported on this platform")
+}

@@ -12,7 +12,7 @@ import (
 	"syscall"
 )
 
-func verifyPinnedParent(_ *os.File, _ string) error { return nil }
+func verifyPinnedParent(_ string, _ *os.File, _ string) error { return nil }
 
 func pinParent(root, rel string, created *[]string) (*os.File, string, error) {
 	full, err := safeJoin(root, rel)
@@ -63,6 +63,70 @@ func pinDir(root, dirRel string, created *[]string) (*os.File, error) {
 		dir = next
 	}
 	return dir, nil
+}
+
+func createTempInPinned(_ *os.File, full string, mode os.FileMode, data []byte) (string, func(), error) {
+	temp, err := os.CreateTemp(filepath.Dir(full), ".repo-edit-*")
+	if err != nil {
+		return "", nil, err
+	}
+	tempPath := temp.Name()
+	cleanup := func() { _ = os.Remove(tempPath) }
+	if _, err = temp.Write(data); err == nil {
+		err = temp.Chmod(mode)
+	}
+	if closeErr := temp.Close(); err != nil || closeErr != nil {
+		cleanup()
+		return "", nil, errors.New("EDIT_WRITE_FAILED")
+	}
+	return tempPath, cleanup, nil
+}
+
+func statRegularInPinned(_ *os.File, full string) error {
+	info, err := os.Lstat(full)
+	if err != nil || !regularFile(info) {
+		return errScope
+	}
+	return nil
+}
+
+func readStateInPinned(_ *os.File, full string) (fileState, error) {
+	file, err := os.OpenFile(full, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return fileState{}, nil
+		}
+		return fileState{}, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return fileState{}, errScope
+	}
+	if info.Size() > maxTreeBytes {
+		return fileState{}, errors.New("SLICE_FILE_TOO_LARGE")
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxTreeBytes+1))
+	if err != nil || int64(len(data)) != info.Size() {
+		return fileState{}, errors.New("REPO_READ_INCOMPLETE")
+	}
+	return fileState{data: data, mode: info.Mode().Perm(), exists: true}, nil
+}
+
+func removeInPinned(_ *os.File, full string) error {
+	return os.Remove(full)
+}
+
+func renameInPinned(_ *os.File, tempPath, full string) error {
+	return os.Rename(tempPath, full)
+}
+
+func removeDirInPinned(_ *os.File, full string) error {
+	info, err := os.Lstat(full)
+	if err != nil || !info.IsDir() {
+		return errScope
+	}
+	return os.Remove(full)
 }
 
 // readLinkObject returns the target of a symbolic link inside root without

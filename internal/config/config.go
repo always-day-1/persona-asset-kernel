@@ -137,6 +137,11 @@ type SidecarConfig struct {
 	// internal service or tool names and codenames the built-in rules cannot
 	// know. Write patterns in single quotes so backslashes stay literal.
 	CustomRedactionPatterns map[string]string `json:"custom_redaction_patterns,omitempty"`
+	// TempRoot is the dedicated private 0700 directory for temporary L2 code
+	// copies, document workspaces, and agent scratch directories (isolated from
+	// same-UID L1 sessions). Defaults to <socketDir>/l2-tmp when serving Unix
+	// sockets, $ASSET_KERNEL_L2_TEMP_ROOT when set, or ~/.cache/persona-asset-kernel/l2-tmp.
+	TempRoot string `json:"temp_root,omitempty"`
 }
 
 // ShouldPublishCode reports whether mode=code should publish harvested edits
@@ -686,6 +691,18 @@ func (c *Config) normalizeAndValidateSidecar() error {
 		if _, ok := c.InnerLLM.Pools[sc.DocPool]; !ok {
 			return fmt.Errorf("sidecar.doc_pool %q not found in inner_llm.pools", sc.DocPool)
 		}
+	}
+	if strings.TrimSpace(sc.TempRoot) != "" {
+		cleanTemp := filepath.Clean(expandHome(strings.TrimSpace(sc.TempRoot)))
+		if !filepath.IsAbs(cleanTemp) || cleanTemp == string(filepath.Separator) || strings.ContainsAny(cleanTemp, "\x00\r\n") {
+			return fmt.Errorf("sidecar.temp_root must be a non-root absolute path")
+		}
+		for _, ctrl := range c.Domains.ControlledPaths {
+			if overlap, err := pathsOverlapCheck(cleanTemp, ctrl); err != nil || overlap {
+				return fmt.Errorf("sidecar.temp_root must stay outside domains.controlled_paths")
+			}
+		}
+		sc.TempRoot = cleanTemp
 	}
 	validModes := map[string]bool{"research": true, "doc": true, "code": true}
 	for mode, pool := range sc.ModePools {

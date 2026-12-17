@@ -95,6 +95,9 @@ type AgentSpec struct {
 	// remap /work via a mount namespace (macOS), so trajectory notes strip
 	// host paths before entering synthesis or redaction gates.
 	WorkDir string
+	// TempRoot optionally pins the dedicated private 0700 root for agent
+	// scratch directories (isolated from same-UID L1 sessions).
+	TempRoot string
 }
 
 // AgentRun summarises one session for the kernel; it never carries model text.
@@ -1005,22 +1008,6 @@ func forceRemoveAll(root string) error {
 	return os.RemoveAll(root)
 }
 
-func darwinScratchBase() string {
-	if runtime.GOOS != "darwin" {
-		return ""
-	}
-	tmp := os.TempDir()
-	if real, err := canonicalPath(tmp); err == nil && real != "" {
-		tmp = real
-	}
-	// macOS sockaddr_un.sun_path limit is 104 bytes (103 + NUL). Keep ample room
-	// for ak-agent-<12>/run/llm.sock (36 bytes).
-	if len(filepath.Join(tmp, "ak-agent-000000000000", "run", "llm.sock")) >= 104 {
-		return "/private/tmp"
-	}
-	return ""
-}
-
 // callAgent runs one bounded Claude Code session in the sandbox the spec
 // launches. The process group is killed on return, stdout is capped and the
 // session fails closed unless every model it used is whitelisted.
@@ -1058,14 +1045,16 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 			return resp, denied
 		}
 	}
-	scratch, err := os.MkdirTemp(darwinScratchBase(), "ak-agent-")
+	var scratch string
+	if req.Agent.HostLoopbackRelay {
+		scratch, err = config.MkdirTempL2(req.Agent.TempRoot, pool.ControlledPaths, "ak-agent-")
+	} else {
+		scratch, err = config.MkdirTempL2ForUnixSocket(req.Agent.TempRoot, pool.ControlledPaths, "ak-agent-", filepath.Join("run", "llm.sock"))
+	}
 	if err != nil {
 		return resp, err
 	}
 	defer forceRemoveAll(scratch)
-	if real, rerr := canonicalPath(scratch); rerr == nil {
-		scratch = real
-	}
 	run, home := filepath.Join(scratch, "run"), filepath.Join(scratch, "home")
 	for _, dir := range []string{run, home} {
 		if err := os.Mkdir(dir, 0o700); err != nil {

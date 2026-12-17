@@ -7,20 +7,38 @@ import (
 	"os"
 )
 
-var errUnsupportedOS = errors.New("SANDBOX_FAILED: pinned repository access requires Linux or macOS")
+var errUnsupportedPlatform = errors.New("PLATFORM_UNSUPPORTED: pinned repository access requires linux or darwin")
 
-func verifyPinnedParent(_ *os.File, _ string) error {
-	return errUnsupportedOS
-}
+func verifyPinnedParent(_ string, _ *os.File, _ string) error { return errUnsupportedPlatform }
 
 func pinParent(_, _ string, _ *[]string) (*os.File, string, error) {
-	return nil, "", errUnsupportedOS
+	return nil, "", errUnsupportedPlatform
 }
 
+func pinDir(_, _ string, _ *[]string) (*os.File, error) {
+	return nil, errUnsupportedPlatform
+}
+
+func createTempInPinned(_ *os.File, _ string, _ os.FileMode, _ []byte) (string, func(), error) {
+	return "", nil, errUnsupportedPlatform
+}
+
+func statRegularInPinned(_ *os.File, _ string) error { return errUnsupportedPlatform }
+
+func readStateInPinned(_ *os.File, _ string) (fileState, error) {
+	return fileState{}, errUnsupportedPlatform
+}
+
+func removeInPinned(_ *os.File, _ string) error { return errUnsupportedPlatform }
+
+func renameInPinned(_ *os.File, _, _ string) error { return errUnsupportedPlatform }
+
+func removeDirInPinned(_ *os.File, _ string) error { return errUnsupportedPlatform }
+
 func readLinkObject(_, _ string) (string, error) {
-	return "", errUnsupportedOS
+	return "", errUnsupportedPlatform
 }
 
 func readObject(_, _ string, _ int64) (fileState, error) {
-	return fileState{}, errUnsupportedOS
+	return fileState{}, errUnsupportedPlatform
 }

@@ -143,7 +143,7 @@ func TestPinnedObjectAccessReadsRegularAndRejectsSymlinks(t *testing.T) {
 		parent.Close()
 		t.Fatalf("unexpected pinned path %q", full)
 	}
-	if err := verifyPinnedParent(parent, full); err != nil {
+	if err := verifyPinnedParent(realDir, parent, full); err != nil {
 		parent.Close()
 		t.Fatalf("verifyPinnedParent failed: %v", err)
 	}

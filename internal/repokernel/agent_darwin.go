@@ -131,6 +131,7 @@ func (k *Kernel) agentLauncherWithMode(work, workdir string, readOnly bool) func
 			roOverlays         []sbPathMap
 			sandboxTmp         string
 			relaySocket        string
+			verifiedCLIBinary  string
 			hasBrowser         bool
 			denySensitiveFiles []string
 		)
@@ -153,6 +154,11 @@ func (k *Kernel) agentLauncherWithMode(work, workdir string, readOnly bool) func
 				readFiles = append(readFiles, realSrc)
 				if m.Writable {
 					writeFiles = append(writeFiles, realSrc)
+				}
+				if m.Target == "/opt/kernel/agent-cli" && !m.Writable {
+					if info, serr := os.Lstat(realSrc); serr == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 {
+						verifiedCLIBinary = realSrc
+					}
 				}
 			}
 			if m.Target == "/tmp" && m.Writable && isDir {
@@ -353,6 +359,7 @@ func (k *Kernel) agentLauncherWithMode(work, workdir string, readOnly bool) func
 			readOnly:           readOnly,
 			readDirs:           readDirs,
 			readFiles:          readFiles,
+			verifiedCLIBinary:  verifiedCLIBinary,
 			writeDirs:          writeDirs,
 			writeFiles:         writeFiles,
 			roOverlays:         roOverlays,
@@ -380,6 +387,7 @@ type darwinSeatbeltSpec struct {
 	readOnly           bool
 	readDirs           []string
 	readFiles          []string
+	verifiedCLIBinary  string
 	writeDirs          []string
 	writeFiles         []string
 	roOverlays         []sbPathMap
@@ -425,10 +433,16 @@ func buildDarwinSeatbeltProfile(spec darwinSeatbeltSpec) (string, error) {
 	sb.WriteString("(allow file-ioctl)\n")
 	sb.WriteString("(allow file-map-executable)\n")
 
-	// Narrowed system read-only directories (excludes /etc/hosts, /etc/resolv.conf,
-	// /Library/Preferences, /Library/Keychains, and /Library/Application Support).
+	// Narrowed system and package-runtime read-only directories:
+	//  - System binaries/libs under /usr/{bin,sbin,lib,libexec,share,include}
+	//    (never blanket /usr so /usr/local/{etc,var,tmp} stay outside read grants).
+	//  - Immutable Homebrew package subtrees only on both /opt/homebrew and
+	//    /usr/local (never mutable etc, var, or tmp).
+	//  - Excludes /etc/hosts, /etc/resolv.conf, /Library/Preferences,
+	//    /Library/Keychains, and /Library/Application Support.
 	sysReadDirs := []string{
-		"/usr", "/bin", "/sbin", "/System",
+		"/usr/bin", "/usr/sbin", "/usr/lib", "/usr/libexec", "/usr/share", "/usr/include",
+		"/bin", "/sbin", "/System",
 		"/Library/Developer/CommandLineTools",
 		"/Library/Frameworks",
 		"/private/etc/ssl",
@@ -436,10 +450,19 @@ func buildDarwinSeatbeltProfile(spec darwinSeatbeltSpec) (string, error) {
 		"/private/var/db/dyld",
 		"/dev/fd",
 	}
-	for _, optional := range []string{"/opt/homebrew", "/Applications/Xcode.app/Contents/Developer"} {
-		if info, err := os.Stat(optional); err == nil && info.IsDir() {
-			sysReadDirs = append(sysReadDirs, optional)
+	if info, err := os.Stat("/usr/standalone"); err == nil && info.IsDir() {
+		sysReadDirs = append(sysReadDirs, "/usr/standalone")
+	}
+	for _, prefix := range []string{"/opt/homebrew", "/usr/local"} {
+		for _, sub := range []string{"bin", "sbin", "Cellar", "Caskroom", "opt", "Frameworks", "lib", "libexec", "include", "share"} {
+			candidate := filepath.Join(prefix, sub)
+			if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+				sysReadDirs = append(sysReadDirs, candidate)
+			}
 		}
+	}
+	if info, err := os.Stat("/Applications/Xcode.app/Contents/Developer"); err == nil && info.IsDir() {
+		sysReadDirs = append(sysReadDirs, "/Applications/Xcode.app/Contents/Developer")
 	}
 	sysReadFiles := []string{
 		"/",
@@ -502,11 +525,14 @@ func buildDarwinSeatbeltProfile(spec darwinSeatbeltSpec) (string, error) {
 	//    so sibling repos under the same controlled root stay unreadable,
 	//    un-statable, and un-probeable. Re-allow literal file-read-metadata on
 	//    ancestors between realCtrl and realWork so getcwd/realpath still work.
+	//    Distinguish missing entries (still denied by canonical ancestor path
+	//    so post-launch creation stays protected) from dangling symlinks and
+	//    resolution errors (fail closed and refuse launch).
 	var denyControlledAfter []string
 	for _, rawCtrl := range spec.controlledPaths {
-		realCtrl, err := canonicalDir(rawCtrl)
+		realCtrl, err := resolveDarwinBoundaryPath(rawCtrl)
 		if err != nil {
-			continue
+			return "", fmt.Errorf("SANDBOX_FAILED: cannot establish controlled boundary %q: %w", rawCtrl, err)
 		}
 		if hasPathPrefix(spec.realWork, realCtrl) {
 			q, err := sbQuote(realCtrl)
@@ -573,37 +599,63 @@ func buildDarwinSeatbeltProfile(spec darwinSeatbeltSpec) (string, error) {
 		sb.WriteString("(deny file-read* file-write* file-read-metadata file-test-existence (subpath " + q + "))\n")
 	}
 
-	//    b) Sensitive host credential directories are always denied.
+	//    b) Mutable Homebrew configuration, state, and temporary directories on
+	//       both installation prefixes stay explicitly denied (defense-in-depth).
+	for _, prefix := range []string{"/opt/homebrew", "/usr/local"} {
+		for _, mutable := range []string{"etc", "var", "tmp"} {
+			mutPath := filepath.Join(prefix, mutable)
+			if resolved, rerr := resolveDarwinBoundaryPath(mutPath); rerr == nil {
+				mutPath = resolved
+			}
+			q, err := sbQuote(mutPath)
+			if err != nil {
+				return "", err
+			}
+			sb.WriteString("(deny file-read* file-write* file-read-metadata file-test-existence (subpath " + q + "))\n")
+		}
+	}
+
+	//    c) Sensitive host credential directories are always denied.
 	if hostHome, err := os.UserHomeDir(); err == nil && hostHome != "" {
-		if realHome, err := canonicalDir(hostHome); err == nil {
-			for _, secretDir := range []string{
-				".ssh", ".aws", ".gnupg", ".kube", ".persona", ".docker",
-				".claude", ".codex", ".netrc", ".git-credentials", "Library/Keychains",
-			} {
-				fullSecret := canonicalizeDarwinPath(filepath.Join(realHome, secretDir))
-				q, err := sbQuote(fullSecret)
-				if err != nil {
-					return "", err
-				}
-				sb.WriteString("(deny file-read* file-write* file-read-metadata file-test-existence (subpath " + q + "))\n")
+		realHome, err := canonicalDir(hostHome)
+		if err != nil {
+			return "", fmt.Errorf("SANDBOX_FAILED: cannot establish host home boundary: %w", err)
+		}
+		for _, secretDir := range []string{
+			".ssh", ".aws", ".gnupg", ".kube", ".persona", ".docker",
+			".claude", ".codex", ".netrc", ".git-credentials", "Library/Keychains",
+		} {
+			fullSecret, serr := resolveDarwinBoundaryPath(filepath.Join(realHome, secretDir))
+			if serr != nil {
+				return "", fmt.Errorf("SANDBOX_FAILED: cannot establish credential boundary %q: %w", secretDir, serr)
 			}
-			// If a single-binary CLI executable lives under ~/.claude, re-allow
-			// read-only access to that exact binary path only (npm installs with
-			// sibling node_modules should be placed outside ~/.claude).
-			claudeRoot := canonicalizeDarwinPath(filepath.Join(realHome, ".claude"))
-			for _, rf := range spec.readFiles {
-				if hasPathPrefix(rf, claudeRoot) {
-					q, err := sbQuote(rf)
-					if err != nil {
-						return "", err
-					}
-					sb.WriteString("(allow file-read* file-read-metadata file-test-existence (literal " + q + "))\n")
-				}
+			q, err := sbQuote(fullSecret)
+			if err != nil {
+				return "", err
 			}
+			sb.WriteString("(deny file-read* file-write* file-read-metadata file-test-existence (subpath " + q + "))\n")
+		}
+		// Limit the ~/.claude credential-directory exception strictly to the
+		// verified CLI executable mounted at /opt/kernel/agent-cli (never
+		// arbitrary extra read mounts).
+		claudeRoot, cerr := resolveDarwinBoundaryPath(filepath.Join(realHome, ".claude"))
+		if cerr != nil {
+			return "", fmt.Errorf("SANDBOX_FAILED: cannot establish claude boundary: %w", cerr)
+		}
+		if spec.verifiedCLIBinary != "" && hasPathPrefix(spec.verifiedCLIBinary, claudeRoot) {
+			q, err := sbQuote(spec.verifiedCLIBinary)
+			if err != nil {
+				return "", err
+			}
+			sb.WriteString("(allow file-read* file-read-metadata file-test-existence (literal " + q + "))\n")
 		}
 	}
 	for _, f := range spec.denySensitiveFiles {
-		q, err := sbQuote(canonicalizeDarwinPath(f))
+		resolved, ferr := resolveDarwinBoundaryPath(f)
+		if ferr != nil {
+			return "", fmt.Errorf("SANDBOX_FAILED: cannot establish sensitive file boundary %q: %w", f, ferr)
+		}
+		q, err := sbQuote(resolved)
 		if err != nil {
 			return "", err
 		}

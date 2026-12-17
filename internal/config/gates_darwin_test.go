@@ -79,3 +79,34 @@ func TestDarwinGatesConfiguredToolRejectsCaseMismatchedControlledRoot(t *testing
 		t.Fatal("ConfiguredTool accepted executable inside case-mismatched controlled root")
 	}
 }
+
+func TestDarwinCanonicalPathFailsClosedOnUnreadableParentEnumeration(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses 0111 ReadDir restriction")
+	}
+	base, err := os.MkdirTemp("/private/tmp", "ak-cfg-enum-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(filepath.Join(base, "NoListDir"), 0o700)
+		_ = os.Chmod(filepath.Join(base, "NoListDir", "Zero.key"), 0o600)
+		_ = os.RemoveAll(base)
+	})
+	noList := filepath.Join(base, "NoListDir")
+	if err := os.MkdirAll(noList, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	zero := filepath.Join(noList, "Zero.key")
+	if err := os.WriteFile(zero, []byte("secret"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(noList, 0o111); err != nil {
+		t.Fatal(err)
+	}
+	// Mode 0000 leaf cannot be opened for F_GETPATH, and mode 0111 parent cannot
+	// be enumerated via ReadDir: canonicalPath MUST return an error (fail closed).
+	if got, err := canonicalPath(zero); err == nil {
+		t.Fatalf("expected error when parent enumeration fails on mode-0000 entry, got %q", got)
+	}
+}

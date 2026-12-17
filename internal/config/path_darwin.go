@@ -4,6 +4,7 @@ package config
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,29 +42,30 @@ func darwinFGetPath(p string) (string, error) {
 	return filepath.Clean(string(buf[:])), nil
 }
 
-func darwinMatchDiskEntry(dir, name string) string {
+func darwinMatchDiskEntry(dir, name string) (string, error) {
 	targetInfo, err := os.Lstat(filepath.Join(dir, name))
 	if err != nil {
-		return name
+		return "", err
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return name
+		return "", err
 	}
 	for _, entry := range entries {
 		if !strings.EqualFold(entry.Name(), name) {
 			continue
 		}
-		if info, ierr := entry.Info(); ierr == nil && os.SameFile(targetInfo, info) {
-			return entry.Name()
+		info, ierr := entry.Info()
+		if ierr == nil && os.SameFile(targetInfo, info) {
+			return entry.Name(), nil
 		}
 	}
-	return name
+	return "", fmt.Errorf("cannot verify canonical disk entry for %q in %q", name, dir)
 }
 
 // canonicalPath resolves symlinks and recovers exact APFS/HFS+ on-disk casing
-// via Darwin F_GETPATH so controlled-root containment and Homebrew trust checks
-// cannot be bypassed with case-mismatched paths.
+// via Darwin F_GETPATH. It fails closed whenever disk spelling or inode
+// identity cannot be established (e.g. unreadable parent directory).
 func canonicalPath(p string) (string, error) {
 	eval, err := filepath.EvalSymlinks(p)
 	if err != nil {
@@ -73,13 +75,20 @@ func canonicalPath(p string) (string, error) {
 	if got, ferr := darwinFGetPath(eval); ferr == nil && got != "" {
 		return got, nil
 	}
+	// Fallback for existing entries that cannot be opened directly (mode 0000
+	// files, Unix domain sockets): canonicalize the parent via F_GETPATH and
+	// match the leaf entry by inode identity. Any error fails closed.
 	parent := filepath.Dir(eval)
 	if parent == eval {
 		return eval, nil
 	}
 	canonParent, perr := canonicalPath(parent)
 	if perr != nil {
-		return eval, nil
+		return "", perr
 	}
-	return filepath.Join(canonParent, darwinMatchDiskEntry(canonParent, filepath.Base(eval))), nil
+	diskName, derr := darwinMatchDiskEntry(canonParent, filepath.Base(eval))
+	if derr != nil {
+		return "", derr
+	}
+	return filepath.Join(canonParent, diskName), nil
 }

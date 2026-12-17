@@ -4,6 +4,8 @@ package repokernel
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -47,29 +49,31 @@ func darwinFGetPath(p string) (string, error) {
 	return darwinFGetPathFD(fd)
 }
 
-func darwinMatchDiskEntry(dir, name string) string {
+func darwinMatchDiskEntry(dir, name string) (string, error) {
 	targetInfo, err := os.Lstat(filepath.Join(dir, name))
 	if err != nil {
-		return name
+		return "", err
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return name
+		return "", err
 	}
 	for _, entry := range entries {
 		if !strings.EqualFold(entry.Name(), name) {
 			continue
 		}
-		if info, ierr := entry.Info(); ierr == nil && os.SameFile(targetInfo, info) {
-			return entry.Name()
+		info, ierr := entry.Info()
+		if ierr == nil && os.SameFile(targetInfo, info) {
+			return entry.Name(), nil
 		}
 	}
-	return name
+	return "", fmt.Errorf("cannot verify canonical disk entry for %q in %q", name, dir)
 }
 
 // canonicalPath resolves all symlinks AND recovers the exact on-disk catalog
-// casing on case-insensitive APFS/HFS+ via Darwin F_GETPATH so Seatbelt SBPL
-// path rules and Go prefix checks cannot drift from kernel vnode paths.
+// casing on case-insensitive APFS/HFS+ via Darwin F_GETPATH. It fails closed
+// whenever disk spelling or inode identity cannot be established (for example
+// when parent enumeration fails on a mode-0111 directory).
 func canonicalPath(p string) (string, error) {
 	eval, err := filepath.EvalSymlinks(p)
 	if err != nil {
@@ -79,43 +83,87 @@ func canonicalPath(p string) (string, error) {
 	if got, ferr := darwinFGetPath(eval); ferr == nil && got != "" {
 		return got, nil
 	}
-	// Fallback for non-openable existing entries (e.g. mode 0000 files or Unix
-	// domain sockets): canonicalize the parent via F_GETPATH and match the leaf
-	// directory entry by inode to recover exact on-disk case.
+	// Fallback for non-openable existing entries (mode 0000 files, Unix domain
+	// sockets): canonicalize parent via F_GETPATH and match the leaf entry by
+	// inode identity. Any error fails closed.
 	parent := filepath.Dir(eval)
 	if parent == eval {
 		return eval, nil
 	}
 	canonParent, perr := canonicalPath(parent)
 	if perr != nil {
-		return eval, nil
+		return "", perr
 	}
-	return filepath.Join(canonParent, darwinMatchDiskEntry(canonParent, filepath.Base(eval))), nil
+	diskName, derr := darwinMatchDiskEntry(canonParent, filepath.Base(eval))
+	if derr != nil {
+		return "", derr
+	}
+	return filepath.Join(canonParent, diskName), nil
 }
 
-// canonicalizeDarwinPath resolves an existing or not-yet-existing absolute path
-// to its canonical APFS/HFS+ disk case by resolving the deepest existing
-// ancestor via F_GETPATH and re-attaching any non-existent trailing segments.
-func canonicalizeDarwinPath(p string) string {
+// resolveDarwinBoundaryPath resolves an absolute boundary path for Seatbelt
+// deny rules, explicitly distinguishing truly missing paths from dangling
+// symlinks and resolution errors:
+//   - Existing entries resolve via canonicalPath (F_GETPATH); dangling links
+//     and non-ENOENT errors return an error so the caller fails closed.
+//   - Truly missing paths (ENOENT with no dangling symlink or unreadable
+//     ancestor) resolve the deepest existing ancestor via canonicalPath and
+//     re-attach the missing suffix so Seatbelt still protects paths created
+//     after sandbox launch.
+func resolveDarwinBoundaryPath(p string) (string, error) {
+	if p == "" || !filepath.IsAbs(p) || strings.ContainsAny(p, "\x00\r\n") {
+		return "", errScope
+	}
 	clean := filepath.Clean(p)
-	if got, err := canonicalPath(clean); err == nil && got != "" {
-		return got
+	if clean == "/" {
+		return "", errScope
+	}
+	info, lerr := os.Lstat(clean)
+	if lerr == nil {
+		real, cerr := canonicalPath(clean)
+		if cerr != nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return "", fmt.Errorf("dangling or unresolvable symlink %q: %w", p, cerr)
+			}
+			return "", cerr
+		}
+		if real == "/" {
+			return "", errScope
+		}
+		return real, nil
+	}
+	if !errors.Is(lerr, os.ErrNotExist) {
+		return "", lerr
 	}
 	var tail []string
 	cur := clean
 	for {
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			break
+			return "", errScope
 		}
 		tail = append(tail, filepath.Base(cur))
 		cur = parent
-		if got, err := canonicalPath(cur); err == nil && got != "" {
-			for i := len(tail) - 1; i >= 0; i-- {
-				got = filepath.Join(got, tail[i])
+		pinfo, perr := os.Lstat(cur)
+		if perr == nil {
+			realAnc, cerr := canonicalPath(cur)
+			if cerr != nil {
+				if pinfo.Mode()&os.ModeSymlink != 0 {
+					return "", fmt.Errorf("dangling symlink ancestor %q: %w", cur, cerr)
+				}
+				return "", cerr
 			}
-			return got
+			full := realAnc
+			for i := len(tail) - 1; i >= 0; i-- {
+				full = filepath.Join(full, tail[i])
+			}
+			if full == "/" {
+				return "", errScope
+			}
+			return full, nil
+		}
+		if !errors.Is(perr, os.ErrNotExist) {
+			return "", perr
 		}
 	}
-	return clean
 }
