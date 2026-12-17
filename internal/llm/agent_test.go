@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -127,12 +128,37 @@ func TestAgentFailsClosed(t *testing.T) {
 		"no model usage": "set -- route-a\n" + callRelay + `echo '{"result":"x","modelUsage":{}}'`,
 		"no model call":  `echo '{"result":"x","modelUsage":{"route-a":{}}}'`,
 		"stdout flood":   `head -c 5000000 /dev/zero | tr '\0' a`,
-		"bad path":       `curl -s --unix-socket "$RUN/llm.sock" -d '{"model":"route-a"}' http://relay/v1/models >/dev/null; echo '{"result":"x","modelUsage":{"route-a":{}}}'`,
+		"bad path":        `curl -s --unix-socket "$RUN/llm.sock" -d '{"model":"route-a"}' http://relay/v1/models >/dev/null; echo '{"result":"x","modelUsage":{"route-a":{}}}'`,
+		"head with query": `curl -sI --unix-socket "$RUN/llm.sock" "http://relay/?leak=1" >/dev/null; set -- route-a; ` + callRelay + `echo '{"result":"x","modelUsage":{"route-a":{}}}'`,
 	}
 	for name, script := range cases {
 		if _, err := callAgent(context.Background(), "worker", pool, CompletionRequest{Agent: scriptLauncher(t, script, nil)}, 64); err == nil {
 			t.Fatalf("%s accepted", name)
 		}
+	}
+	// Bare HEAD / liveness probes are answered locally without reaching upstream or tripping POLICY_DENIED.
+	headProbeScript := `code=$(curl -s -o /dev/null -w '%{http_code}' -I --unix-socket "$RUN/llm.sock" http://relay/)
+test "$code" = "204"
+set -- route-a
+` + callRelay + `echo '{"subtype":"success","result":"ok","num_turns":1,"modelUsage":{"route-a":{}}}'`
+	if resp, err := callAgent(context.Background(), "worker", pool, CompletionRequest{Agent: scriptLauncher(t, headProbeScript, nil)}, 64); err != nil || resp.Content != "ok" {
+		t.Fatalf("bare HEAD / liveness probe failed: resp=%+v err=%v", resp, err)
+	}
+	// Directly verify ForceQuery ("/?") rejection in modelRelay without depending on curl's URL normalization.
+	headRelay := &modelRelay{models: []string{"route-a"}}
+	bareRec := httptest.NewRecorder()
+	headRelay.ServeHTTP(bareRec, httptest.NewRequest(http.MethodHead, "http://relay/", nil))
+	if bareRec.Code != http.StatusNoContent || headRelay.violations != 0 {
+		t.Fatalf("bare HEAD / failed: code=%d violations=%d", bareRec.Code, headRelay.violations)
+	}
+	forceQueryReq := httptest.NewRequest(http.MethodHead, "http://relay/?", nil)
+	if !forceQueryReq.URL.ForceQuery {
+		t.Fatal("expected ForceQuery=true for http://relay/?")
+	}
+	forceQueryRec := httptest.NewRecorder()
+	headRelay.ServeHTTP(forceQueryRec, forceQueryReq)
+	if forceQueryRec.Code != http.StatusForbidden || headRelay.violations != 1 {
+		t.Fatalf("HEAD /? (ForceQuery) must be forbidden: code=%d violations=%d", forceQueryRec.Code, headRelay.violations)
 	}
 	if _, err := callAgent(context.Background(), "worker", pool, CompletionRequest{}, 64); err == nil {
 		t.Fatal("session without sandbox launcher accepted")
@@ -187,6 +213,14 @@ func TestRelayMainForwardsLoopbackOnly(t *testing.T) {
 		t.Fatal("non-loopback listener accepted")
 	}
 	dir := t.TempDir()
+	if runtime.GOOS == "darwin" && len(dir) > 80 {
+		short, err := os.MkdirTemp("/private/tmp", "ak-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(short) })
+		dir = short
+	}
 	socket := filepath.Join(dir, "llm.sock")
 	ln, err := net.Listen("unix", socket)
 	if err != nil {
@@ -315,9 +349,9 @@ func TestAgentCollectsNotesOnMaxTurnsAndTimeoutAndCapsTurns(t *testing.T) {
 	// Deadline termination must still attach partial AgentNotes before returning context.DeadlineExceeded.
 	timeoutScript := "set -- route-a\n" + callRelay +
 		`echo '{"type":"assistant","message":{"model":"route-a","content":[{"type":"text","text":"Partial discovery note"}],"usage":{"input_tokens":4,"output_tokens":2}}}'` + "\n" +
-		"sleep 5\n"
+		"sleep 8\n"
 	tSpec := scriptLauncher(t, timeoutScript, nil)
-	tSpec.TimeoutSeconds = 1
+	tSpec.TimeoutSeconds = 2
 	tResp, tErr := router.Complete(context.Background(), CompletionRequest{UserPrompt: "slow", Agent: tSpec})
 	if tErr != context.DeadlineExceeded {
 		t.Fatalf("expected DeadlineExceeded, got %v", tErr)
@@ -364,5 +398,89 @@ func TestAgentCollectsToolTrajectoryWithoutAssistantTextAndZeroTraceLeak(t *test
 	}
 	if data, _ := os.ReadFile(trace); strings.Contains(string(data), "DispatchRoute") || strings.Contains(string(data), "src/router.go") {
 		t.Fatal("trace leaked AgentToolNotes text")
+	}
+}
+
+func TestHostLoopbackRelayRequiresSessionTokenAndStripsHostWorkDir(t *testing.T) {
+	gateway, seen := fakeGateway(t)
+	t.Setenv("ASSET_KERNEL_INNER_API_KEY", "fixture")
+	pool := agentPool(t, gateway.URL)
+	router := NewRouter(config.InnerLLMConfig{DefaultPool: "worker", Pools: map[string]config.LLMPoolConfig{"worker": pool}})
+	hostWork := filepath.Join(t.TempDir(), "HostControlledRepo")
+	if err := os.MkdirAll(hostWork, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	realWork, err := canonicalPath(hostWork)
+	if err != nil {
+		realWork = hostWork
+	}
+	specWorkDir := realWork
+	if runtime.GOOS == "darwin" {
+		// Pass mismatched APFS casing to verify canonicalPath (F_GETPATH)
+		// still strips realWork from collected AgentToolNotes.
+		lowerWork := filepath.Join(filepath.Dir(realWork), strings.ToLower(filepath.Base(realWork)))
+		if _, statErr := os.Stat(lowerWork); statErr == nil {
+			specWorkDir = lowerWork
+		}
+	}
+
+	// 1. Foreign unauthenticated requests (including unauthenticated HEAD /)
+	//    get 401 before route handling and must neither reach upstream nor
+	//    abort the legitimate session; authenticated bare HEAD / returns 204.
+	script := `set -eu
+test "$ANTHROPIC_API_KEY" != "sandbox"
+test "${#ANTHROPIC_API_KEY}" -ge 32
+unauth_code=$(curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d '{"model":"route-a"}' "$ANTHROPIC_BASE_URL/v1/messages")
+test "$unauth_code" = "401"
+unauth_head=$(curl -s -o /dev/null -w '%{http_code}' -I "$ANTHROPIC_BASE_URL/")
+test "$unauth_head" = "401"
+foreign_probe=$(curl -s -o /dev/null -w '%{http_code}' -H 'x-api-key: wrong-token' "$ANTHROPIC_BASE_URL/v1/models")
+test "$foreign_probe" = "401"
+head_code=$(curl -s -o /dev/null -w '%{http_code}' -H "x-api-key: $ANTHROPIC_API_KEY" -I "$ANTHROPIC_BASE_URL/")
+test "$head_code" = "204"
+ok_code=$(curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -H "x-api-key: $ANTHROPIC_API_KEY" -d '{"model":"route-a"}' "$ANTHROPIC_BASE_URL/v1/messages")
+test "$ok_code" = "200"
+printf '%s\n' '{"type":"assistant","message":{"model":"route-a","content":[{"type":"tool_use","id":"tu_1","name":"Read","input":{"file_path":"` + realWork + `/pkg/main.go"}}],"usage":{"input_tokens":4,"output_tokens":2}}}'
+printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu_1","content":"inspecting ` + realWork + `/pkg/main.go"}]}}'
+printf '%s\n' '{"type":"result","subtype":"success","result":"ok","num_turns":1,"modelUsage":{"route-a":{}}}'
+`
+	spec := scriptLauncher(t, script, nil)
+	spec.HostLoopbackRelay = true
+	spec.WorkDir = specWorkDir
+	resp, err := router.Complete(context.Background(), CompletionRequest{UserPrompt: "check", Agent: spec})
+	if err != nil || resp.Content != "ok" {
+		t.Fatalf("host loopback relay session failed: resp=%+v err=%v", resp, err)
+	}
+	if len(*seen) != 1 {
+		t.Fatalf("expected exactly 1 authenticated upstream request, got %d", len(*seen))
+	}
+	if len(resp.AgentToolNotes) != 1 || strings.Contains(resp.AgentToolNotes[0], realWork) || !strings.Contains(resp.AgentToolNotes[0], "pkg/main.go") {
+		t.Fatalf("expected WorkDir stripped from AgentToolNotes, got %+v", resp.AgentToolNotes)
+	}
+
+	// 2. Authenticated HEAD / with query MUST fail closed with 403 POLICY_DENIED.
+	badHeadScript := `set -eu
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "x-api-key: $ANTHROPIC_API_KEY" -I "$ANTHROPIC_BASE_URL/?leak=1")
+test "$code" = "403"
+ok_code=$(curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -H "x-api-key: $ANTHROPIC_API_KEY" -d '{"model":"route-a"}' "$ANTHROPIC_BASE_URL/v1/messages")
+test "$ok_code" = "200"
+printf '%s\n' '{"type":"result","subtype":"success","result":"ok","num_turns":1,"modelUsage":{"route-a":{}}}'
+`
+	badHeadSpec := scriptLauncher(t, badHeadScript, nil)
+	badHeadSpec.HostLoopbackRelay = true
+	if _, err := router.Complete(context.Background(), CompletionRequest{UserPrompt: "head-query", Agent: badHeadSpec}); err == nil || !strings.Contains(err.Error(), "POLICY_DENIED") {
+		t.Fatalf("expected POLICY_DENIED for authenticated HEAD /?leak=1, got %v", err)
+	}
+
+	// 3. Authenticated request with an un-whitelisted model MUST still fail closed with POLICY_DENIED.
+	badModelScript := `set -eu
+code=$(curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -H "x-api-key: $ANTHROPIC_API_KEY" -d '{"model":"route-b"}' "$ANTHROPIC_BASE_URL/v1/messages")
+test "$code" = "403"
+printf '%s\n' '{"type":"result","subtype":"success","result":"ok","num_turns":1,"modelUsage":{"route-a":{}}}'
+`
+	badSpec := scriptLauncher(t, badModelScript, nil)
+	badSpec.HostLoopbackRelay = true
+	if _, err := router.Complete(context.Background(), CompletionRequest{UserPrompt: "drift", Agent: badSpec}); err == nil || !strings.Contains(err.Error(), "POLICY_DENIED") {
+		t.Fatalf("expected POLICY_DENIED for authenticated model drift, got %v", err)
 	}
 }

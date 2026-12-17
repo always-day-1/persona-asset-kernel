@@ -51,6 +51,10 @@ func copyPathFromLaunch(t *testing.T, spec *llm.AgentSpec) string {
 			return cmd.Args[i+1]
 		}
 	}
+	// On macOS Seatbelt, the launcher runs directly in the isolated work copy via cmd.Dir.
+	if cmd.Dir != "" && cmd.Dir != "/" {
+		return cmd.Dir
+	}
 	t.Fatal("no work copy bind")
 	return ""
 }

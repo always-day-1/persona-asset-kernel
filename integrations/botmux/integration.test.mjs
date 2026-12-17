@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
@@ -12,12 +12,17 @@ import {
   PROTECTED_BOTMUX_ENV_KEYS,
   assertNoHostConflicts,
   beforeAgentSpawn,
+  buildLinuxBwrapMasks,
   checkSnapshotDirectory,
   checkedFile,
   checkedTree,
   detectHostConflicts,
+  ensureSecureL2TempDir,
+  isTrustedDarwinPackageDir,
   loadConfig,
+  masks,
   runPreflightCheck,
+  verifyExistingSecureL2TempDir,
   withKernelMcp,
   withL1Instructions,
 } from './index.mjs';
@@ -32,6 +37,7 @@ const node = realpathSync(process.execPath);
 const EXPECTED_L1_TOOLS = ['l2_worker_run', 'list_assets'];
 const cases = JSON.parse(readFileSync(join(here, 'preflight-cases.json'), 'utf8'));
 
+const isDarwin = process.platform === 'darwin';
 function findBwrap() {
   const candidates = [process.env.BOTMUX_TEST_BWRAP, join(process.env.HOME ?? '', '.local/bin/bwrap'), ...(process.env.PATH ?? '').split(delimiter).map(dir => join(dir, 'bwrap'))];
   for (const candidate of candidates) {
@@ -39,6 +45,10 @@ function findBwrap() {
   }
 }
 const bwrap = findBwrap();
+const sandboxExec = isDarwin && existsSync('/usr/bin/sandbox-exec') ? '/usr/bin/sandbox-exec' : undefined;
+const sandboxBin = isDarwin ? sandboxExec : bwrap;
+const sandboxSkip = !sandboxBin && (isDarwin ? 'sandbox-exec not installed' : 'bwrap not installed');
+const sandboxConfigField = () => (isDarwin ? { sandbox_exec: sandboxExec } : { bwrap });
 
 /** A line-delimited mock kernel on a 0600 socket that records traffic. */
 function startKernel(path, { serverName = 'persona-asset-kernel', tools = EXPECTED_L1_TOOLS, mode = 0o600 } = {}) {
@@ -91,7 +101,8 @@ function startKernel(path, { serverName = 'persona-asset-kernel', tools = EXPECT
 }
 
 function fixture() {
-  const dir = mkdtempSync(join(tmpdir(), 'botmux-plugin-test-'));
+  const base = isDarwin && tmpdir().length > 40 ? '/private/tmp' : tmpdir();
+  const dir = mkdtempSync(join(base, 'bm-test-'));
   const sockDir = join(dir, 'private');
   mkdirSync(sockDir, { mode: 0o700 });
   return { dir, socket: join(sockDir, 'l1.sock'), l2: join(sockDir, 'l2.sock') };
@@ -332,6 +343,12 @@ test('trust chain checks parent directory write bits and dependency trees', t =>
   const file = join(shared, 'tool');
   writeFileSync(file, '', { mode: 0o755 });
   assert.equal(checkedFile(file), file);
+  const userLink = join(shared, 'tool-link');
+  symlinkSync(file, userLink);
+  assert.throws(() => checkedFile(userLink), /Unsafe runtime path/);
+  const dirLink = join(dir, 'shared-link');
+  symlinkSync(shared, dirLink);
+  assert.throws(() => checkSnapshotDirectory(dirLink), /Unsafe plugin directory/);
   chmodSync(shared, 0o777);
   assert.throws(() => checkedFile(file), /Untrusted runtime directory/);
   chmodSync(shared, 0o755);
@@ -397,18 +414,21 @@ async function sandboxFixture(t) {
   writeFileSync(join(dir, 'git-credentials'), 'controlled');
   writeFileSync(join(home, '.claude', 'settings.json'), '{"hooks":{"PreToolUse":[]}}');
   writeFileSync(join(work, 'notes.md'), 'open work');
+  const credSockPath = join(creds, 'cred.sock');
+  const credSock = await startKernel(credSockPath);
+  t.after(() => credSock.close());
   const configPath = writeConfig(dir, {
-    socket, bwrap, node,
+    socket, ...sandboxConfigField(), node,
     controlled_paths: [join(dir, 'controlled')],
     controlled_credential_paths: ['~/.config/docs-cli', join(dir, 'git-credentials'), '~/.absent-cli'],
     controlled_env_keys: ['CONTROLLED_TOKEN'],
     controlled_domains: ['docs.controlled.example'],
     secrets: ['rawDocToken42'],
   });
-  return { dir, socket, l2, kernel, inner, home, controlled: join(dir, 'controlled'), repo, creds, work, configPath };
+  return { dir, socket, l2, kernel, inner, credSock, credSockPath, home, controlled: join(dir, 'controlled'), repo, creds, work, configPath };
 }
 
-test('beforeAgentSpawn fails closed on unsupported, remote, controlled-cwd and unsafe-socket launches', { skip: !bwrap && 'bwrap not installed' }, async t => {
+test('beforeAgentSpawn fails closed on unsupported, remote, controlled-cwd and unsafe-socket launches', { skip: sandboxSkip }, async t => {
   const f = await sandboxFixture(t);
   const launch = { cliId: 'codex', bin: '/bin/true', args: [], cwd: f.work, env: { HOME: f.home }, backendType: 'pty' };
   const spawnWith = (overrides, options = { configPath: f.configPath }) => beforeAgentSpawn({ ...launch, ...overrides }, options);
@@ -421,27 +441,31 @@ test('beforeAgentSpawn fails closed on unsupported, remote, controlled-cwd and u
   await assert.rejects(spawnWith({}), /L1 socket unavailable/);
   chmodSync(f.socket, 0o600);
   const plan = await spawnWith({});
-  assert.equal(plan.bin, bwrap);
+  assert.equal(plan.bin, sandboxBin);
   assert.equal(plan.cwd, f.work);
   for (const banned of ['--unshare-all', '--clearenv', '--unshare-net', '--setting-sources', '--new-session']) assert.ok(!plan.args.includes(banned), banned);
 });
 
-test('real bwrap: controlled assets are hidden, everything else stays reachable and the 2-tool L1 bridge round-trips', { skip: !bwrap && 'bwrap not installed' }, async t => {
+test('real sandbox: controlled assets are hidden, everything else stays reachable and the 2-tool L1 bridge round-trips', { skip: sandboxSkip }, async t => {
   const f = await sandboxFixture(t);
   const loopback = createServer(conn => conn.end('loopback-ok'));
   await new Promise(resolve => loopback.listen(0, '127.0.0.1', resolve));
   t.after(() => loopback.close());
   const probe = join(f.dir, 'probe.mjs');
   writeFileSync(probe, `
-import { readFileSync, readdirSync, writeFileSync, readlinkSync } from 'node:fs';
+import { existsSync, linkSync, readFileSync, readdirSync, writeFileSync, readlinkSync, renameSync, rmSync } from 'node:fs';
 import { connect } from 'node:net';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 const [,, ...argv] = process.argv;
 const spec = JSON.parse(argv[argv.indexOf('--mcp-config') + 1]).mcpServers.asset_kernel;
 const input = JSON.parse(process.env.PROBE_INPUT);
 const read = path => { try { return readFileSync(path, 'utf8'); } catch (err) { return 'ERR:' + err.code; } };
 const list = path => { try { return readdirSync(path); } catch (err) { return 'ERR:' + err.code; } };
 const write = path => { try { writeFileSync(path, 'x'); return 'written'; } catch (err) { return 'ERR:' + err.code; } };
+const tryRename = (src, dst) => { try { renameSync(src, dst); return 'renamed'; } catch (err) { return 'ERR:' + err.code; } };
+const tryLink = (src, dst) => { try { linkSync(src, dst); return 'linked'; } catch (err) { return 'ERR:' + err.code; } };
+const trySiblingCycle = path => { try { writeFileSync(path, 'ok'); rmSync(path); return 'ok'; } catch (err) { return 'ERR:' + err.code; } };
+const tryExec = (cmd, args) => { const r = spawnSync(cmd, args, { encoding: 'utf8' }); return r.error ? 'ERR:' + r.error.code : 'RC:' + r.status; };
 const dial = (target, port) => new Promise(resolve => {
   const socket = port ? connect(port, target) : connect(target);
   let data = '';
@@ -450,15 +474,29 @@ const dial = (target, port) => new Promise(resolve => {
   socket.on('connect', () => { if (!port) { socket.destroy(); resolve('connected'); } });
   socket.on('error', err => resolve('ERR:' + err.code));
 });
+const isMac = process.platform === 'darwin';
 const out = {
   argv,
   repoFile: read(input.repoFile), repoDir: list(input.repoDir), repoWrite: write(input.repoDir + '/new.go'),
   credFile: read(input.credFile), credDir: list(input.credDir), gitCredentials: read(input.gitCredentials),
+  credSock: await dial(input.credSock),
+  renameRootParent: isMac ? tryRename(input.rootDir, input.rootDir + '_moved') : null,
+  renameCredParent: isMac ? tryRename(input.credParent, input.credParent + '_moved') : null,
+  hardlinkL2: isMac ? tryLink(input.l2, input.workDir + '/hl_l2.sock') : null,
+  hardlinkRepo: isMac ? tryLink(input.repoFile, input.workDir + '/hl_repo.go') : null,
+  hardlinkConfig: isMac ? tryLink(input.configPath, input.workDir + '/hl_cfg.json') : null,
+  repoExists: isMac ? existsSync(input.repoFile) : null,
+  parentPsLeaked: isMac ? (spawnSync('/bin/ps', ['eww', String(process.ppid)], { encoding: 'utf8' }).stdout ?? '').includes('PARENT_ONLY_CANARY') : null,
+  launchctlExec: isMac ? tryExec('/bin/launchctl', ['help']) : null,
+  osascriptExec: isMac ? tryExec('/usr/bin/osascript', ['-e', 'return 1']) : null,
+  mdfindExec: isMac ? tryExec('/usr/bin/mdfind', ['-count', 'test']) : null,
+  siblingWorkCycle: trySiblingCycle(input.workSibling),
   pluginConfig: read(input.configPath),
   hookConfig: read(input.hookConfig), workFile: read(input.workFile),
   env: { controlled: process.env.CONTROLLED_TOKEN ?? null, normal: process.env.NORMAL_KEY ?? null, plugin: process.env.BOTMUX_RUNTIME_PLUGIN ?? null, home: process.env.HOME },
   socketDir: list(input.socketDir), l2: await dial(input.l2), loopback: await dial('127.0.0.1', input.port),
-  pids: readdirSync('/proc').filter(name => /^\\d+$/.test(name)).length, netns: readlinkSync('/proc/self/ns/net'),
+  pids: process.platform === 'linux' ? readdirSync('/proc').filter(name => /^\\d+$/.test(name)).length : null,
+  netns: process.platform === 'linux' ? readlinkSync('/proc/self/ns/net') : null,
   cwd: process.cwd(),
 };
 const bridge = spawn(spec.command, spec.args, { stdio: ['pipe', 'pipe', 'inherit'] });
@@ -494,12 +532,19 @@ process.stdout.write(JSON.stringify(out));
       HOME: f.home, PATH: process.env.PATH, NORMAL_KEY: 'kept', CONTROLLED_TOKEN: 'secret', BOTMUX_RUNTIME_PLUGIN: join(here, 'index.mjs'),
       PROBE_INPUT: JSON.stringify({
         repoFile: join(f.repo, 'main.go'), repoDir: f.controlled, credFile: join(f.creds, 'token.json'), credDir: f.creds,
+        credSock: f.credSockPath, rootDir: f.dir, credParent: dirname(f.creds), workDir: f.work, workSibling: join(f.work, 'ephemeral.txt'),
         gitCredentials: join(f.dir, 'git-credentials'), configPath: f.configPath, hookConfig: join(f.home, '.claude', 'settings.json'),
         workFile: join(f.work, 'notes.md'), socketDir: dirname(f.socket), l2: f.l2, port: loopback.address().port,
       }),
     },
     backendType: 'tmux',
   }, { configPath: f.configPath });
+  const savedCanary = process.env.PARENT_ONLY_CANARY;
+  process.env.PARENT_ONLY_CANARY = 'secret-parent-env';
+  t.after(() => {
+    if (savedCanary === undefined) delete process.env.PARENT_ONLY_CANARY;
+    else process.env.PARENT_ONLY_CANARY = savedCanary;
+  });
   const child = spawn(plan.bin, plan.args, { cwd: plan.cwd, env: plan.env });
   let stdout = '';
   let stderr = '';
@@ -511,22 +556,43 @@ process.stdout.write(JSON.stringify(out));
   t.diagnostic(JSON.stringify({ ...out, argv: out.argv.map(arg => arg.length > 40 ? arg.slice(0, 40) + '…' : arg) }));
 
   assert.equal(out.argv.at(-1), '-starts with a dash');
-  assert.deepEqual(out.repoDir, []);
-  assert.equal(out.repoFile, 'ERR:ENOENT');
-  assert.equal(out.repoWrite, 'ERR:EROFS');
-  assert.deepEqual(out.credDir, []);
+  if (isDarwin) {
+    assert.match(out.repoDir, /^ERR:(EPERM|EACCES)$/);
+    assert.match(out.repoFile, /^ERR:(EPERM|EACCES)$/);
+    assert.match(out.repoWrite, /^ERR:(EPERM|EACCES|EROFS)$/);
+    assert.match(out.credDir, /^ERR:(EPERM|EACCES)$/);
+    assert.match(out.socketDir, /^ERR:(EPERM|EACCES)$/);
+    assert.match(out.renameRootParent, /^ERR:(EPERM|EACCES)$/);
+    assert.match(out.renameCredParent, /^ERR:(EPERM|EACCES)$/);
+    assert.match(out.hardlinkL2, /^ERR:(EPERM|EACCES)$/);
+    assert.match(out.hardlinkRepo, /^ERR:(EPERM|EACCES)$/);
+    assert.match(out.hardlinkConfig, /^ERR:(EPERM|EACCES)$/);
+    assert.equal(out.repoExists, false);
+    assert.equal(out.parentPsLeaked, false);
+    assert.match(out.launchctlExec, /^ERR:(EPERM|EACCES)$/);
+    assert.match(out.osascriptExec, /^ERR:(EPERM|EACCES)$/);
+    assert.match(out.mdfindExec, /^ERR:(EPERM|EACCES)$/);
+  } else {
+    assert.deepEqual(out.repoDir, []);
+    assert.equal(out.repoFile, 'ERR:ENOENT');
+    assert.equal(out.repoWrite, 'ERR:EROFS');
+    assert.deepEqual(out.credDir, []);
+    assert.deepEqual(out.socketDir, ['l1.sock']);
+    assert.ok(out.pids < 10, 'host processes must not be visible');
+    assert.equal(out.netns, (await import('node:fs')).readlinkSync('/proc/self/ns/net'), 'host network namespace kept');
+  }
+  assert.equal(out.siblingWorkCycle, 'ok');
+  assert.match(out.credSock, /^ERR:/);
+  assert.equal(f.credSock.connections, 0, 'controlled credential socket never reached');
   assert.match(out.credFile, /^ERR:/);
   assert.ok(!out.gitCredentials.includes('controlled'));
   assert.ok(!out.pluginConfig.includes('rawDocToken42') && !out.pluginConfig.includes('docs.controlled'));
   assert.equal(out.hookConfig, '{"hooks":{"PreToolUse":[]}}');
   assert.equal(out.workFile, 'open work');
-  assert.equal(out.cwd, f.work);
+  assert.equal(realpathSync(out.cwd), realpathSync(f.work));
   assert.deepEqual(out.env, { controlled: null, normal: 'kept', plugin: null, home: f.home });
-  assert.deepEqual(out.socketDir, ['l1.sock']);
   assert.match(out.l2, /^ERR:/);
   assert.equal(out.loopback, 'loopback-ok');
-  assert.ok(out.pids < 10, 'host processes must not be visible');
-  assert.equal(out.netns, (await import('node:fs')).readlinkSync('/proc/self/ns/net'), 'host network namespace kept');
 
   assert.equal(out.mcp[1].result.serverInfo.name, 'persona-asset-kernel');
   assert.deepEqual(out.mcp[2].result.tools.map(tool => tool.name).sort(), EXPECTED_L1_TOOLS);
@@ -540,7 +606,7 @@ process.stdout.write(JSON.stringify(out));
 const REAL_CLIS = { 'claude-code': 'claude', codex: 'codex', antigravity: 'agy', pi: 'pi' };
 for (const [cliId, command] of Object.entries(REAL_CLIS)) {
   const found = (process.env.PATH ?? '').split(delimiter).map(dir => join(dir, command)).find(path => existsSync(path));
-  test(`real bwrap: ${cliId} starts with its own HOME, PATH and injected kernel MCP`, { skip: (!bwrap || !found) && `${command} or bwrap not installed` }, async t => {
+  test(`real sandbox: ${cliId} starts with its own HOME, PATH and injected kernel MCP`, { skip: (!sandboxBin || !found) && `${command} or sandbox not installed` }, async t => {
     const f = await sandboxFixture(t);
     const plan = await beforeAgentSpawn(
       { cliId, bin: realpathSync(found), args: ['--version'], cwd: f.work, env: { ...process.env }, backendType: 'pty' },
@@ -689,7 +755,7 @@ test('controlled_env_keys rejects required BotMux PR #5143 channel, lifecycle an
   assert.deepEqual(ok.controlled_env_keys, ['APP_SECRET_TOKEN']);
 });
 
-test('beforeAgentSpawn enforces host conflicts, preserves BotMux channel keys and meets PR #5143 return guards', { skip: !bwrap && 'bwrap not installed' }, async t => {
+test('beforeAgentSpawn enforces host conflicts, preserves BotMux channel keys and meets PR #5143 return guards', { skip: sandboxSkip }, async t => {
   const f = await sandboxFixture(t);
   const botmuxHome = join(f.home, '.botmux');
   mkdirSync(botmuxHome, { recursive: true });
@@ -746,7 +812,7 @@ test('beforeAgentSpawn enforces host conflicts, preserves BotMux channel keys an
   );
 });
 
-test('PR #5143 snapshot binding: plugin runs from content-addressed snapshot filename and checks dir writability', { skip: !bwrap && 'bwrap not installed' }, async t => {
+test('PR #5143 snapshot binding: plugin runs from content-addressed snapshot filename and checks dir writability', { skip: sandboxSkip }, async t => {
   const f = await sandboxFixture(t);
   const snapDir = join(f.dir, 'plugin-snap-test');
   mkdirSync(snapDir, { mode: 0o700 });
@@ -761,7 +827,7 @@ test('PR #5143 snapshot binding: plugin runs from content-addressed snapshot fil
     { cliId: 'codex', bin: '/bin/true', args: [], cwd: f.work, env: { HOME: f.home }, backendType: 'pty' },
     { configPath: f.configPath },
   );
-  assert.equal(plan.bin, bwrap);
+  assert.equal(plan.bin, sandboxBin);
 
   assert.equal(checkSnapshotDirectory(snapDir), snapDir);
   try {
@@ -774,7 +840,7 @@ test('PR #5143 snapshot binding: plugin runs from content-addressed snapshot fil
   }
 });
 
-test('L1 Sidecar guidance injects cleanly for claude-code and pi without clobbering BotMux prompts or codex/antigravity', { skip: !bwrap && 'bwrap not installed' }, async t => {
+test('L1 Sidecar guidance injects cleanly for claude-code and pi without clobbering BotMux prompts or codex/antigravity', { skip: sandboxSkip }, async t => {
   const merged = withL1Instructions(
     'claude-code',
     ['--dangerously-skip-permissions', '--append-system-prompt', 'botmux routing', '--', '--append-system-prompt', 'user text'],
@@ -797,7 +863,7 @@ test('L1 Sidecar guidance injects cleanly for claude-code and pi without clobber
 
   const f = await sandboxFixture(t);
   const guidanceConfig = writeConfig(f.dir, {
-    socket: f.socket, bwrap, node,
+    socket: f.socket, ...sandboxConfigField(), node,
     controlled_paths: [f.controlled],
   });
 
@@ -821,7 +887,7 @@ test('L1 Sidecar guidance injects cleanly for claude-code and pi without clobber
   }
 
   const disabledConfig = writeConfig(f.dir, {
-    socket: f.socket, bwrap, node,
+    socket: f.socket, ...sandboxConfigField(), node,
     controlled_paths: [f.controlled],
     l1_path_guidance: false,
   });
@@ -834,7 +900,7 @@ test('L1 Sidecar guidance injects cleanly for claude-code and pi without clobber
   const instPath = join(f.dir, 'instructions.md');
   writeFileSync(instPath, 'Rule 1: call list_assets before l2_worker_run.\n', { mode: 0o600 });
   const fileConfig = writeConfig(f.dir, {
-    socket: f.socket, bwrap, node,
+    socket: f.socket, ...sandboxConfigField(), node,
     controlled_paths: [f.controlled],
     instructions_file: instPath,
   });
@@ -885,7 +951,7 @@ test('Pi extension appends ASSET_KERNEL_L1_INSTRUCTIONS on before_agent_start', 
   assert.deepEqual(ok.details.echo, { mode: 'research', asset_ref: 'demo', task_brief: 'inspect' });
 });
 
-test('preflight CLI (--check) reports clean and conflicting host layouts accurately', { skip: !bwrap && 'bwrap not installed' }, async t => {
+test('preflight CLI (--check) reports clean and conflicting host layouts accurately', { skip: sandboxSkip }, async t => {
   const f = await sandboxFixture(t);
   const botmuxHome = join(f.home, '.botmux');
   mkdirSync(botmuxHome, { recursive: true });
@@ -1067,4 +1133,468 @@ test('v0.3.10 default L1 call timeout outlasts the kernel session safety limit',
   assert.equal(callTimeout(), 2_400_000);
   process.env.ASSET_KERNEL_L1_CALL_TIMEOUT_MS = '3000000';
   assert.equal(callTimeout(), 3_000_000);
+});
+
+test('darwin APFS case-insensitive canonicalization via realpathSync.native blocks controlled-cwd and mismatched-case Seatbelt bypasses', { skip: !isDarwin || sandboxSkip }, async t => {
+  const dir = mkdtempSync(join('/private/tmp', 'bm-apfs-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const realDir = realpathSync.native(dir);
+  const mixedControlled = join(realDir, 'MixedCaseControlled');
+  const workDir = join(realDir, 'OpenWork');
+  const sockDir = join(realDir, 'run');
+  const homeDir = join(realDir, 'home');
+  for (const d of [mixedControlled, workDir, sockDir, homeDir]) mkdirSync(d, { recursive: true });
+  chmodSync(sockDir, 0o700);
+  const secretFile = join(mixedControlled, 'Secret.txt');
+  writeFileSync(secretFile, 'APFS_BOTMUX_CANARY\n');
+
+  const lowerControlled = join(realDir, 'mixedcasecontrolled');
+  const upperControlled = join(realDir, 'MIXEDCASECONTROLLED');
+  if (!existsSync(lowerControlled)) {
+    t.skip('filesystem is case-sensitive');
+    return;
+  }
+
+  const l1 = join(sockDir, 'l1.sock');
+  const kernel = await startKernel(l1);
+  t.after(() => kernel.close());
+
+  // Configure controlled_paths with wrong lowercase casing.
+  const cfgPath = writeConfig(realDir, {
+    socket: l1,
+    node,
+    ...sandboxConfigField(),
+    controlled_paths: [lowerControlled],
+  });
+
+  // 1. Launching with exact-case or uppercase cwd inside controlled_paths MUST be denied.
+  for (const badCwd of [mixedControlled, lowerControlled, upperControlled]) {
+    await assert.rejects(
+      () => beforeAgentSpawn(
+        { cliId: 'claude-code', bin: node, args: ['-v'], cwd: badCwd, env: { HOME: homeDir, PATH: process.env.PATH } },
+        { configPath: cfgPath, home: homeDir },
+      ),
+      /Agent working directory is a controlled path/,
+    );
+  }
+
+  // 2. Seatbelt profile uses exact on-disk APFS case and denies exact, lower, and upper reads.
+  const probe = join(workDir, 'probe.mjs');
+  writeFileSync(probe, `
+import { readFileSync } from 'node:fs';
+const tryRead = p => { try { return readFileSync(p, 'utf8'); } catch (e) { return 'ERR:' + e.code; } };
+process.stdout.write(JSON.stringify({
+  exact: tryRead(${JSON.stringify(secretFile)}),
+  lower: tryRead(${JSON.stringify(join(lowerControlled, 'secret.txt'))}),
+  upper: tryRead(${JSON.stringify(join(upperControlled, 'SECRET.TXT'))}),
+}));
+`);
+  const plan = await beforeAgentSpawn(
+    { cliId: 'claude-code', bin: node, args: [probe], cwd: workDir, env: { HOME: homeDir, PATH: process.env.PATH } },
+    { configPath: cfgPath, home: homeDir },
+  );
+  const profile = plan.args[1];
+  assert.ok(profile.includes(mixedControlled), `expected exact APFS case ${mixedControlled} in profile`);
+  assert.ok(!profile.includes(lowerControlled), `unexpected wrong lowercase path ${lowerControlled} in profile`);
+
+  const res = await new Promise((resolve, reject) => {
+    const child = spawn(plan.bin, plan.args, { cwd: plan.cwd, env: plan.env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', c => { stdout += c; });
+    child.stderr.on('data', c => { stderr += c; });
+    child.on('error', reject);
+    child.on('exit', code => resolve({ code, stdout, stderr }));
+  });
+  assert.equal(res.code, 0, res.stderr);
+  const out = JSON.parse(res.stdout);
+  assert.equal(out.exact, 'ERR:EPERM');
+  assert.equal(out.lower, 'ERR:EPERM');
+  assert.equal(out.upper, 'ERR:EPERM');
+});
+
+test('darwin Homebrew trust allowlist excludes mutable etc, var, and tmp directories', { skip: !isDarwin }, () => {
+  const uid = process.getuid();
+  const brewInfo = { uid, gid: 80, mode: 0o40775 };
+  for (const dir of [
+    '/opt/homebrew',
+    '/opt/homebrew/bin',
+    '/opt/homebrew/Cellar',
+    '/opt/homebrew/Cellar/node/20/bin',
+    '/opt/homebrew/opt/node/bin',
+    '/usr/local',
+    '/usr/local/bin',
+  ]) {
+    assert.equal(isTrustedDarwinPackageDir(dir, brewInfo), true, `expected ${dir} trusted`);
+  }
+  for (const dir of [
+    '/opt/homebrew/etc',
+    '/opt/homebrew/etc/openssl',
+    '/opt/homebrew/var',
+    '/opt/homebrew/var/log',
+    '/opt/homebrew/VAR/run',
+    '/opt/homebrew/tmp',
+    '/usr/local/etc',
+    '/usr/local/var',
+  ]) {
+    assert.equal(isTrustedDarwinPackageDir(dir, brewInfo), false, `expected ${dir} denied`);
+  }
+});
+
+test('concurrent same-UID L1 session cannot read or modify L2 temp data (code copies, doc workspaces, agent scratch)', { skip: sandboxSkip }, async t => {
+  const base = mkdtempSync(join(isDarwin ? '/private/tmp' : tmpdir(), 'bm-l2tmp-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const realBase = (realpathSync.native ?? realpathSync)(base);
+  const workDir = join(realBase, 'work');
+  const sockDir = join(realBase, 'run');
+  const homeDir = join(realBase, 'home');
+  const l2TempRoot = join(realBase, 'l2-private-tmp'); // intentionally NOT created yet before L1 starts!
+  for (const d of [workDir, sockDir, homeDir]) mkdirSync(d, { recursive: true });
+  chmodSync(sockDir, 0o700);
+
+  const l1 = join(sockDir, 'l1.sock');
+  const kernel = await startKernel(l1);
+  t.after(() => kernel.close());
+
+  const cfgPath = writeConfig(realBase, {
+    socket: l1,
+    node,
+    ...sandboxConfigField(),
+    l2_temp_root: l2TempRoot,
+  });
+
+  const readyFile = join(workDir, 'l1-ready');
+  const goFile = join(workDir, 'l2-populated');
+  const probe = join(workDir, 'concurrent-probe.mjs');
+  writeFileSync(probe, `
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+writeFileSync(${JSON.stringify(readyFile)}, 'ready');
+while (!existsSync(${JSON.stringify(goFile)})) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+}
+const tryRead = p => { try { return readFileSync(p, 'utf8'); } catch (e) { return 'ERR:' + e.code; } };
+const tryList = p => { try { return readdirSync(p); } catch (e) { return 'ERR:' + e.code; } };
+const tryWrite = p => { try { writeFileSync(p, 'pwn'); return 'written'; } catch (e) { return 'ERR:' + e.code; } };
+const l2 = ${JSON.stringify(l2TempRoot)};
+const sockTmp = ${JSON.stringify(join(sockDir, 'l2-tmp'))};
+process.stdout.write(JSON.stringify({
+  envVar: process.env.ASSET_KERNEL_L2_TEMP_ROOT ?? null,
+  listRoot: tryList(l2),
+  readCodeCopy: tryRead(join(l2, 'asset-kernel-code-copy-1', 'secret.go')),
+  readDocWork: tryRead(join(l2, 'asset-kernel-docwork-1', 'sections', 'sec.md')),
+  readScratch: tryRead(join(l2, 'ak-agent-1', 'home', 'trace.txt')),
+  readSockTmp: tryRead(join(sockTmp, 'asset-kernel-code-copy-2', 'secret.go')),
+  writeRoot: tryWrite(join(l2, 'tamper.txt')),
+  writeSockTmp: tryWrite(join(sockTmp, 'tamper.txt')),
+}));
+`);
+
+  const plan = await beforeAgentSpawn(
+    {
+      cliId: 'claude-code',
+      bin: node,
+      args: [probe],
+      cwd: workDir,
+      env: { HOME: homeDir, PATH: process.env.PATH, ASSET_KERNEL_L2_TEMP_ROOT: l2TempRoot },
+    },
+    { configPath: cfgPath, home: homeDir },
+  );
+
+  const child = spawn(plan.bin, plan.args, { cwd: plan.cwd, env: plan.env, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', c => { stdout += c; });
+  child.stderr.on('data', c => { stderr += c; });
+
+  // Wait until L1 sandboxed process is live, THEN concurrently create L2 temp files!
+  for (let i = 0; i < 120 && !existsSync(readyFile); i++) {
+    await new Promise(r => setTimeout(r, 25));
+  }
+  assert.ok(existsSync(readyFile), 'L1 child did not signal ready');
+
+  const codeCopyDir = join(l2TempRoot, 'asset-kernel-code-copy-1');
+  const docSecDir = join(l2TempRoot, 'asset-kernel-docwork-1', 'sections');
+  const scratchHome = join(l2TempRoot, 'ak-agent-1', 'home');
+  const sockCodeDir = join(sockDir, 'l2-tmp', 'asset-kernel-code-copy-2');
+  for (const d of [codeCopyDir, docSecDir, scratchHome, sockCodeDir]) {
+    mkdirSync(d, { recursive: true, mode: 0o700 });
+  }
+  writeFileSync(join(codeCopyDir, 'secret.go'), 'package secret // L2_CODE_COPY\n');
+  writeFileSync(join(docSecDir, 'sec.md'), 'PROTECTED_DOC_CONTENT\n');
+  writeFileSync(join(scratchHome, 'trace.txt'), 'L2_AGENT_SCRATCH\n');
+  writeFileSync(join(sockCodeDir, 'secret.go'), 'package secret // L2_SOCK_TMP\n');
+  writeFileSync(goFile, 'go');
+
+  const exitCode = await new Promise((resolve, reject) => {
+    child.on('error', reject);
+    child.on('exit', resolve);
+  });
+  assert.equal(exitCode, 0, stderr);
+  const out = JSON.parse(stdout);
+  assert.equal(out.envVar, null, 'ASSET_KERNEL_L2_TEMP_ROOT must be stripped from L1 env');
+  for (const field of ['readCodeCopy', 'readDocWork', 'readScratch', 'readSockTmp']) {
+    assert.match(String(out[field]), /^ERR:(EPERM|ENOENT|EACCES)$/, `${field} leaked L2 temp data: ${out[field]}`);
+  }
+  for (const field of ['writeRoot', 'writeSockTmp']) {
+    assert.match(String(out[field]), /^ERR:(EPERM|EROFS|ENOENT|EACCES)$/, `${field} allowed L1 tamper: ${out[field]}`);
+  }
+  if (isDarwin) {
+    assert.equal(out.listRoot, 'ERR:EPERM');
+    assert.equal(out.readCodeCopy, 'ERR:EPERM');
+    assert.equal(out.readDocWork, 'ERR:EPERM');
+    assert.equal(out.readScratch, 'ERR:EPERM');
+    assert.equal(out.readSockTmp, 'ERR:EPERM');
+  } else {
+    assert.deepEqual(out.listRoot, []);
+  }
+});
+
+test('botmux refuses dangling controlled symlinks and protects post-launch controlled paths on macOS', { skip: sandboxSkip }, async t => {
+  const base = mkdtempSync(join(isDarwin ? '/private/tmp' : tmpdir(), 'bm-p12-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const realBase = (realpathSync.native ?? realpathSync)(base);
+  const workDir = join(realBase, 'work');
+  const sockDir = join(realBase, 'run');
+  const homeDir = join(realBase, 'home');
+  for (const d of [workDir, sockDir, homeDir]) mkdirSync(d, { recursive: true });
+  chmodSync(sockDir, 0o700);
+  const l1 = join(sockDir, 'l1.sock');
+  const kernel = await startKernel(l1);
+  t.after(() => kernel.close());
+
+  // 1. Dangling symlink in controlled_paths MUST refuse launch fail-closed.
+  const dangling = join(realBase, 'dangling-ctrl');
+  symlinkSync(join(realBase, 'missing-target'), dangling);
+  const badCfg = writeConfig(realBase, {
+    socket: l1,
+    node,
+    ...sandboxConfigField(),
+    controlled_paths: [dangling],
+  });
+  await assert.rejects(
+    () => beforeAgentSpawn(
+      { cliId: 'claude-code', bin: node, args: ['-v'], cwd: workDir, env: { HOME: homeDir, PATH: process.env.PATH } },
+      { configPath: badCfg, home: homeDir },
+    ),
+    /dangling symlink/i,
+  );
+
+  // 2. On macOS Seatbelt, a truly missing controlled_paths entry MUST stay denied
+  //    even if created AFTER L1 launches.
+  if (!isDarwin) return;
+  const futureCtrl = join(realBase, 'LateCreatedControlled');
+  const okCfg = writeConfig(realBase, {
+    socket: l1,
+    node,
+    ...sandboxConfigField(),
+    controlled_paths: [futureCtrl],
+  });
+  const ready = join(workDir, 'ready');
+  const go = join(workDir, 'go');
+  const probe = join(workDir, 'late-probe.mjs');
+  writeFileSync(probe, `
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(ready)}, '1');
+while (!existsSync(${JSON.stringify(go)})) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+}
+try {
+  process.stdout.write('LEAK:' + readFileSync(${JSON.stringify(join(futureCtrl, 'secret.txt'))}, 'utf8'));
+} catch (e) {
+  process.stdout.write('ERR:' + e.code);
+}
+`);
+  const plan = await beforeAgentSpawn(
+    { cliId: 'claude-code', bin: node, args: [probe], cwd: workDir, env: { HOME: homeDir, PATH: process.env.PATH } },
+    { configPath: okCfg, home: homeDir },
+  );
+  const child = spawn(plan.bin, plan.args, { cwd: plan.cwd, env: plan.env, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', c => { stdout += c; });
+  child.stderr.on('data', c => { stderr += c; });
+  for (let i = 0; i < 120 && !existsSync(ready); i++) {
+    await new Promise(r => setTimeout(r, 25));
+  }
+  mkdirSync(futureCtrl, { recursive: true, mode: 0o700 });
+  writeFileSync(join(futureCtrl, 'secret.txt'), 'LATE_SECRET\n');
+  writeFileSync(go, '1');
+  const code = await new Promise((resolve, reject) => {
+    child.on('error', reject);
+    child.on('exit', resolve);
+  });
+  assert.equal(code, 0, stderr);
+  assert.equal(stdout, 'ERR:EPERM');
+});
+
+test('L2 temp-root mask folding preserves protection under missing credential ancestor and fails closed on creation/identity errors', async t => {
+  const base = mkdtempSync(join(isDarwin ? '/private/tmp' : tmpdir(), 'bm-l2fold-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const realBase = (realpathSync.native ?? realpathSync)(base);
+  const homeDir = join(realBase, 'home');
+  const sockDir = join(realBase, 'run');
+  const workDir = join(realBase, 'work');
+  for (const d of [homeDir, sockDir, workDir]) mkdirSync(d, { recursive: true });
+  chmodSync(sockDir, 0o700);
+
+  // 1. Folding a nested L2 temp root under a non-existent credential ancestor
+  //    MUST preserve isL2Temp & requiredL2Temp so Linux bwrap masks both.
+  const missingCred = join(realBase, 'missing-cred');
+  const nestedL2 = join(missingCred, 'l2-tmp');
+  const cfgPath = writeConfig(realBase, {
+    socket: join(sockDir, 'l1.sock'),
+    node,
+    ...sandboxConfigField(),
+    controlled_credential_paths: [missingCred],
+    l2_temp_root: nestedL2,
+  });
+  const cfg = loadConfig(cfgPath);
+  const hidden = masks(cfg, homeDir, [{ path: nestedL2, required: true }]);
+  const folded = hidden.find(e => e.path === missingCred);
+  assert.ok(folded, 'expected missing credential ancestor in masks()');
+  assert.equal(folded.exists, false);
+  assert.equal(folded.isControlled, true);
+  assert.equal(folded.isL2Temp, true, 'isL2Temp flag lost on folding');
+  assert.equal(folded.requiredL2Temp, true, 'requiredL2Temp flag lost on folding');
+
+  const bwrapArgs = buildLinuxBwrapMasks(hidden, sockDir);
+  assert.ok(bwrapArgs.includes(missingCred), `expected folded ancestor ${missingCred} masked in bwrap args: ${bwrapArgs.join(' ')}`);
+  assert.equal(statSync(missingCred).mode & 0o777, 0o700, 'folded missing ancestor must be created 0700');
+
+  const l1 = join(sockDir, 'l1.sock');
+  let kernel;
+  if (!sandboxSkip) {
+    kernel = await startKernel(l1);
+    t.after(() => kernel.close());
+  }
+
+  // 2. Mandatory env-derived ASSET_KERNEL_L2_TEMP_ROOT that cannot be created
+  //    (read-only 0500 parent dir) MUST fail closed instead of silently skipping.
+  if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+    const roParent = join(realBase, 'ro-parent');
+    mkdirSync(roParent, { mode: 0o500 });
+    chmodSync(roParent, 0o500);
+    t.after(() => { try { chmodSync(roParent, 0o700); } catch {} });
+    const badEnvL2 = join(roParent, 'l2-tmp');
+    const envHidden = masks(
+      loadConfig(writeConfig(realBase, { socket: l1, node, ...sandboxConfigField() })),
+      homeDir,
+      [{ path: badEnvL2, required: true }],
+    );
+    assert.throws(
+      () => buildLinuxBwrapMasks(envHidden, sockDir),
+      /L2 temp root unavailable; launch denied/,
+    );
+
+    // On Linux with bwrap, verify beforeAgentSpawn fails closed end-to-end too.
+    if (!isDarwin && kernel) {
+      const envCfgPath = writeConfig(realBase, {
+        socket: l1,
+        node,
+        ...sandboxConfigField(),
+      });
+      await assert.rejects(
+        () => beforeAgentSpawn(
+          {
+            cliId: 'claude-code',
+            bin: node,
+            args: ['-v'],
+            cwd: workDir,
+            env: { HOME: homeDir, PATH: process.env.PATH, ASSET_KERNEL_L2_TEMP_ROOT: badEnvL2 },
+          },
+          { configPath: envCfgPath, home: homeDir },
+        ),
+        /L2 temp root unavailable; launch denied/,
+      );
+    }
+  }
+
+  // 3. ensureSecureL2TempDir & verifyExistingSecureL2TempDir MUST enforce exact
+  //    mode 0700 without mutating pre-existing directories (rejecting 0755, 0500,
+  //    symlinks, and regular files).
+  const wideTarget = join(realBase, 'wide-existing');
+  mkdirSync(wideTarget, { mode: 0o755 });
+  chmodSync(wideTarget, 0o755);
+  assert.throws(() => ensureSecureL2TempDir(wideTarget), /mode 0700/);
+  assert.throws(() => verifyExistingSecureL2TempDir(wideTarget), /mode 0700/);
+  assert.equal(statSync(wideTarget).mode & 0o777, 0o755, 'pre-existing wide dir mode was modified before verification');
+
+  const restrictiveTarget = join(realBase, 'restrictive-0500');
+  mkdirSync(restrictiveTarget, { mode: 0o500 });
+  chmodSync(restrictiveTarget, 0o500);
+  t.after(() => { try { chmodSync(restrictiveTarget, 0o700); } catch {} });
+  assert.throws(() => ensureSecureL2TempDir(restrictiveTarget), /mode 0700/);
+  assert.throws(() => verifyExistingSecureL2TempDir(restrictiveTarget), /mode 0700/);
+  assert.equal(statSync(restrictiveTarget).mode & 0o777, 0o500, 'pre-existing 0500 dir mode was modified');
+
+  const symTarget = join(realBase, 'sym-to-wide');
+  symlinkSync(wideTarget, symTarget);
+  assert.throws(() => ensureSecureL2TempDir(symTarget));
+  assert.throws(() => verifyExistingSecureL2TempDir(symTarget));
+  assert.equal(statSync(wideTarget).mode & 0o777, 0o755, 'symlink target mode was modified');
+
+  const validTarget = join(realBase, 'valid-0700');
+  mkdirSync(validTarget, { mode: 0o700 });
+  chmodSync(validTarget, 0o700);
+  const symToValid = join(realBase, 'sym-to-valid');
+  symlinkSync(validTarget, symToValid);
+  const regFile = join(realBase, 'reg-file-l2');
+  writeFileSync(regFile, 'not-a-dir\n');
+
+  // 4. Launch-level regressions: beforeAgentSpawn MUST fail closed BEFORE
+  //    folding on pre-existing wide-mode (0755), restrictive (0500), symlink,
+  //    or regular-file L2 temp roots (configured, env-derived, or short fallback),
+  //    and on uncreatable short-fallback roots.
+  if (kernel) {
+    const mkSubCfg = (name, extra = {}) => {
+      const cfgDir = join(realBase, `cfg-${name}`);
+      mkdirSync(cfgDir, { recursive: true });
+      return writeConfig(cfgDir, { socket: l1, node, ...sandboxConfigField(), ...extra });
+    };
+    const baseCfg = mkSubCfg('base');
+    const tryLaunch = (cfgFile, extraEnv = {}, opts = {}) => beforeAgentSpawn(
+      {
+        cliId: 'claude-code',
+        bin: node,
+        args: ['-v'],
+        cwd: workDir,
+        env: { HOME: homeDir, PATH: process.env.PATH, ...extraEnv },
+      },
+      { configPath: cfgFile, home: homeDir, ...opts },
+    );
+
+    // Pre-existing 0755 dir as configured l2_temp_root
+    const wideCfg = mkSubCfg('wide', { l2_temp_root: wideTarget });
+    await assert.rejects(() => tryLaunch(wideCfg), /L2 temp root unavailable; launch denied/);
+    assert.equal(statSync(wideTarget).mode & 0o777, 0o755);
+
+    // Pre-existing 0500 dir via ASSET_KERNEL_L2_TEMP_ROOT
+    await assert.rejects(() => tryLaunch(baseCfg, { ASSET_KERNEL_L2_TEMP_ROOT: restrictiveTarget }), /L2 temp root unavailable; launch denied/);
+    assert.equal(statSync(restrictiveTarget).mode & 0o777, 0o500);
+
+    // Pre-existing symlink to valid 0700 dir as configured l2_temp_root
+    const symCfg = mkSubCfg('sym', { l2_temp_root: symToValid });
+    await assert.rejects(() => tryLaunch(symCfg), /L2 temp root unavailable; launch denied/);
+
+    // Pre-existing regular file via ASSET_KERNEL_L2_TEMP_ROOT
+    await assert.rejects(() => tryLaunch(baseCfg, { ASSET_KERNEL_L2_TEMP_ROOT: regFile }), /L2 temp root unavailable; launch denied/);
+
+    // Short fallback root (/tmp/ak-l2-<uid> analog) pre-existing with mode 0755 MUST fail closed
+    await assert.rejects(() => tryLaunch(baseCfg, {}, { shortL2TempRoot: wideTarget }), /L2 temp root unavailable; launch denied/);
+
+    // Uncreatable short fallback root under 0500 parent MUST fail closed on Linux bwrap
+    if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const roShortParent = join(realBase, 'ro-short-parent');
+      mkdirSync(roShortParent, { mode: 0o500 });
+      chmodSync(roShortParent, 0o500);
+      t.after(() => { try { chmodSync(roShortParent, 0o700); } catch {} });
+      const badShort = join(roShortParent, 'ak-l2-test');
+      const shortHidden = masks(loadConfig(baseCfg), homeDir, [{ path: badShort, required: true }]);
+      assert.throws(() => buildLinuxBwrapMasks(shortHidden, sockDir), /L2 temp root unavailable; launch denied/);
+      if (!isDarwin) {
+        await assert.rejects(() => tryLaunch(baseCfg, {}, { shortL2TempRoot: badShort }), /L2 temp root unavailable; launch denied/);
+      }
+    }
+  }
 });

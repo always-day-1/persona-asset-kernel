@@ -7,6 +7,7 @@ version: 1
 # Transport binding:
 #   persona-asset-kernel mcp-serve --l1-socket "$RUNTIME_DIR/l1.sock"
 #   persona-asset-kernel mcp-serve --runtime-dir "$RUNTIME_DIR"
+#   (On macOS, keep socket paths under 103 bytes, e.g. /tmp/ak-run/l1.sock.)
 # L1 exposes only 2 tools: `list_assets` and `l2_worker_run` (mode: research | doc | code).
 
 domains:
@@ -69,7 +70,8 @@ inner_llm:
       max_tokens: 8192
       timeout_seconds: 600
     # Optional worktree_agent pool running multi-turn native CLI workers inside
-    # a bwrap sandbox with a loopback-only model relay and zero host HOME/settings.
+    # a Linux bwrap or macOS Seatbelt (sandbox-exec) sandbox with a loopback-only
+    # model relay and zero host HOME/settings.
     # kernel_agent:
     #   mode: "worktree_agent"
     #   kind: "anthropic_messages"
@@ -171,6 +173,11 @@ sidecar:
   strict_legacy_slash: false
   # Minimum required self-contained visual cards in doc mode (0 disables card count gate).
   min_doc_cards: 0
+  # Optional dedicated private 0700 root for temporary L2 code copies, document
+  # workspaces, and agent scratch (excluded from same-UID L1 sessions). Defaults
+  # to <socketDir>/l2-tmp when serving Unix sockets, $ASSET_KERNEL_L2_TEMP_ROOT
+  # when set, or ~/.cache/persona-asset-kernel/l2-tmp.
+  # temp_root: "/run/asset-kernel/private/l2-tmp"
   # Optional read-only reference files mounted under /work/fixtures/ per doc_ref.
   # doc_reference_files:
   #   weekly:
@@ -206,7 +213,8 @@ gates:
   # extra_ro_mounts:
   #   "/etc/fonts": "/etc/fonts"
   # tool_paths:
-  #   bwrap: "/opt/tools/bin/bwrap"
+  #   bwrap: "/opt/tools/bin/bwrap"        # Linux L2 sandbox
+  #   sandbox-exec: "/usr/bin/sandbox-exec" # macOS L2 Seatbelt sandbox (default)
   #   go: "/opt/go/bin/go"
   #   git: "/opt/tools/bin/git"
   # modcache_dir:

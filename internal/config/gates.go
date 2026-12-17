@@ -7,6 +7,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -17,14 +18,52 @@ func trustedOwner(info os.FileInfo) bool {
 	return ok && (stat.Uid == 0 || stat.Uid == uint32(os.Geteuid())) && info.Mode().Perm()&0o022 == 0
 }
 
+// isTrustedDarwinPackageDir allows Homebrew's 0775 admin/wheel install
+// subtrees under /opt/homebrew and /usr/local while explicitly excluding
+// mutable runtime state/config directories such as etc, var, and tmp.
+func isTrustedDarwinPackageDir(dir string, info os.FileInfo) bool {
+	if runtime.GOOS != "darwin" {
+		return false
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || info.Mode().Perm()&0o002 != 0 {
+		return false
+	}
+	if stat.Uid != 0 && stat.Uid != uint32(os.Geteuid()) {
+		return false
+	}
+	if stat.Gid != 0 && stat.Gid != 80 {
+		return false
+	}
+	lower := strings.ToLower(filepath.Clean(dir))
+	for _, prefix := range []string{"/opt/homebrew", "/usr/local"} {
+		if lower == prefix {
+			return true
+		}
+		if !strings.HasPrefix(lower, prefix+"/") {
+			continue
+		}
+		first, _, _ := strings.Cut(strings.TrimPrefix(lower, prefix+"/"), "/")
+		switch first {
+		case "bin", "sbin", "cellar", "caskroom", "opt", "frameworks", "lib", "libexec", "include", "share":
+			return true
+		}
+		return false
+	}
+	return false
+}
+
 func trustedToolDir(dir string) bool {
 	info, err := os.Stat(dir)
-	if err != nil || !info.IsDir() || !trustedOwner(info) {
+	if err != nil || !info.IsDir() || (!trustedOwner(info) && !isTrustedDarwinPackageDir(dir, info)) {
 		return false
 	}
 	for parent := filepath.Dir(dir); parent != "/"; parent = filepath.Dir(parent) {
 		info, err := os.Stat(parent)
-		if err != nil || info.Mode().Perm()&0o022 != 0 && info.Mode()&os.ModeSticky == 0 {
+		if err != nil {
+			return false
+		}
+		if info.Mode().Perm()&0o022 != 0 && info.Mode()&os.ModeSticky == 0 && !isTrustedDarwinPackageDir(parent, info) {
 			return false
 		}
 	}
@@ -37,14 +76,14 @@ func (gates GatesConfig) ConfiguredTool(name string, roots []string) (string, er
 		return "", nil
 	}
 	switch name {
-	case "bwrap", "git", "go", "python3", "node", "tsc", "cargo", "rustc", "rustdoc", "openssl", "curl", "claude":
+	case "bwrap", "sandbox-exec", "git", "go", "python3", "node", "tsc", "cargo", "rustc", "rustdoc", "openssl", "curl", "claude":
 	default:
 		return "", fmt.Errorf("gates.tool_paths: unsupported tool %q", name)
 	}
 	if !toolPath.MatchString(path) || filepath.Clean(path) != path || !filepath.IsAbs(path) {
 		return "", fmt.Errorf("gates.tool_paths.%s: expected an absolute executable path", name)
 	}
-	real, err := filepath.EvalSymlinks(path)
+	real, err := canonicalPath(path)
 	if err != nil || !trustedToolDir(filepath.Dir(path)) || !trustedToolDir(filepath.Dir(real)) {
 		return "", fmt.Errorf("gates.tool_paths.%s: missing tool or untrusted directory", name)
 	}
@@ -52,12 +91,12 @@ func (gates GatesConfig) ConfiguredTool(name string, roots []string) (string, er
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 || !trustedOwner(info) {
 		return "", fmt.Errorf("gates.tool_paths.%s: expected a private executable owned by root or the service user", name)
 	}
-	parent, err := filepath.EvalSymlinks(filepath.Dir(path))
+	parent, err := canonicalPath(filepath.Dir(path))
 	if err != nil {
 		return "", fmt.Errorf("gates.tool_paths.%s: invalid parent", name)
 	}
 	for _, root := range roots {
-		resolved, err := filepath.EvalSymlinks(root)
+		resolved, err := canonicalPath(root)
 		if err != nil {
 			resolved = root
 		}
@@ -81,12 +120,12 @@ func TrustedRuntimeDir(dir string, roots []string) (string, error) {
 	if !toolPath.MatchString(dir) || filepath.Clean(dir) != dir || !trustedToolDir(dir) {
 		return "", denied
 	}
-	real, err := filepath.EvalSymlinks(dir)
+	real, err := canonicalPath(dir)
 	if err != nil || real == "/" || !trustedToolDir(real) {
 		return "", denied
 	}
 	for _, root := range roots {
-		resolved, err := filepath.EvalSymlinks(root)
+		resolved, err := canonicalPath(root)
 		if err != nil {
 			resolved = root
 		}
@@ -214,6 +253,9 @@ func isSensitiveHostPath(p string) bool {
 		return true
 	}
 	for _, seg := range strings.Split(filepath.ToSlash(clean), "/") {
+		if runtime.GOOS == "darwin" {
+			seg = strings.ToLower(seg)
+		}
 		switch seg {
 		case ".ssh", ".aws", ".gnupg", ".kube", ".persona", ".docker", ".netrc":
 			return true
@@ -235,7 +277,7 @@ func TrustedBrowserBinary(binPath string, roots []string) (string, error) {
 	if !toolPath.MatchString(binPath) || filepath.Clean(binPath) != binPath || !filepath.IsAbs(binPath) || isSensitiveHostPath(binPath) {
 		return "", denied
 	}
-	real, err := filepath.EvalSymlinks(binPath)
+	real, err := canonicalPath(binPath)
 	if err != nil || isSensitiveHostPath(real) {
 		return "", denied
 	}
@@ -268,7 +310,7 @@ func TrustedExtraROMount(src, target string, roots []string) (string, error) {
 	if !allowedTarget {
 		return "", denied
 	}
-	real, err := filepath.EvalSymlinks(src)
+	real, err := canonicalPath(src)
 	if err != nil || isSensitiveHostPath(real) {
 		return "", denied
 	}

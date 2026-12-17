@@ -38,6 +38,10 @@ func main() {
 		}
 	case llm.AgentRelayCommand:
 		// Runs only inside the worktree agent sandbox.
+		if err := llm.ApplySandboxResourceLimits(); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
 		os.Exit(llm.RelayMain(os.Args[2:]))
 	case "harvest-scope":
 		if err := runHarvestScope(os.Args[2:], os.Stdout); err != nil {
@@ -186,6 +190,25 @@ func resolveBindings(f serveFlags, lookupEnv func(string) string) ([]socketBindi
 	return out, nil
 }
 
+// applyDefaultServeTempRoot defaults cfg.Sidecar.TempRoot inside the private
+// 0700 socket directory (normalized to an absolute path so relative
+// --runtime-dir flags work reliably) when neither sidecar.temp_root nor
+// ASSET_KERNEL_L2_TEMP_ROOT is configured.
+func applyDefaultServeTempRoot(bindings []socketBinding, cfg *config.Config, lookupEnv func(string) string) error {
+	if len(bindings) == 0 || cfg == nil {
+		return nil
+	}
+	if strings.TrimSpace(cfg.Sidecar.TempRoot) != "" || strings.TrimSpace(lookupEnv(config.EnvL2TempRoot)) != "" {
+		return nil
+	}
+	absSock, err := filepath.Abs(bindings[0].path)
+	if err != nil {
+		return fmt.Errorf("resolve socket path %q: %w", bindings[0].path, err)
+	}
+	cfg.Sidecar.TempRoot = filepath.Join(filepath.Dir(absSock), "l2-tmp")
+	return nil
+}
+
 func runMCPServe(args []string) error {
 	fs := flag.NewFlagSet("mcp-serve", flag.ExitOnError)
 	cfgPath := fs.String("config", "", "path to config yaml/json")
@@ -215,6 +238,9 @@ func runMCPServe(args []string) error {
 		if err := llm.CheckAudit(); err != nil {
 			return err
 		}
+	}
+	if err := applyDefaultServeTempRoot(bindings, cfg, os.Getenv); err != nil {
+		return err
 	}
 
 	llmRouter := llm.NewRouter(cfg.InnerLLM)

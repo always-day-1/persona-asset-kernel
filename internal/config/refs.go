@@ -1,7 +1,9 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -30,7 +32,7 @@ func (d *DomainsConfig) validateRefs() error {
 			return fmt.Errorf("domains.repo_refs.%s must map a lowercase handle to an absolute directory", name)
 		}
 		if !slices.ContainsFunc(d.ControlledPaths, func(p string) bool {
-			return clean == p || strings.HasPrefix(clean, p+string(filepath.Separator))
+			return clean == p || strings.HasPrefix(clean, p+string(filepath.Separator)) || pathWithinCanonical(clean, p)
 		}) {
 			return fmt.Errorf("domains.repo_refs.%s must lie inside domains.controlled_paths", name)
 		}
@@ -49,8 +51,11 @@ func (d *DomainsConfig) validateRefs() error {
 			continue
 		}
 		for _, ro := range d.ReadOnlyRefs {
-			if roRoot := d.RepoRefs[ro]; roRoot != "" && pathsOverlap(root, roRoot) {
-				return fmt.Errorf("domains.repo_refs.%s overlaps read-only handle %s", name, ro)
+			if roRoot := d.RepoRefs[ro]; roRoot != "" {
+				overlap, err := pathsOverlapCheck(root, roRoot)
+				if err != nil || overlap {
+					return fmt.Errorf("domains.repo_refs.%s overlaps read-only handle %s", name, ro)
+				}
 			}
 		}
 	}
@@ -71,7 +76,56 @@ func (d *DomainsConfig) validateRefs() error {
 
 func (d DomainsConfig) Writable(ref string) bool {
 	name, _, _ := strings.Cut(ref, "/")
-	return (d.RepoRefs[name] != "" || d.DocRefs[name] != "") && !slices.Contains(d.ReadOnlyRefs, name)
+	if d.RepoRefs[name] == "" && d.DocRefs[name] == "" {
+		return false
+	}
+	if slices.Contains(d.ReadOnlyRefs, name) {
+		return false
+	}
+	if repoRoot := d.RepoRefs[name]; repoRoot != "" {
+		if d.IsReadOnlyTarget(ref, repoRoot) {
+			return false
+		}
+	}
+	return true
+}
+
+// IsReadOnlyTarget reports whether ref or any of its resolved filesystem paths
+// matches or overlaps a configured read-only repository handle by handle name,
+// canonical disk path (including APFS case-insensitive aliases and symlinks),
+// or directory identity (os.SameFile). Resolution errors fail closed (true).
+func (d DomainsConfig) IsReadOnlyTarget(ref string, targetPaths ...string) bool {
+	name, _, _ := strings.Cut(strings.TrimSpace(ref), "/")
+	if name != "" && slices.Contains(d.ReadOnlyRefs, name) {
+		return true
+	}
+	candidates := make([]string, 0, len(targetPaths)+1)
+	if name != "" {
+		if reg := strings.TrimSpace(d.RepoRefs[name]); reg != "" {
+			candidates = append(candidates, reg)
+		}
+	}
+	for _, p := range targetPaths {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			candidates = append(candidates, trimmed)
+		}
+	}
+	if len(candidates) == 0 {
+		return false
+	}
+	for _, ro := range d.ReadOnlyRefs {
+		roRoot := strings.TrimSpace(d.RepoRefs[ro])
+		if roRoot == "" {
+			continue
+		}
+		for _, cand := range candidates {
+			overlap, err := pathsOverlapCheck(cand, roRoot)
+			if err != nil || overlap {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // RepoPath resolves "<ref>" or "<ref>/<relative/path>" to an absolute path.
@@ -113,17 +167,153 @@ func (d DomainsConfig) Secrets() []string {
 	return append(out, d.DocumentHosts...)
 }
 
-// pathsOverlap reports whether two cleaned absolute paths are equal or one
-// lies below the other, as written or after resolving symlinks.
-func pathsOverlap(a, b string) bool {
+// resolveOverlapTarget resolves an absolute path to its canonical disk spelling
+// (via F_GETPATH on Darwin) and returns both the canonical full path and the
+// deepest existing canonical ancestor (equal to full when the target exists).
+// Dangling symlinks and non-ENOENT errors fail closed.
+func resolveOverlapTarget(p string) (canonical string, existingAncestor string, err error) {
+	clean := filepath.Clean(p)
+	if !filepath.IsAbs(clean) {
+		return "", "", fmt.Errorf("non-absolute path %q", p)
+	}
+	info, lerr := os.Lstat(clean)
+	if lerr == nil {
+		real, cerr := canonicalPath(clean)
+		if cerr != nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return "", "", fmt.Errorf("dangling or unresolvable symlink %q: %w", p, cerr)
+			}
+			return "", "", cerr
+		}
+		return real, real, nil
+	}
+	if !errors.Is(lerr, os.ErrNotExist) {
+		return "", "", lerr
+	}
+	// Truly missing leaf: walk up to the deepest existing ancestor without
+	// tolerating dangling symlinks or permission errors along the way.
+	var tail []string
+	cur := clean
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean, cur, nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		pinfo, perr := os.Lstat(cur)
+		if perr == nil {
+			realAnc, cerr := canonicalPath(cur)
+			if cerr != nil {
+				if pinfo.Mode()&os.ModeSymlink != 0 {
+					return "", "", fmt.Errorf("dangling symlink ancestor %q: %w", cur, cerr)
+				}
+				return "", "", cerr
+			}
+			full := realAnc
+			for i := len(tail) - 1; i >= 0; i-- {
+				full = filepath.Join(full, tail[i])
+			}
+			return full, realAnc, nil
+		}
+		if !errors.Is(perr, os.ErrNotExist) {
+			return "", "", perr
+		}
+	}
+}
+
+func sameOrAncestorIdentity(childExisting, targetExisting string) (bool, error) {
+	targetInfo, err := os.Stat(targetExisting)
+	if err != nil {
+		return false, err
+	}
+	for cur := childExisting; ; cur = filepath.Dir(cur) {
+		curInfo, err := os.Stat(cur)
+		if err != nil {
+			return false, err
+		}
+		if os.SameFile(curInfo, targetInfo) {
+			return true, nil
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+	}
+	return false, nil
+}
+
+func pathWithinCanonical(child, parent string) bool {
+	sep := string(filepath.Separator)
+	rc, _, errC := resolveOverlapTarget(child)
+	rp, ep, errP := resolveOverlapTarget(parent)
+	if errC != nil || errP != nil {
+		return false
+	}
+	if rc == rp || strings.HasPrefix(rc, rp+sep) {
+		return true
+	}
+	if ep == rp {
+		if _, ec, err := resolveOverlapTarget(child); err == nil {
+			if same, serr := sameOrAncestorIdentity(ec, ep); serr == nil && same {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// pathsOverlapCheck reports whether two cleaned absolute paths are equal or one
+// lies below the other, comparing as written, by canonical disk path (F_GETPATH
+// on Darwin), and by filesystem directory identity (os.SameFile).
+func pathsOverlapCheck(a, b string) (bool, error) {
 	sep := string(filepath.Separator)
 	within := func(x, y string) bool {
 		return x == y || strings.HasPrefix(x, y+sep) || strings.HasPrefix(y, x+sep)
 	}
-	if within(a, b) {
-		return true
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if within(ca, cb) {
+		return true, nil
 	}
-	ra, errA := filepath.EvalSymlinks(a)
-	rb, errB := filepath.EvalSymlinks(b)
-	return errA == nil && errB == nil && within(ra, rb)
+	ra, ea, errA := resolveOverlapTarget(ca)
+	if errA != nil {
+		return true, errA
+	}
+	rb, eb, errB := resolveOverlapTarget(cb)
+	if errB != nil {
+		return true, errB
+	}
+	if within(ra, rb) {
+		return true, nil
+	}
+	// Check filesystem directory identity across symlinks, bind mounts,
+	// firmlinks, and case-insensitive APFS without false-matching distinct
+	// directories on case-sensitive volumes.
+	if eb == rb {
+		same, err := sameOrAncestorIdentity(ea, eb)
+		if err != nil {
+			return true, err
+		}
+		if same {
+			return true, nil
+		}
+	}
+	if ea == ra {
+		same, err := sameOrAncestorIdentity(eb, ea)
+		if err != nil {
+			return true, err
+		}
+		if same {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// pathsOverlap reports whether two cleaned absolute paths are equal or one
+// lies below the other, as written, by canonical disk spelling, or by directory
+// identity. Unresolvable paths fail closed (return true).
+func pathsOverlap(a, b string) bool {
+	overlap, err := pathsOverlapCheck(a, b)
+	return err != nil || overlap
 }

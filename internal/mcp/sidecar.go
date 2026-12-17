@@ -359,7 +359,7 @@ func (s *Server) buildSidecarTools() []toolDef {
 					if in.Mode == "doc" {
 						return nil, errors.New("MODE_DENIED")
 					}
-					if in.Mode == "code" && slices.Contains(s.cfg.Domains.ReadOnlyRefs, in.AssetRef) {
+					if in.Mode == "code" && s.cfg.Domains.IsReadOnlyTarget(in.AssetRef, targetPath) {
 						return nil, errors.New("MODE_DENIED")
 					}
 					if ap := s.cfg.Sidecar.RepoAllowedPaths[in.AssetRef]; len(ap) > 0 {

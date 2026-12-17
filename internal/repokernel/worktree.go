@@ -50,6 +50,14 @@ type wtSnapshot struct {
 	links map[string]string
 }
 
+// Root returns the canonical repository root captured by this snapshot.
+func (snap *wtSnapshot) Root() string {
+	if snap == nil {
+		return ""
+	}
+	return snap.root
+}
+
 func readState(root, rel string) (fileState, error) {
 	state, err := readObject(root, rel, maxTreeBytes)
 	if os.IsNotExist(err) {
@@ -67,6 +75,11 @@ func (k *Kernel) snapshotPaths(ctx context.Context, root string, targets []strin
 	if err != nil || !info.IsDir() {
 		return nil, errScope
 	}
+	realRoot, err := canonicalDir(root)
+	if err != nil {
+		return nil, err
+	}
+	root = realRoot
 	args := []string{"--literal-pathspecs", "ls-files", "-z", "--stage", "--cached", "--others", "--exclude-standard", "--"}
 	requested := map[string]bool{}
 	for _, rel := range targets {
@@ -182,53 +195,109 @@ func (view repoSnapshotView) changes() []fileChange {
 	return changes
 }
 
-func replaceObject(snap *wtSnapshot, rel string, expected, target fileState, created *[]string) error {
+type createdDir struct {
+	rel   string
+	dev   uint64
+	ino   uint64
+	hasID bool
+}
+
+func replaceObject(snap *wtSnapshot, rel string, expected, target fileState, created *[]createdDir) error {
+	return replaceObjectChecked(snap, rel, expected, target, created, nil)
+}
+
+func replaceObjectChecked(snap *wtSnapshot, rel string, expected, target fileState, created *[]createdDir, expectedDirs map[string]createdDir) error {
 	current, err := os.Lstat(snap.root)
 	if err != nil || !os.SameFile(current, snap.info) {
 		return errBaseChanged
 	}
-	parent, full, err := pinParent(snap.root, rel, created)
+	parent, full, err := pinParentChecked(snap.root, rel, created, expectedDirs)
 	if err != nil {
 		return err
 	}
 	defer parent.Close()
-	var tempPath string
+	var tempHandle string
 	if target.exists {
-		temp, err := os.CreateTemp(filepath.Dir(full), ".repo-edit-*")
+		if err := verifyPinnedParent(snap.root, parent, full); err != nil {
+			return err
+		}
+		var cleanup func()
+		tempHandle, cleanup, err = createTempInPinned(parent, full, target.mode, target.data)
 		if err != nil {
 			return err
 		}
-		tempPath = temp.Name()
-		defer os.Remove(tempPath)
-		if _, err = temp.Write(target.data); err == nil {
-			err = temp.Chmod(target.mode)
-		}
-		if closeErr := temp.Close(); err != nil || closeErr != nil {
-			return errors.New("EDIT_WRITE_FAILED")
-		}
+		defer cleanup()
 	}
-	state, err := readState(snap.root, rel)
+	state, err := readStateInPinned(parent, full)
 	if err != nil || !state.equal(expected) {
 		return errBaseChanged
 	}
 	if state.exists {
-		info, err := os.Lstat(full)
-		if err != nil || !regularFile(info) {
-			return errScope
+		if err := statRegularInPinned(parent, full); err != nil {
+			return err
 		}
 	}
-	if !target.exists {
-		return os.Remove(full)
+	if err := verifyPinnedParent(snap.root, parent, full); err != nil {
+		return err
 	}
-	return os.Rename(tempPath, full)
+	if !target.exists {
+		return removeInPinned(parent, full)
+	}
+	return renameInPinned(parent, tempHandle, full)
 }
 
-func restorePaths(before, after *wtSnapshot, paths, created []string) error {
+func hasTaintedAncestor(rel string, tainted map[string]bool) bool {
+	if len(tainted) == 0 {
+		return false
+	}
+	norm := filepath.ToSlash(filepath.Clean(rel))
+	for cur := norm; cur != "." && cur != "/" && cur != ""; cur = filepath.ToSlash(filepath.Dir(cur)) {
+		if tainted[cur] {
+			return true
+		}
+		if !strings.Contains(cur, "/") {
+			break
+		}
+	}
+	return false
+}
+
+func restorePaths(before, after *wtSnapshot, paths []string, created []createdDir) error {
 	var failed bool
+	expectedDirs := make(map[string]createdDir, len(created))
+	for _, entry := range created {
+		key := filepath.ToSlash(filepath.Clean(entry.rel))
+		entry.rel = key
+		expectedDirs[key] = entry
+	}
+	// Verify every newly created directory's (dev, ino) identity on a pinned
+	// descriptor BEFORE modifying or unlinking any descendant file. Any mismatch
+	// taints that created subtree so rollback never touches replacement contents.
+	tainted := map[string]bool{}
+	for _, entry := range created {
+		key := filepath.ToSlash(filepath.Clean(entry.rel))
+		if hasTaintedAncestor(key, tainted) {
+			tainted[key] = true
+			failed = true
+			continue
+		}
+		dir, err := pinDirChecked(before.root, key, nil, expectedDirs)
+		if err != nil {
+			tainted[key] = true
+			failed = true
+			continue
+		}
+		_ = dir.Close()
+	}
 	for index := len(paths) - 1; index >= 0; index-- {
 		rel := paths[index]
-		if err := replaceObject(before, rel, after.files[rel], before.files[rel], nil); err != nil {
+		if hasTaintedAncestor(rel, tainted) {
 			failed = true
+			continue
+		}
+		if err := replaceObjectChecked(before, rel, after.files[rel], before.files[rel], nil, expectedDirs); err != nil {
+			failed = true
+			continue
 		}
 		state, err := readState(before.root, rel)
 		if err != nil || !state.equal(before.files[rel]) {
@@ -236,12 +305,20 @@ func restorePaths(before, after *wtSnapshot, paths, created []string) error {
 		}
 	}
 	for index := len(created) - 1; index >= 0; index-- {
-		parent, path, err := pinParent(before.root, created[index], nil)
+		entry := created[index]
+		key := filepath.ToSlash(filepath.Clean(entry.rel))
+		if hasTaintedAncestor(key, tainted) {
+			failed = true
+			continue
+		}
+		parent, path, err := pinParentChecked(before.root, key, nil, expectedDirs)
 		if err != nil {
 			failed = true
 			continue
 		}
-		if info, err := os.Lstat(path); err != nil || !info.IsDir() || os.Remove(path) != nil {
+		if err := verifyPinnedParent(before.root, parent, path); err != nil {
+			failed = true
+		} else if err := removeDirInPinned(parent, path, entry); err != nil {
 			failed = true
 		}
 		parent.Close()
@@ -256,7 +333,8 @@ func (view repoSnapshotView) publish(ctx context.Context, changes []fileChange, 
 	if !view.before.matches(ctx) {
 		return errBaseChanged
 	}
-	var written, created []string
+	var written []string
+	var created []createdDir
 	rollback := func(cause error) error {
 		if err := restorePaths(view.before, view.after, written, created); err != nil {
 			return err
@@ -301,6 +379,11 @@ func forceRemoveAll(root string) error {
 }
 
 func (snap *wtSnapshot) materialize(root string) error {
+	realRoot, err := canonicalDir(root)
+	if err != nil {
+		return err
+	}
+	root = realRoot
 	for rel, state := range snap.files {
 		full, err := safeJoin(root, rel)
 		if err != nil {

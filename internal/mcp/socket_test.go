@@ -5,14 +5,31 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/tier"
 )
 
+// shortSocketDir returns a test temp directory short enough to stay under the
+// macOS 104-byte Unix sockaddr_un.sun_path limit regardless of host TMPDIR.
+func shortSocketDir(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS == "darwin" && len(os.TempDir()) > 40 {
+		dir, err := os.MkdirTemp("/private/tmp", "ak-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		return dir
+	}
+	return t.TempDir()
+}
+
 func TestSocketRejectsActiveAndReclaimsStale(t *testing.T) {
-	dir := t.TempDir()
+	dir := shortSocketDir(t)
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +72,7 @@ func TestSocketRejectsActiveAndReclaimsStale(t *testing.T) {
 }
 
 func TestSocketRejectsUnsafeDirectoryAndLinks(t *testing.T) {
-	dir := t.TempDir()
+	dir := shortSocketDir(t)
 	path := filepath.Join(dir, "l2.sock")
 	if err := os.Chmod(dir, 0o755); err != nil {
 		t.Fatal(err)
@@ -84,7 +101,7 @@ func TestSocketRejectsUnsafeDirectoryAndLinks(t *testing.T) {
 }
 
 func TestSocketShutdownDrainsIdleClientsBeforeRestart(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "run", "l1.sock")
+	path := filepath.Join(shortSocketDir(t), "run", "l1.sock")
 	listener, err := ListenUnix(path, tier.L1)
 	if err != nil {
 		t.Fatal(err)
@@ -114,4 +131,22 @@ func TestSocketShutdownDrainsIdleClientsBeforeRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer restarted.Close()
+}
+
+func TestSocketRejectsPathExceedingSunPathLimit(t *testing.T) {
+	longPath := filepath.Join(shortSocketDir(t), strings.Repeat("a", maxUnixSocketPathBytes()), "l1.sock")
+	_, err := ListenUnix(longPath, tier.L1)
+	if err == nil {
+		t.Fatal("expected overlong unix socket path to be rejected")
+	}
+	if !strings.Contains(err.Error(), "exceeds") || !strings.Contains(err.Error(), "sockaddr_un") {
+		t.Fatalf("expected clear sockaddr_un limit message, got: %v", err)
+	}
+	if runtime.GOOS == "darwin" {
+		// 98-byte /tmp/... expands to 106-byte /private/tmp/... (>= 104 limit).
+		aliasPath := "/tmp/" + strings.Repeat("b", 85) + "/l1.sock"
+		if _, err := ListenUnix(aliasPath, tier.L1); err == nil || !strings.Contains(err.Error(), "sockaddr_un") {
+			t.Fatalf("expected Darwin /tmp -> /private/tmp expansion to trigger limit error, got: %v", err)
+		}
+	}
 }

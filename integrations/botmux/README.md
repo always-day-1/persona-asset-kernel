@@ -7,7 +7,10 @@ This directory ships the BotMux runtime plugin for `persona-asset-kernel`. Its L
 Assets declared controlled go through the 2-tool Sidecar; everything else stays reachable by default. When mounted through BotMux's `BOTMUX_RUNTIME_PLUGIN` hook (`beforeAgentSpawn`), the plugin wraps the unchanged CLI command (`codex`, `claude-code`, `antigravity`, `pi`) in:
 
 ```
+# Linux:
 bwrap --dev-bind / / --unshare-pid --proc /proc --die-with-parent <masks> -- <original bin> <original args + kernel MCP>
+# macOS:
+/usr/bin/sandbox-exec -p <seatbelt profile> -- <original bin> <original args + kernel MCP>
 ```
 
 Kept: host network and DNS/TLS files, the real `HOME` (official security hooks, BotMux lifecycle hooks, transcripts and replies), BotMux MCP, model credentials, `PATH`, the working directory and every original argument (`--dangerously-*`, `--resume`, Pi extensions, Antigravity protocol flags, prompts starting with `-`).
@@ -16,15 +19,16 @@ Hidden, from [`config.json`](config.example.json):
 
 | Key | Effect inside the sandbox |
 |---|---|
-| `controlled_paths` | Directories become read-only empty mounts; files read as nothing |
-| `controlled_credential_paths` | Same masking; `~/` expands against the launch `HOME`; missing paths are skipped |
+| `controlled_paths` | Directories become read-only empty mounts on Linux or denied subtrees on macOS (including paths not yet created); files read as nothing; dangling symlinks fail closed |
+| `controlled_credential_paths` | Same masking; `~/` expands against the launch `HOME`; dangling symlinks fail closed; macOS Seatbelt denies missing paths before launch too |
+| `l2_temp_root` | Optional dedicated private `0700` directory used by L2 for temporary code copies, doc workspaces, and agent scratch. Excluded from L1 before launch alongside `dirname(socket)`, `$ASSET_KERNEL_L2_TEMP_ROOT`, and `~/.cache/persona-asset-kernel/l2-tmp` |
 | `controlled_env_keys` | Removed from the environment (`BOTMUX_RUNTIME_PLUGIN` always is). Required BotMux channel, lifecycle, and routing keys (`PROTECTED_BOTMUX_ENV_KEYS`, including `BOTMUX_PI_INITIAL_PROMPT_FILE`, `BOTMUX_SESSION_READY_SIGNAL_*`, `BOTMUX_READY_COMMAND`, `BOTMUX_TURN_IDLE_COMMAND`, `BOTMUX_APPEND_SYSTEM_PROMPT`, and routing keys) are refused fail-closed if listed here |
 | `controlled_domains`, `secrets` | Refused by the L1 preflight; the sandbox receives only salted digests |
 | `enforce_levels` | Entries written as `{ "value", "level" }` apply only when their level is listed; plain strings always apply |
 | `l1_path_guidance` | Optional boolean (default `true`). Injects the built-in 2-tool Sidecar rules (`list_assets` / `l2_worker_run`, registered `asset_ref`, zero raw paths/URLs/credentials) across supported CLIs; set `false` to opt out |
 | `instructions_file` | Optional absolute path to a trusted instructions file (for example `prompts/instructions.md`). Takes precedence over `l1_path_guidance` when set |
 
-The plugin also hides its own `config.json` and every socket beside `l1.sock` (so `l2.sock` is unreachable), and refuses a launch whose working directory is controlled. A fresh PID namespace stops `/proc/<pid>/root` of host processes from bypassing the masks.
+The plugin also hides its own `config.json`, every socket beside `l1.sock` (so `l2.sock` is unreachable), and the dedicated L2 temporary data roots (`dirname(socket)`, optional `l2_temp_root`, `$ASSET_KERNEL_L2_TEMP_ROOT`, and `~/.cache/persona-asset-kernel/l2-tmp`), and refuses a launch whose working directory is controlled. A fresh PID namespace stops `/proc/<pid>/root` of host processes from bypassing the masks.
 
 ## L1 Sidecar access and guidance
 
@@ -56,7 +60,7 @@ BotMux's runtime-plugin contract (`BOTMUX_RUNTIME_PLUGIN`) is **mutually exclusi
 
 ## Setup
 
-1. Linux `bwrap` and Node.js >= 20 at non-symlinked paths whose file and parent directories are not group- or world-writable (sticky directories excepted); the direct parent must belong to root or the current user. Keep `integrations/botmux/` user-writable (e.g. mode `0700` or `0755`) so BotMux can create immutable load snapshots.
+1. Linux `bwrap` (or macOS `/usr/bin/sandbox-exec`, optional `sandbox_exec` config key) and Node.js >= 20 at non-symlinked paths whose file and parent directories are not group- or world-writable (sticky directories and macOS Homebrew admin dirs excepted); the direct parent must belong to root or the current user. Keep `integrations/botmux/` user-writable (e.g. mode `0700` or `0755`) so BotMux can create immutable load snapshots.
 2. A running kernel listening on `l1.sock` in a `0700` directory owned by the current user, for example `persona-asset-kernel mcp-serve --l1-socket /run/asset-kernel/private/l1.sock`.
 3. Copy [`config.example.json`](config.example.json) to `integrations/botmux/config.json` (mode `0600`, gitignored). Unknown keys are rejected so a typo cannot silently drop a mask. `node` defaults to the BotMux daemon's Node.js.
 4. Run the preflight conflict check before enabling the plugin:
@@ -77,7 +81,7 @@ Unset, empty, or `off` keeps BotMux's direct launch.
 ## Verification
 
 ```bash
-# Unit tests plus real bwrap smoke tests (uses ~/.local/bin/bwrap or bwrap on PATH)
+# Unit tests plus real sandbox smoke tests (bwrap on Linux; /usr/bin/sandbox-exec on macOS)
 node --test integrations/botmux/integration.test.mjs
 
 # Cross-language sync with the Go server registration and shared preflight cases

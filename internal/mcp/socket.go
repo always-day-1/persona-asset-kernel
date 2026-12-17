@@ -6,10 +6,39 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 )
+
+func maxUnixSocketPathBytes() int {
+	if runtime.GOOS == "darwin" {
+		return 104
+	}
+	return 108
+}
+
+func effectiveUnixSocketPathLen(path string) int {
+	n := len(path)
+	if runtime.GOOS == "darwin" {
+		// macOS resolves /tmp, /var, and /etc to /private/{tmp,var,etc} (+8 bytes).
+		// Reject paths whose canonical /private expansion would exceed sun_path so
+		// callers using realpathSync (such as BotMux) never fail on connect.
+		if strings.HasPrefix(path, "/tmp/") || strings.HasPrefix(path, "/var/") || strings.HasPrefix(path, "/etc/") {
+			n += len("/private")
+		}
+	}
+	return n
+}
+
+func validateUnixSocketPath(path string) error {
+	if limit := maxUnixSocketPathBytes(); effectiveUnixSocketPathLen(path) >= limit {
+		return fmt.Errorf("unix socket path too long (%d bytes, exceeds %s sockaddr_un limit of %d bytes); use a shorter runtime/socket directory", effectiveUnixSocketPathLen(path), runtime.GOOS, limit-1)
+	}
+	return nil
+}
 
 type lockedSocket struct {
 	*net.UnixListener
@@ -90,6 +119,9 @@ func removeStaleSocket(path string) error {
 }
 
 func listenLocked(path string) (*lockedSocket, error) {
+	if err := validateUnixSocketPath(path); err != nil {
+		return nil, err
+	}
 	lock, err := lockSocket(path)
 	if err != nil {
 		return nil, err
