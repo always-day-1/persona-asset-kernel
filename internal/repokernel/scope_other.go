@@ -11,11 +11,11 @@ var errUnsupportedPlatform = errors.New("PLATFORM_UNSUPPORTED: pinned repository
 
 func verifyPinnedParent(_ string, _ *os.File, _ string) error { return errUnsupportedPlatform }
 
-func pinParent(_, _ string, _ *[]string) (*os.File, string, error) {
+func pinParent(_, _ string, _ *[]createdDir) (*os.File, string, error) {
 	return nil, "", errUnsupportedPlatform
 }
 
-func pinDir(_, _ string, _ *[]string) (*os.File, error) {
+func pinDir(_, _ string, _ *[]createdDir) (*os.File, error) {
 	return nil, errUnsupportedPlatform
 }
 
@@ -33,7 +33,7 @@ func removeInPinned(_ *os.File, _ string) error { return errUnsupportedPlatform 
 
 func renameInPinned(_ *os.File, _, _ string) error { return errUnsupportedPlatform }
 
-func removeDirInPinned(_ *os.File, _ string) error { return errUnsupportedPlatform }
+func removeDirInPinned(_ *os.File, _ string, _ createdDir) error { return errUnsupportedPlatform }
 
 func readLinkObject(_, _ string) (string, error) {
 	return "", errUnsupportedPlatform

@@ -195,7 +195,14 @@ func (view repoSnapshotView) changes() []fileChange {
 	return changes
 }
 
-func replaceObject(snap *wtSnapshot, rel string, expected, target fileState, created *[]string) error {
+type createdDir struct {
+	rel   string
+	dev   uint64
+	ino   uint64
+	hasID bool
+}
+
+func replaceObject(snap *wtSnapshot, rel string, expected, target fileState, created *[]createdDir) error {
 	current, err := os.Lstat(snap.root)
 	if err != nil || !os.SameFile(current, snap.info) {
 		return errBaseChanged
@@ -235,7 +242,7 @@ func replaceObject(snap *wtSnapshot, rel string, expected, target fileState, cre
 	return renameInPinned(parent, tempHandle, full)
 }
 
-func restorePaths(before, after *wtSnapshot, paths, created []string) error {
+func restorePaths(before, after *wtSnapshot, paths []string, created []createdDir) error {
 	var failed bool
 	for index := len(paths) - 1; index >= 0; index-- {
 		rel := paths[index]
@@ -248,14 +255,15 @@ func restorePaths(before, after *wtSnapshot, paths, created []string) error {
 		}
 	}
 	for index := len(created) - 1; index >= 0; index-- {
-		parent, path, err := pinParent(before.root, created[index], nil)
+		entry := created[index]
+		parent, path, err := pinParent(before.root, entry.rel, nil)
 		if err != nil {
 			failed = true
 			continue
 		}
 		if err := verifyPinnedParent(before.root, parent, path); err != nil {
 			failed = true
-		} else if err := removeDirInPinned(parent, path); err != nil {
+		} else if err := removeDirInPinned(parent, path, entry); err != nil {
 			failed = true
 		}
 		parent.Close()
@@ -270,7 +278,8 @@ func (view repoSnapshotView) publish(ctx context.Context, changes []fileChange, 
 	if !view.before.matches(ctx) {
 		return errBaseChanged
 	}
-	var written, created []string
+	var written []string
+	var created []createdDir
 	rollback := func(cause error) error {
 		if err := restorePaths(view.before, view.after, written, created); err != nil {
 			return err

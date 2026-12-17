@@ -109,6 +109,45 @@ func TestWorkerRefusesCodeOnReadOnlyAliasAndPrePublishShift(t *testing.T) {
 	}); err == nil || err.Error() != "MODE_DENIED" {
 		t.Fatalf("pre-publish flip to read-only repo accepted: %v", err)
 	}
+
+	// 3. Pre-publication target identity shift to a DIFFERENT writable repo MUST
+	//    also fail closed (WORKTREE_BASE_CHANGED) instead of publishing across repos.
+	otherWritable := filepath.Join(base, "OtherWritableRepo")
+	if err := os.MkdirAll(otherWritable, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(otherWritable, "main.txt"), []byte("other\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"config", "user.email", "test@example.com"},
+		{"config", "user.name", "Test"},
+		{"add", "main.txt"},
+		{"commit", "-q", "-m", "init"},
+	} {
+		cmd := exec.Command("git", append([]string{"-C", otherWritable}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	_ = os.Remove(flipLink)
+	if err := os.Symlink(workRepo, flipLink); err != nil {
+		t.Fatal(err)
+	}
+	shiftExec := fnExecutor(func(context.Context, mcp.SidecarWorkerRequest, *dockernel.WorkspaceSnapshot) (SessionOutput, error) {
+		_ = os.Remove(flipLink)
+		if err := os.Symlink(otherWritable, flipLink); err != nil {
+			t.Fatal(err)
+		}
+		return SessionOutput{Payload: map[string]any{"status": "OK", "summary": "done"}}, nil
+	})
+	wShift := NewWorker(flipCfg, nil, repokernel.New(flipCfg, nil), nil, shiftExec)
+	if _, err := wShift.Run(context.Background(), mcp.SidecarWorkerRequest{
+		Mode: "code", AssetRef: "active", AssetType: "repo", TargetPath: flipLink, TaskBrief: "edit",
+	}); err == nil || !strings.Contains(err.Error(), "WORKTREE_BASE_CHANGED") {
+		t.Fatalf("pre-publish shift to different writable repo accepted: %v", err)
+	}
 }
 
 type fnExecutor func(context.Context, mcp.SidecarWorkerRequest, *dockernel.WorkspaceSnapshot) (SessionOutput, error)

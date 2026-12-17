@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/always-day-1/persona-asset-kernel/internal/config"
 	"github.com/always-day-1/persona-asset-kernel/internal/llm"
 	"github.com/always-day-1/persona-asset-kernel/internal/mcp"
 	"github.com/always-day-1/persona-asset-kernel/internal/tier"
@@ -78,5 +79,27 @@ func TestDualSocketPartialStartupReleasesFirstLock(t *testing.T) {
 	}
 	if _, err := listenBindings(bindings); err == nil {
 		t.Fatal("duplicate dual startup succeeded")
+	}
+}
+
+func TestApplyDefaultServeTempRootNormalizesRelativeRuntimeDir(t *testing.T) {
+	bindings, err := resolveBindings(serveFlags{runtimeDir: "./rel-runtime-dir"}, func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	if err := applyDefaultServeTempRoot(bindings, cfg, func(string) string { return "" }); err != nil {
+		t.Fatalf("applyDefaultServeTempRoot: %v", err)
+	}
+	if !filepath.IsAbs(cfg.Sidecar.TempRoot) {
+		t.Fatalf("expected absolute TempRoot for relative --runtime-dir, got %q", cfg.Sidecar.TempRoot)
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(cwd, "rel-runtime-dir", "l2-tmp")
+	if cfg.Sidecar.TempRoot != want {
+		t.Fatalf("TempRoot = %q, want %q", cfg.Sidecar.TempRoot, want)
 	}
 }

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
@@ -12,12 +12,15 @@ import {
   PROTECTED_BOTMUX_ENV_KEYS,
   assertNoHostConflicts,
   beforeAgentSpawn,
+  buildLinuxBwrapMasks,
   checkSnapshotDirectory,
   checkedFile,
   checkedTree,
   detectHostConflicts,
+  ensureSecureL2TempDir,
   isTrustedDarwinPackageDir,
   loadConfig,
+  masks,
   runPreflightCheck,
   withKernelMcp,
   withL1Instructions,
@@ -1422,4 +1425,96 @@ try {
   });
   assert.equal(code, 0, stderr);
   assert.equal(stdout, 'ERR:EPERM');
+});
+
+test('L2 temp-root mask folding preserves protection under missing credential ancestor and fails closed on creation/identity errors', async t => {
+  const base = mkdtempSync(join(isDarwin ? '/private/tmp' : tmpdir(), 'bm-l2fold-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const realBase = (realpathSync.native ?? realpathSync)(base);
+  const homeDir = join(realBase, 'home');
+  const sockDir = join(realBase, 'run');
+  const workDir = join(realBase, 'work');
+  for (const d of [homeDir, sockDir, workDir]) mkdirSync(d, { recursive: true });
+  chmodSync(sockDir, 0o700);
+
+  // 1. Folding a nested L2 temp root under a non-existent credential ancestor
+  //    MUST preserve isL2Temp & requiredL2Temp so Linux bwrap masks both.
+  const missingCred = join(realBase, 'missing-cred');
+  const nestedL2 = join(missingCred, 'l2-tmp');
+  const cfgPath = writeConfig(realBase, {
+    socket: join(sockDir, 'l1.sock'),
+    node,
+    ...sandboxConfigField(),
+    controlled_credential_paths: [missingCred],
+    l2_temp_root: nestedL2,
+  });
+  const cfg = loadConfig(cfgPath);
+  const hidden = masks(cfg, homeDir, [{ path: nestedL2, required: true }]);
+  const folded = hidden.find(e => e.path === missingCred);
+  assert.ok(folded, 'expected missing credential ancestor in masks()');
+  assert.equal(folded.exists, false);
+  assert.equal(folded.isControlled, true);
+  assert.equal(folded.isL2Temp, true, 'isL2Temp flag lost on folding');
+  assert.equal(folded.requiredL2Temp, true, 'requiredL2Temp flag lost on folding');
+
+  const bwrapArgs = buildLinuxBwrapMasks(hidden, sockDir);
+  assert.ok(bwrapArgs.includes(missingCred), `expected folded ancestor ${missingCred} masked in bwrap args: ${bwrapArgs.join(' ')}`);
+  assert.equal(statSync(missingCred).mode & 0o777, 0o700, 'folded missing ancestor must be created 0700');
+
+  // 2. Mandatory env-derived ASSET_KERNEL_L2_TEMP_ROOT that cannot be created
+  //    (read-only 0500 parent dir) MUST fail closed instead of silently skipping.
+  if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+    const roParent = join(realBase, 'ro-parent');
+    mkdirSync(roParent, { mode: 0o500 });
+    chmodSync(roParent, 0o500);
+    t.after(() => { try { chmodSync(roParent, 0o700); } catch {} });
+    const badEnvL2 = join(roParent, 'l2-tmp');
+    const envHidden = masks(
+      loadConfig(writeConfig(realBase, { socket: join(sockDir, 'l1.sock'), node, ...sandboxConfigField() })),
+      homeDir,
+      [{ path: badEnvL2, required: true }],
+    );
+    assert.throws(
+      () => buildLinuxBwrapMasks(envHidden, sockDir),
+      /L2 temp root unavailable; launch denied/,
+    );
+
+    // On Linux with bwrap, verify beforeAgentSpawn fails closed end-to-end too.
+    if (!isDarwin && !sandboxSkip) {
+      const l1 = join(sockDir, 'l1.sock');
+      const kernel = await startKernel(l1);
+      t.after(() => kernel.close());
+      const envCfgPath = writeConfig(realBase, {
+        socket: l1,
+        node,
+        ...sandboxConfigField(),
+      });
+      await assert.rejects(
+        () => beforeAgentSpawn(
+          {
+            cliId: 'claude-code',
+            bin: node,
+            args: ['-v'],
+            cwd: workDir,
+            env: { HOME: homeDir, PATH: process.env.PATH, ASSET_KERNEL_L2_TEMP_ROOT: badEnvL2 },
+          },
+          { configPath: envCfgPath, home: homeDir },
+        ),
+        /L2 temp root unavailable; launch denied/,
+      );
+    }
+  }
+
+  // 3. ensureSecureL2TempDir MUST verify directory identity before any chmod:
+  //    symlink and pre-existing 0755 targets are rejected without altering their mode.
+  const wideTarget = join(realBase, 'wide-existing');
+  mkdirSync(wideTarget, { mode: 0o755 });
+  chmodSync(wideTarget, 0o755);
+  assert.throws(() => ensureSecureL2TempDir(wideTarget), /mode 0700/);
+  assert.equal(statSync(wideTarget).mode & 0o777, 0o755, 'pre-existing wide dir mode was modified before verification');
+
+  const symTarget = join(realBase, 'sym-to-wide');
+  symlinkSync(wideTarget, symTarget);
+  assert.throws(() => ensureSecureL2TempDir(symTarget));
+  assert.equal(statSync(wideTarget).mode & 0o777, 0o755, 'symlink target mode was modified');
 });

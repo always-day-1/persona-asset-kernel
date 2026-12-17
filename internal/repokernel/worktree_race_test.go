@@ -5,9 +5,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // TestPublishConfinementAndRollbackUnderConcurrentDirectorySwap stresses
@@ -68,35 +71,74 @@ func TestPublishConfinementAndRollbackUnderConcurrentDirectorySwap(t *testing.T)
 		},
 		links: map[string]string{},
 	}
+	allowedRaceErr := func(err error) bool {
+		return err == nil ||
+			errors.Is(err, errScope) ||
+			errors.Is(err, errBaseChanged) ||
+			errors.Is(err, errUncertain) ||
+			errors.Is(err, os.ErrNotExist) ||
+			errors.Is(err, syscall.ENOENT) ||
+			errors.Is(err, syscall.ENOTDIR) ||
+			errors.Is(err, syscall.ELOOP) ||
+			errors.Is(err, syscall.EEXIST)
+	}
+	var succeeded, raceBlocked int
 	for i := 0; i < 60; i++ {
-		var created []string
-		_ = replaceObject(baseSnap, "swapdir/victim.txt",
+		var created []createdDir
+		if err := replaceObject(baseSnap, "swapdir/victim.txt",
 			fileState{exists: true, mode: 0o644, data: []byte("baseline\n")},
 			fileState{exists: true, mode: 0o644, data: []byte("updated\n")},
 			&created,
-		)
-		_ = replaceObject(baseSnap, "swapdir/victim.txt",
+		); !allowedRaceErr(err) {
+			t.Fatalf("unexpected replaceObject update error: %v", err)
+		} else if err == nil {
+			succeeded++
+		} else {
+			raceBlocked++
+		}
+		if err := replaceObject(baseSnap, "swapdir/victim.txt",
 			fileState{exists: true, mode: 0o644, data: []byte("updated\n")},
 			fileState{exists: true, mode: 0o644, data: []byte("baseline\n")},
 			nil,
-		)
-		_ = replaceObject(baseSnap, "swapdir/newsub/extra.txt",
+		); !allowedRaceErr(err) {
+			t.Fatalf("unexpected replaceObject revert error: %v", err)
+		}
+		extraErr := replaceObject(baseSnap, "swapdir/newsub/extra.txt",
 			fileState{},
 			fileState{exists: true, mode: 0o644, data: []byte("extra\n")},
 			&created,
 		)
-		_ = restorePaths(baseSnap, &wtSnapshot{
-			kernel: k,
-			root:   realRoot,
-			info:   rootInfo,
-			files: map[string]fileState{
-				"swapdir/newsub/extra.txt": {exists: true, mode: 0o644, data: []byte("extra\n")},
-			},
-			links: map[string]string{},
-		}, []string{"swapdir/newsub/extra.txt"}, created)
+		if !allowedRaceErr(extraErr) {
+			t.Fatalf("unexpected replaceObject newsub error: %v", extraErr)
+		}
+		for _, c := range created {
+			if !c.hasID || c.ino == 0 {
+				t.Fatalf("created directory missing (dev, ino) identity: %+v", c)
+			}
+		}
+		if extraErr == nil || len(created) > 0 {
+			paths := []string(nil)
+			if extraErr == nil {
+				paths = []string{"swapdir/newsub/extra.txt"}
+			}
+			if rerr := restorePaths(baseSnap, &wtSnapshot{
+				kernel: k,
+				root:   realRoot,
+				info:   rootInfo,
+				files: map[string]fileState{
+					"swapdir/newsub/extra.txt": {exists: true, mode: 0o644, data: []byte("extra\n")},
+				},
+				links: map[string]string{},
+			}, paths, created); rerr != nil && !errors.Is(rerr, errUncertain) {
+				t.Fatalf("unexpected restorePaths error: %v", rerr)
+			}
+		}
 	}
 	stop.Store(true)
 	wg.Wait()
+	if succeeded+raceBlocked != 60 {
+		t.Fatalf("accounting mismatch: succeeded=%d raceBlocked=%d", succeeded, raceBlocked)
+	}
 
 	// Ensure outside sentinel and outside directory stayed completely untouched.
 	got, err := os.ReadFile(outsideSentinel)
@@ -156,5 +198,112 @@ func TestPublishRollbackIntegrityWhenSealFails(t *testing.T) {
 	}
 	if _, statErr := os.Stat(outsideTarget); statErr != nil {
 		t.Fatalf("rollback followed symlink and deleted outsideTarget: %v", statErr)
+	}
+	// Clean up swapped symlink before next sub-case.
+	_ = os.RemoveAll(filepath.Join(snap.root, "newdir"))
+
+	// 3. Swap created directory with a brand-new REAL directory (different inode!)
+	//    inside seal(): rollback MUST detect the (dev, ino) mismatch, return
+	//    errUncertain (REPO_STATE_UNCERTAIN), and NOT remove the replacement dir.
+	err = view.publish(context.Background(), changes, func() error {
+		subPath := filepath.Join(snap.root, "newdir", "sub")
+		if rmErr := os.RemoveAll(subPath); rmErr != nil {
+			t.Fatal(rmErr)
+		}
+		if mkErr := os.Mkdir(subPath, 0o755); mkErr != nil {
+			t.Fatal(mkErr)
+		}
+		if wrErr := os.WriteFile(filepath.Join(subPath, "keep.txt"), []byte("new-owner\n"), 0o644); wrErr != nil {
+			t.Fatal(wrErr)
+		}
+		return sealErr
+	})
+	if !errors.Is(err, errUncertain) {
+		t.Fatalf("expected errUncertain when created dir replaced by different real dir, got %v", err)
+	}
+	if data, rerr := os.ReadFile(filepath.Join(snap.root, "newdir", "sub", "keep.txt")); rerr != nil || string(data) != "new-owner\n" {
+		t.Fatalf("rollback deleted or modified replacement directory: data=%q err=%v", string(data), rerr)
+	}
+}
+
+// TestHarvestPublishRevalidatesTargetIdentityUnderWorktreeLock verifies that
+// HarvestCopyResultForTarget performs final read-only & os.SameFile identity
+// validation inside the worktree lock, rejecting both shifts to read-only repos
+// (MODE_DENIED) and shifts to a different writable repo (WORKTREE_BASE_CHANGED).
+func TestHarvestPublishRevalidatesTargetIdentityUnderWorktreeLock(t *testing.T) {
+	repoA := initTempGitGoRepo(t, "")
+	repoB := initTempGitGoRepo(t, "")
+	roRepo := initTempGitGoRepo(t, "")
+	baseDir := t.TempDir()
+	activeLink := filepath.Join(baseDir, "active")
+	if err := os.Symlink(repoA, activeLink); err != nil {
+		t.Fatal(err)
+	}
+	cfg := repoTestConfig(repoA)
+	cfg.Domains.ControlledPaths = []string{filepath.Dir(repoA), filepath.Dir(repoB), filepath.Dir(roRepo), baseDir}
+	cfg.Domains.RepoRefs = map[string]string{
+		"ro":     roRepo,
+		"repo_b": repoB,
+		"active": activeLink,
+	}
+	cfg.Domains.ReadOnlyRefs = []string{"ro"}
+	k := New(cfg, nil)
+
+	// Materialize copy while activeLink points to repoA, then edit copy.
+	baseSnap, workCopy, cleanup, err := k.MaterializeIsolatedCopy(context.Background(), activeLink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if err := os.WriteFile(filepath.Join(workCopy, "calc", "calc.go"), []byte("package calc\n\nfunc Add(a, b int) int { return a + b + 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: Retarget activeLink to a DIFFERENT writable repo (repoB) before publish.
+	_ = os.Remove(activeLink)
+	if err := os.Symlink(repoB, activeLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := k.HarvestCopyResultForTarget(context.Background(), baseSnap, workCopy, nil, nil, true, "active", activeLink); !errors.Is(err, errBaseChanged) {
+		t.Fatalf("expected WORKTREE_BASE_CHANGED when target shifted to different writable repo, got %v", err)
+	}
+	// Neither repoA nor repoB may have been modified.
+	for _, repo := range []string{repoA, repoB} {
+		data, err := os.ReadFile(filepath.Join(repo, "calc", "calc.go"))
+		if err != nil || strings.Contains(string(data), "+ 1") {
+			t.Fatalf("repo %s modified despite target identity mismatch: %q %v", repo, string(data), err)
+		}
+	}
+
+	// Case 2: Hold the worktree lock, start HarvestCopyResultForTarget, and while
+	// it waits on the lock flip activeLink back from repoA to roRepo — proves the
+	// final read-only revalidation runs INSIDE the worktree lock!
+	_ = os.Remove(activeLink)
+	if err := os.Symlink(repoA, activeLink); err != nil {
+		t.Fatal(err)
+	}
+	unlock := k.lockWorktree(baseSnap.root)
+	errCh := make(chan error, 1)
+	go func() {
+		_, herr := k.HarvestCopyResultForTarget(context.Background(), baseSnap, workCopy, nil, nil, true, "active", activeLink)
+		errCh <- herr
+	}()
+	// Give the goroutine time to reach lockWorktree(baseSnap.root), then flip
+	// activeLink to roRepo before releasing the lock.
+	time.Sleep(50 * time.Millisecond)
+	_ = os.Remove(activeLink)
+	if err := os.Symlink(roRepo, activeLink); err != nil {
+		unlock()
+		t.Fatal(err)
+	}
+	unlock()
+	if herr := <-errCh; herr == nil || herr.Error() != "MODE_DENIED" {
+		t.Fatalf("expected MODE_DENIED after locked flip to read-only repo, got %v", herr)
+	}
+	for _, repo := range []string{repoA, roRepo} {
+		data, err := os.ReadFile(filepath.Join(repo, "calc", "calc.go"))
+		if err != nil || strings.Contains(string(data), "+ 1") {
+			t.Fatalf("repo %s modified despite locked read-only flip: %q %v", repo, string(data), err)
+		}
 	}
 }

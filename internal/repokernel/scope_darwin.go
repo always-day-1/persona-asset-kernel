@@ -163,7 +163,7 @@ func verifyPinnedParent(root string, parent *os.File, full string) error {
 	return nil
 }
 
-func pinParent(root, rel string, created *[]string) (*os.File, string, error) {
+func pinParent(root, rel string, created *[]createdDir) (*os.File, string, error) {
 	full, err := safeJoin(root, rel)
 	if err != nil || full == root {
 		return nil, "", errScope
@@ -180,9 +180,11 @@ func pinParent(root, rel string, created *[]string) (*os.File, string, error) {
 }
 
 // pinDir opens dirRel below root one component at a time on Darwin using
-// descriptor-relative mkdirat and openat(O_DIRECTORY|O_NOFOLLOW) and verifies
-// each opened directory descriptor's canonical path via F_GETPATH before advancing.
-func pinDir(root, dirRel string, created *[]string) (*os.File, error) {
+// descriptor-relative mkdirat and openat(O_DIRECTORY|O_NOFOLLOW), verifies each
+// opened directory descriptor's canonical path via F_GETPATH before advancing,
+// and records (dev, ino) identity for newly created directories so rollback can
+// verify identity before unlinking.
+func pinDir(root, dirRel string, created *[]createdDir) (*os.File, error) {
 	const flags = syscall.O_RDONLY | syscall.O_CLOEXEC | syscall.O_DIRECTORY | syscall.O_NOFOLLOW
 	dir, err := os.OpenFile(root, flags, 0)
 	if err != nil {
@@ -205,12 +207,13 @@ func pinDir(root, dirRel string, created *[]string) (*os.File, error) {
 			return nil, errScope
 		}
 		nextPath := filepath.Join(curPath, part)
+		justCreated := false
 		if created != nil {
 			relative = filepath.Join(relative, part)
 			err := darwinMkdirat(int(dir.Fd()), part, 0o755)
 			runtime.KeepAlive(dir)
 			if err == nil {
-				*created = append(*created, relative)
+				justCreated = true
 			} else if !errors.Is(err, syscall.EEXIST) {
 				dir.Close()
 				return nil, err
@@ -228,6 +231,24 @@ func pinDir(root, dirRel string, created *[]string) (*os.File, error) {
 		if err != nil || nextReal != nextPath || !hasPathPrefix(nextReal, root) {
 			next.Close()
 			return nil, errScope
+		}
+		if justCreated {
+			info, statErr := next.Stat()
+			if statErr != nil {
+				next.Close()
+				return nil, statErr
+			}
+			st, ok := info.Sys().(*syscall.Stat_t)
+			if !ok {
+				next.Close()
+				return nil, errScope
+			}
+			*created = append(*created, createdDir{
+				rel:   relative,
+				dev:   uint64(st.Dev),
+				ino:   uint64(st.Ino),
+				hasID: true,
+			})
 		}
 		dir = next
 		curPath = nextPath
@@ -339,17 +360,20 @@ func renameInPinned(parent *os.File, tempName, full string) error {
 	return err
 }
 
-func removeDirInPinned(parent *os.File, full string) error {
+func removeDirInPinned(parent *os.File, full string, expected createdDir) error {
+	if !expected.hasID {
+		return errUncertain
+	}
 	dfd := int(parent.Fd())
 	base := filepath.Base(full)
 	var st syscall.Stat_t
 	if err := darwinFstatat(dfd, base, &st, darwinAtSymlinkNoFollow); err != nil {
 		runtime.KeepAlive(parent)
-		return err
+		return errUncertain
 	}
-	if (st.Mode & syscall.S_IFMT) != syscall.S_IFDIR {
+	if (st.Mode&syscall.S_IFMT) != syscall.S_IFDIR || uint64(st.Dev) != expected.dev || uint64(st.Ino) != expected.ino {
 		runtime.KeepAlive(parent)
-		return errScope
+		return errUncertain
 	}
 	err := darwinUnlinkat(dfd, base, darwinAtRemoveDir)
 	runtime.KeepAlive(parent)

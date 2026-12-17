@@ -100,6 +100,23 @@ func (k *Kernel) HarvestCopyResult(
 	depDirs []string,
 	publish bool,
 ) (HarvestScopeResult, error) {
+	return k.HarvestCopyResultForTarget(ctx, base, editedCopy, allowedPaths, depDirs, publish, "", "")
+}
+
+// HarvestCopyResultForTarget runs harvestAgentWithDeps on editedCopy against
+// base and, when publish is true, acquires the worktree lock and revalidates
+// read-only policy and target/snapshot directory identity immediately before
+// (and as the seal guard of) publication.
+func (k *Kernel) HarvestCopyResultForTarget(
+	ctx context.Context,
+	base *wtSnapshot,
+	editedCopy string,
+	allowedPaths []string,
+	depDirs []string,
+	publish bool,
+	assetRef string,
+	targetPath string,
+) (HarvestScopeResult, error) {
 	if base == nil {
 		return HarvestScopeResult{}, errors.New("INVALID_BASE_SNAPSHOT")
 	}
@@ -113,14 +130,19 @@ func (k *Kernel) HarvestCopyResult(
 	}
 	view := repoSnapshotView{before: base, after: turn.next}
 	changes := view.changes()
-	if publish && len(changes) > 0 {
-		if k != nil && k.cfg != nil && k.cfg.Domains.IsReadOnlyTarget("", base.root) {
-			return HarvestScopeResult{}, errors.New("MODE_DENIED")
-		}
+	if publish {
 		unlock := k.lockWorktree(base.root)
 		defer unlock()
-		if err := view.publish(ctx, changes, func() error { return nil }); err != nil {
+		if err := k.revalidatePublishTargetLocked(ctx, base, assetRef, targetPath); err != nil {
 			return HarvestScopeResult{}, err
+		}
+		if len(changes) > 0 {
+			seal := func() error {
+				return k.revalidatePublishTargetLocked(ctx, base, assetRef, targetPath)
+			}
+			if err := view.publish(ctx, changes, seal); err != nil {
+				return HarvestScopeResult{}, err
+			}
 		}
 	}
 	modified := make([]string, 0, len(changes))
@@ -137,6 +159,49 @@ func (k *Kernel) HarvestCopyResult(
 		StrippedArtifacts: turn.strippedArtifacts,
 		DiffStat:          diffStatOf(changes),
 	}, nil
+}
+
+// revalidatePublishTargetLocked must be called while holding lockWorktree(base.root).
+// It verifies that base.root still has the same directory identity as when
+// snapshotted, remains authorized and non-read-only, and (when targetPath is
+// provided) that targetPath still resolves to the exact same authorized git
+// repository identity (os.SameFile) as base.
+func (k *Kernel) revalidatePublishTargetLocked(ctx context.Context, base *wtSnapshot, assetRef, targetPath string) error {
+	curBaseInfo, err := os.Lstat(base.root)
+	if err != nil || !os.SameFile(curBaseInfo, base.info) {
+		return errBaseChanged
+	}
+	if k != nil && len(k.roots) > 0 {
+		authBase, authErr := k.authorizedRepo(ctx, base.root)
+		if authErr != nil {
+			return authErr
+		}
+		authInfo, statErr := os.Lstat(authBase)
+		if statErr != nil || !os.SameFile(authInfo, base.info) {
+			return errBaseChanged
+		}
+	}
+	if strings.TrimSpace(targetPath) != "" && k != nil {
+		// Check read-only policy on targetPath/base.root first so a symlink shift
+		// onto a read-only repo fails closed with MODE_DENIED deterministically.
+		if k.cfg != nil && k.cfg.Domains.IsReadOnlyTarget(assetRef, targetPath, base.root) {
+			return errors.New("MODE_DENIED")
+		}
+		curTargetRoot, valErr := k.ValidateGitRepo(ctx, targetPath)
+		if valErr != nil {
+			return valErr
+		}
+		if k.cfg != nil && k.cfg.Domains.IsReadOnlyTarget(assetRef, targetPath, curTargetRoot, base.root) {
+			return errors.New("MODE_DENIED")
+		}
+		curTargetInfo, statErr := os.Lstat(curTargetRoot)
+		if statErr != nil || !os.SameFile(curTargetInfo, base.info) || !os.SameFile(curTargetInfo, curBaseInfo) {
+			return errBaseChanged
+		}
+	} else if k != nil && k.cfg != nil && k.cfg.Domains.IsReadOnlyTarget(assetRef, base.root) {
+		return errors.New("MODE_DENIED")
+	}
+	return nil
 }
 
 // HarvestWorktreeInPlace enforces the exact harvestAgent allowed_paths and
@@ -167,7 +232,11 @@ func (k *Kernel) HarvestWorktreeInPlace(
 		}
 		root = authRoot
 	}
-	if k != nil && k.cfg != nil && k.cfg.Domains.IsReadOnlyTarget("", root) {
+	if k != nil {
+		unlock := k.lockWorktree(root)
+		defer unlock()
+	}
+	if k != nil && k.cfg != nil && k.cfg.Domains.IsReadOnlyTarget("", worktree, root) {
 		return HarvestScopeResult{}, errors.New("MODE_DENIED")
 	}
 	if strings.TrimSpace(baseCommit) == "" {

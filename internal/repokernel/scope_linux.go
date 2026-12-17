@@ -14,7 +14,7 @@ import (
 
 func verifyPinnedParent(_ string, _ *os.File, _ string) error { return nil }
 
-func pinParent(root, rel string, created *[]string) (*os.File, string, error) {
+func pinParent(root, rel string, created *[]createdDir) (*os.File, string, error) {
 	full, err := safeJoin(root, rel)
 	if err != nil || full == root {
 		return nil, "", errScope
@@ -33,8 +33,9 @@ func pinParent(root, rel string, created *[]string) (*os.File, string, error) {
 }
 
 // pinDir opens dirRel below root one component at a time without following
-// links, optionally creating missing components.
-func pinDir(root, dirRel string, created *[]string) (*os.File, error) {
+// links, optionally creating missing components and recording their (dev, ino)
+// identity so rollback verifies directory identity before removal.
+func pinDir(root, dirRel string, created *[]createdDir) (*os.File, error) {
 	const flags = os.O_RDONLY | syscall.O_CLOEXEC | syscall.O_DIRECTORY | syscall.O_NOFOLLOW
 	dir, err := os.OpenFile(root, flags, 0)
 	if err != nil {
@@ -46,10 +47,11 @@ func pinDir(root, dirRel string, created *[]string) (*os.File, error) {
 			continue
 		}
 		child := fmt.Sprintf("/proc/self/fd/%d/%s", dir.Fd(), part)
+		justCreated := false
 		if created != nil {
 			relative = filepath.Join(relative, part)
 			if err := os.Mkdir(child, 0o755); err == nil {
-				*created = append(*created, relative)
+				justCreated = true
 			} else if !os.IsExist(err) {
 				dir.Close()
 				return nil, err
@@ -59,6 +61,24 @@ func pinDir(root, dirRel string, created *[]string) (*os.File, error) {
 		dir.Close()
 		if err != nil {
 			return nil, err
+		}
+		if justCreated {
+			info, statErr := next.Stat()
+			if statErr != nil {
+				next.Close()
+				return nil, statErr
+			}
+			st, ok := info.Sys().(*syscall.Stat_t)
+			if !ok {
+				next.Close()
+				return nil, errScope
+			}
+			*created = append(*created, createdDir{
+				rel:   relative,
+				dev:   uint64(st.Dev),
+				ino:   uint64(st.Ino),
+				hasID: true,
+			})
 		}
 		dir = next
 	}
@@ -121,10 +141,17 @@ func renameInPinned(_ *os.File, tempPath, full string) error {
 	return os.Rename(tempPath, full)
 }
 
-func removeDirInPinned(_ *os.File, full string) error {
+func removeDirInPinned(_ *os.File, full string, expected createdDir) error {
+	if !expected.hasID {
+		return errUncertain
+	}
 	info, err := os.Lstat(full)
 	if err != nil || !info.IsDir() {
-		return errScope
+		return errUncertain
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || uint64(st.Dev) != expected.dev || uint64(st.Ino) != expected.ino {
+		return errUncertain
 	}
 	return os.Remove(full)
 }

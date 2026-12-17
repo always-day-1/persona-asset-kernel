@@ -1,6 +1,7 @@
 package config
 
 import (
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -138,16 +139,24 @@ func TestL2TempRootIsolationValidation(t *testing.T) {
 		t.Fatal("accepted temp root inside controlled_paths")
 	}
 
-	// Reject symlink temp root.
+	// Reject symlink temp root WITHOUT modifying the symlink target's mode.
+	symTargetDir := filepath.Join(realBase, "sym-target-wide")
+	if err := os.MkdirAll(symTargetDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(symTargetDir, 0o755)
 	symTmp := filepath.Join(realBase, "sym-tmp")
-	if err := os.Symlink(got, symTmp); err != nil {
+	if err := os.Symlink(symTargetDir, symTmp); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := EnsureL2TempRoot(symTmp, []string{ctrl}); err == nil {
 		t.Fatal("accepted symlink temp root")
 	}
+	if st, err := os.Stat(symTargetDir); err != nil || st.Mode().Perm() != 0o755 {
+		t.Fatalf("symlink target permissions mutated before verification: st=%v err=%v", st, err)
+	}
 
-	// Reject overly permissive pre-existing directory (mode 0755).
+	// Reject overly permissive pre-existing directory (mode 0755) without chmodding it.
 	wideTmp := filepath.Join(realBase, "wide-tmp")
 	if err := os.MkdirAll(wideTmp, 0o755); err != nil {
 		t.Fatal(err)
@@ -156,4 +165,30 @@ func TestL2TempRootIsolationValidation(t *testing.T) {
 	if _, err := EnsureL2TempRoot(wideTmp, []string{ctrl}); err == nil {
 		t.Fatal("accepted non-0700 temp root")
 	}
+	if st, err := os.Stat(wideTmp); err != nil || st.Mode().Perm() != 0o755 {
+		t.Fatalf("wide temp root permissions mutated before verification: st=%v err=%v", st, err)
+	}
+
+	// Long primary temp root (>80 bytes) MUST fall back to ShortL2TempRoot on
+	// both Linux (108-byte sun_path cap) and Darwin (104-byte sun_path cap) so
+	// inner agent Unix sockets can bind cleanly.
+	longRoot := filepath.Join(realBase, strings.Repeat("a", 30), strings.Repeat("b", 30), "l2-tmp")
+	sockRel := filepath.Join("run", "llm.sock")
+	scratch, err := MkdirTempL2ForUnixSocket(longRoot, []string{ctrl}, "ak-agent-", sockRel)
+	if err != nil {
+		t.Fatalf("MkdirTempL2ForUnixSocket long root fallback failed: %v", err)
+	}
+	defer os.RemoveAll(scratch)
+	sockPath := filepath.Join(scratch, sockRel)
+	if len(sockPath) >= unixSocketPathLimit() {
+		t.Fatalf("fallback socket path %q (%d bytes) exceeds limit %d", sockPath, len(sockPath), unixSocketPathLimit())
+	}
+	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("net.Listen(%q) failed: %v", sockPath, err)
+	}
+	_ = ln.Close()
 }

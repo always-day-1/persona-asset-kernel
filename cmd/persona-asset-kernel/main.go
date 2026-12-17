@@ -190,6 +190,25 @@ func resolveBindings(f serveFlags, lookupEnv func(string) string) ([]socketBindi
 	return out, nil
 }
 
+// applyDefaultServeTempRoot defaults cfg.Sidecar.TempRoot inside the private
+// 0700 socket directory (normalized to an absolute path so relative
+// --runtime-dir flags work reliably) when neither sidecar.temp_root nor
+// ASSET_KERNEL_L2_TEMP_ROOT is configured.
+func applyDefaultServeTempRoot(bindings []socketBinding, cfg *config.Config, lookupEnv func(string) string) error {
+	if len(bindings) == 0 || cfg == nil {
+		return nil
+	}
+	if strings.TrimSpace(cfg.Sidecar.TempRoot) != "" || strings.TrimSpace(lookupEnv(config.EnvL2TempRoot)) != "" {
+		return nil
+	}
+	absSock, err := filepath.Abs(bindings[0].path)
+	if err != nil {
+		return fmt.Errorf("resolve socket path %q: %w", bindings[0].path, err)
+	}
+	cfg.Sidecar.TempRoot = filepath.Join(filepath.Dir(absSock), "l2-tmp")
+	return nil
+}
+
 func runMCPServe(args []string) error {
 	fs := flag.NewFlagSet("mcp-serve", flag.ExitOnError)
 	cfgPath := fs.String("config", "", "path to config yaml/json")
@@ -220,11 +239,8 @@ func runMCPServe(args []string) error {
 			return err
 		}
 	}
-	if len(bindings) > 0 && strings.TrimSpace(cfg.Sidecar.TempRoot) == "" && strings.TrimSpace(os.Getenv(config.EnvL2TempRoot)) == "" {
-		// Default L2 temporary data inside the private 0700 socket directory so
-		// BotMux's realSocketDir exclusion isolates code copies, doc workspaces,
-		// and agent scratch from concurrent same-UID L1 sessions automatically.
-		cfg.Sidecar.TempRoot = filepath.Join(filepath.Dir(bindings[0].path), "l2-tmp")
+	if err := applyDefaultServeTempRoot(bindings, cfg, os.Getenv); err != nil {
+		return err
 	}
 
 	llmRouter := llm.NewRouter(cfg.InnerLLM)

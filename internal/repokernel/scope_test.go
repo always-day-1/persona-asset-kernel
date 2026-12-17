@@ -120,14 +120,22 @@ func TestPinnedObjectAccessReadsRegularAndRejectsSymlinks(t *testing.T) {
 		t.Fatal("readLinkObject traversed symlinked directory")
 	}
 	// Pinned parent creation succeeds for valid nested path and rejects symlink parent.
-	var created []string
+	var created []createdDir
 	parent, full, err := pinParent(realDir, "nested/sub/ok.txt", &created)
 	if err != nil {
 		t.Fatalf("pinParent(nested/sub/ok.txt) failed: %v", err)
 	}
-	if !slices.Equal(created, []string{"nested", "nested/sub"}) {
+	createdRels := make([]string, len(created))
+	for i, entry := range created {
+		if !entry.hasID || entry.ino == 0 {
+			parent.Close()
+			t.Fatalf("missing createdDir identity: %+v", entry)
+		}
+		createdRels[i] = entry.rel
+	}
+	if !slices.Equal(createdRels, []string{"nested", "nested/sub"}) {
 		parent.Close()
-		t.Fatalf("unexpected created dirs %v", created)
+		t.Fatalf("unexpected created dirs %v", createdRels)
 	}
 	if runtime.GOOS == "linux" {
 		wantFDPath := fmt.Sprintf("/proc/self/fd/%d/ok.txt", parent.Fd())

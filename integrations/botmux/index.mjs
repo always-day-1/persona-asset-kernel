@@ -1,4 +1,4 @@
-import { accessSync, chmodSync, constants as fsConstants, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { accessSync, closeSync, constants as fsConstants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -639,31 +639,62 @@ function resolveBoundaryPath(rawPath, home) {
 
 /**
  * Resolves controlled paths, credential paths, plugin config, and dedicated
- * L2 temporary data roots, outermost first with nested entries folded.
+ * L2 temporary data roots, outermost first with nested entries folded while
+ * preserving mandatory L2-temp and controlled flags across folding.
  */
-function masks(config, home, extraL2TempRoots = []) {
+export function masks(config, home, extraL2TempRoots = []) {
   const found = new Map();
-  const addEntry = (entry, isL2Temp = false) => {
+  const addEntry = (entry, { isControlled = false, isL2Temp = false, requiredL2Temp = false } = {}) => {
     const prev = found.get(entry.path);
     if (!prev) {
-      found.set(entry.path, { dir: entry.dir, exists: entry.exists, isL2Temp });
+      found.set(entry.path, {
+        dir: entry.dir,
+        exists: entry.exists,
+        isControlled,
+        isL2Temp,
+        requiredL2Temp,
+      });
     } else {
       prev.dir = prev.dir || entry.dir;
       prev.exists = prev.exists || entry.exists;
+      prev.isControlled = prev.isControlled || isControlled;
       prev.isL2Temp = prev.isL2Temp || isL2Temp;
+      prev.requiredL2Temp = prev.requiredL2Temp || requiredL2Temp;
     }
   };
   for (const path of [...config.controlled_paths, ...config.controlled_credential_paths, config.path]) {
-    addEntry(resolveBoundaryPath(path, home), false);
+    addEntry(resolveBoundaryPath(path, home), { isControlled: true });
   }
-  for (const path of extraL2TempRoots) {
-    addEntry(resolveBoundaryPath(path, home), true);
+  for (const item of extraL2TempRoots) {
+    const rawPath = typeof item === 'string' ? item : item?.path;
+    const required = typeof item === 'string' ? false : Boolean(item?.required);
+    if (!rawPath) continue;
+    addEntry(resolveBoundaryPath(rawPath, home), { isL2Temp: true, requiredL2Temp: required });
   }
   const kept = [];
   for (const path of [...found.keys()].sort()) {
-    if (!kept.some(mask => mask.dir && inside(path, mask.path))) {
-      const meta = found.get(path);
-      kept.push({ path, dir: meta.dir, exists: meta.exists, isL2Temp: meta.isL2Temp });
+    const meta = found.get(path);
+    const enclosing = kept.find(mask => mask.dir && inside(path, mask.path));
+    if (!enclosing) {
+      kept.push({
+        path,
+        dir: meta.dir,
+        exists: meta.exists,
+        isControlled: meta.isControlled,
+        isL2Temp: meta.isL2Temp,
+        requiredL2Temp: meta.requiredL2Temp,
+      });
+      continue;
+    }
+    // Preserve mandatory L2-temp and controlled flags when folding a nested
+    // entry under an enclosing directory mask (especially when the enclosing
+    // credential/controlled ancestor does not exist on disk yet).
+    if (meta.isL2Temp) {
+      enclosing.isL2Temp = true;
+      enclosing.requiredL2Temp = enclosing.requiredL2Temp || meta.requiredL2Temp;
+    }
+    if (meta.isControlled) {
+      enclosing.isControlled = true;
     }
   }
   return kept;
@@ -671,16 +702,115 @@ function masks(config, home, extraL2TempRoots = []) {
 
 function defaultL2TempRoots(config, home, rawEnv) {
   const roots = [];
-  if (config.l2TempRoot) roots.push(config.l2TempRoot);
+  if (config.l2TempRoot) roots.push({ path: config.l2TempRoot, required: true });
   const envTemp = typeof rawEnv?.ASSET_KERNEL_L2_TEMP_ROOT === 'string' ? rawEnv.ASSET_KERNEL_L2_TEMP_ROOT.trim() : '';
-  if (envTemp) roots.push(envTemp);
+  if (envTemp) roots.push({ path: envTemp, required: true });
   if (home && isAbsolute(home)) {
-    roots.push(join(home, '.cache', 'persona-asset-kernel', 'l2-tmp'));
+    roots.push({ path: join(home, '.cache', 'persona-asset-kernel', 'l2-tmp'), required: false });
   }
-  if (IS_DARWIN && typeof process.getuid === 'function') {
-    roots.push(`/private/tmp/ak-l2-${process.getuid()}`);
+  if (typeof process.getuid === 'function') {
+    roots.push({
+      path: IS_DARWIN ? `/private/tmp/ak-l2-${process.getuid()}` : `/tmp/ak-l2-${process.getuid()}`,
+      required: false,
+    });
   }
   return roots;
+}
+
+/**
+ * Creates (if missing) and verifies a dedicated 0700 L2 temp root directory
+ * without following symlinks or running path-based chmod after EEXIST races.
+ * Any mode tightening runs via fchmodSync on a verified O_DIRECTORY|O_NOFOLLOW
+ * file descriptor owned by the current user.
+ */
+export function ensureSecureL2TempDir(targetPath) {
+  if (typeof targetPath !== 'string' || !isAbsolute(targetPath) || hasNul(targetPath) || targetPath === sep) {
+    throw Error('L2 temp root must be a non-root absolute path');
+  }
+  const missing = [];
+  let cur = targetPath;
+  while (true) {
+    try {
+      lstatSync(cur);
+      break;
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+      const parent = dirname(cur);
+      if (parent === cur) throw err;
+      missing.push(basename(cur));
+      cur = parent;
+    }
+  }
+  const ancInfo = lstatSync(cur);
+  if (ancInfo.isSymbolicLink() || !ancInfo.isDirectory()) {
+    throw Error('L2 temp root ancestor must be a real directory');
+  }
+  let createdLeaf = false;
+  let pathSoFar = cur;
+  for (let i = missing.length - 1; i >= 0; i--) {
+    pathSoFar = join(pathSoFar, missing[i]);
+    try {
+      mkdirSync(pathSoFar, { mode: 0o700 });
+      if (i === 0) createdLeaf = true;
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+    }
+  }
+  const openFlags = fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW;
+  const fd = openSync(targetPath, openFlags);
+  try {
+    let st = fstatSync(fd);
+    if (!st.isDirectory()) {
+      throw Error('L2 temp root must be a real directory');
+    }
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+      throw Error('L2 temp root must be owned by current user');
+    }
+    if (createdLeaf && (st.mode & 0o777) !== 0o700) {
+      fchmodSync(fd, 0o700);
+      st = fstatSync(fd);
+    }
+    if ((st.mode & 0o077) !== 0) {
+      throw Error('L2 temp root must have mode 0700');
+    }
+  } finally {
+    closeSync(fd);
+  }
+  const real = canonicalRealpath(targetPath);
+  if (real !== targetPath && !isDarwinSystemAlias(targetPath, real)) {
+    throw Error('L2 temp root path changed during creation');
+  }
+  return real;
+}
+
+/**
+ * Builds Linux bwrap mask flags from resolved hidden entries. Ensures missing
+ * dedicated L2 temp roots exist with verified 0700 ownership before mounting
+ * read-only empty tmpfs overlays, and fails closed whenever any mandatory
+ * (configured or env-derived) L2 temp root cannot be created/verified.
+ */
+export function buildLinuxBwrapMasks(hidden, socketDir) {
+  const bwrapMasks = [];
+  for (const entry of hidden) {
+    if (socketDir && inside(entry.path, socketDir)) continue; // already masked by socketDir tmpfs
+    if (!entry.exists) {
+      if (!entry.isL2Temp) continue;
+      try {
+        ensureSecureL2TempDir(entry.path);
+      } catch (err) {
+        if (entry.requiredL2Temp) {
+          throw Error('L2 temp root unavailable; launch denied', { cause: err });
+        }
+        continue;
+      }
+    }
+    if (entry.dir) {
+      bwrapMasks.push('--tmpfs', entry.path, '--remount-ro', entry.path);
+    } else {
+      bwrapMasks.push('--ro-bind', '/dev/null', entry.path);
+    }
+  }
+  return bwrapMasks;
 }
 
 /**
@@ -897,8 +1027,11 @@ export async function beforeAgentSpawn(launch, { configPath, home, botmuxHome, b
   const l2TempRoots = defaultL2TempRoots(config, effectiveHome, rawEnv);
   const hidden = masks(config, effectiveHome, l2TempRoots);
   const covered = path => hidden.some(mask => (mask.dir ? inside(path, mask.path) : path === mask.path));
-  if ([...runtime.map(p => canonicalRealpath(p)), socketDir].some(p => hidden.some(mask => !mask.isL2Temp && (mask.dir ? inside(p, mask.path) : p === mask.path)))) {
+  if ([...runtime.map(p => canonicalRealpath(p)), socketDir].some(p => hidden.some(mask => mask.isControlled && (mask.dir ? inside(p, mask.path) : p === mask.path)))) {
     throw Error('Runtime files must stay outside controlled paths');
+  }
+  if (hidden.some(mask => mask.isL2Temp && mask.dir && inside(socketDir, mask.path) && mask.path !== socketDir)) {
+    throw Error('L2 temp root must not enclose the L1 socket directory');
   }
   if (runtime.map(p => canonicalRealpath(p)).some(covered)) throw Error('Runtime files must stay outside controlled paths');
   if (covered(canonicalRealpath(cwd))) throw Error('Agent working directory is a controlled path; launch denied');
@@ -929,29 +1062,7 @@ export async function beforeAgentSpawn(launch, { configPath, home, botmuxHome, b
     const args = ['-p', profile, '--', bin, ...wrappedCliArgs];
     return { bin: sandboxBin, args, cwd, env };
   }
-  const bwrapMasks = [];
-  for (const entry of hidden) {
-    if (inside(entry.path, socketDir)) continue; // already masked by socketDir tmpfs
-    if (!entry.exists) {
-      if (!entry.isL2Temp) continue;
-      // Ensure dedicated L2 temp root exists with 0700 so bwrap overlays it
-      // with a read-only empty tmpfs before L1 starts.
-      try {
-        mkdirSync(entry.path, { recursive: true, mode: 0o700 });
-        chmodSync(entry.path, 0o700);
-      } catch (err) {
-        if (config.l2TempRoot && entry.path === resolveBoundaryPath(config.l2TempRoot, effectiveHome).path) {
-          throw Error('L2 temp root unavailable; launch denied', { cause: err });
-        }
-        continue;
-      }
-    }
-    if (entry.dir) {
-      bwrapMasks.push('--tmpfs', entry.path, '--remount-ro', entry.path);
-    } else {
-      bwrapMasks.push('--ro-bind', '/dev/null', entry.path);
-    }
-  }
+  const bwrapMasks = buildLinuxBwrapMasks(hidden, socketDir);
   const args = [
     '--dev-bind', '/', '/',
     // A fresh PID namespace and /proc: /proc/<pid>/root and /cwd of host

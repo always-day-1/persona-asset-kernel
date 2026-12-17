@@ -298,6 +298,10 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp
 		if valErr != nil {
 			return mcp.SidecarWorkerResult{}, valErr
 		}
+		initialRepoInfo, statErr := os.Lstat(validatedRoot)
+		if statErr != nil {
+			return mcp.SidecarWorkerResult{}, statErr
+		}
 		if w.cfg != nil && w.cfg.Domains.IsReadOnlyTarget(req.AssetRef, req.TargetPath, validatedRoot) {
 			return mcp.SidecarWorkerResult{}, errors.New("MODE_DENIED")
 		}
@@ -317,26 +321,19 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp
 
 			// Always harvest the isolated working copy BEFORE cleanup() runs, even
 			// when the agent hit error_max_turns or agent_timeout_seconds.
-			// Revalidate the writable destination immediately before publication
-			// so concurrent symlink/mount/alias shifts cannot publish into a
-			// read-only repository.
+			// HarvestCopyResultForTarget revalidates read-only policy and exact
+			// target/snapshot directory identity (os.SameFile) under the worktree
+			// lock immediately before (and on seal of) publication.
 			publish := w.cfg.Sidecar.ShouldPublishCode()
-			if publish {
-				curRoot, valErr := w.repo.ValidateGitRepo(ctx, req.TargetPath)
-				if valErr != nil {
-					return mcp.SidecarWorkerResult{}, valErr
-				}
-				if w.cfg != nil && w.cfg.Domains.IsReadOnlyTarget(req.AssetRef, req.TargetPath, curRoot, baseSnap.Root()) {
-					return mcp.SidecarWorkerResult{}, errors.New("MODE_DENIED")
-				}
-			}
-			harvestRes, harvestErr := w.repo.HarvestCopyResult(
+			harvestRes, harvestErr := w.repo.HarvestCopyResultForTarget(
 				ctx,
 				baseSnap,
 				workCopy,
 				req.AllowedPaths,
 				w.cfg.Sidecar.DependencyByproductDirs,
 				publish,
+				req.AssetRef,
+				req.TargetPath,
 			)
 			if harvestErr != nil {
 				return mcp.SidecarWorkerResult{}, harvestErr
@@ -415,12 +412,19 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp
 			if err != nil {
 				return mcp.SidecarWorkerResult{}, err
 			}
+			if w.cfg != nil && w.cfg.Domains.IsReadOnlyTarget(req.AssetRef, req.TargetPath) {
+				return mcp.SidecarWorkerResult{}, errors.New("MODE_DENIED")
+			}
 			curRoot, valErr := w.repo.ValidateGitRepo(ctx, req.TargetPath)
 			if valErr != nil {
 				return mcp.SidecarWorkerResult{}, valErr
 			}
 			if w.cfg != nil && w.cfg.Domains.IsReadOnlyTarget(req.AssetRef, req.TargetPath, curRoot) {
 				return mcp.SidecarWorkerResult{}, errors.New("MODE_DENIED")
+			}
+			curRepoInfo, statErr := os.Lstat(curRoot)
+			if statErr != nil || !os.SameFile(curRepoInfo, initialRepoInfo) {
+				return mcp.SidecarWorkerResult{}, errors.New("WORKTREE_BASE_CHANGED")
 			}
 			harvestRes, harvestErr := w.repo.HarvestWorktreeInPlace(
 				ctx,
