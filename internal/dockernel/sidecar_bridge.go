@@ -15,6 +15,7 @@ import (
 type WorkspaceSection struct {
 	SectionID string `json:"section_id"`
 	Heading   string `json:"heading"`
+	Anchor    string `json:"anchor,omitempty"`
 	Level     int    `json:"level"`
 	Protected bool   `json:"protected"`
 	Content   string `json:"content"`
@@ -51,8 +52,12 @@ type WorkspaceCommitResult struct {
 	CardCount       int                   `json:"card_count"`
 	Summary         *DocSummary           `json:"summary,omitempty"`
 	Sections        []SectionCommitStatus `json:"sections"`
-	// RevisionRefreshes counts rebases onto a newer revision during commit.
-	RevisionRefreshes int `json:"revision_refreshes,omitempty"`
+	// On failure ChangedSections contains acknowledged writes only.
+	// WriteUnknown means another patch may have reached the provider.
+	ReconcileRequired bool   `json:"reconcile_required,omitempty"`
+	WriteUnknown      bool   `json:"write_unknown,omitempty"`
+	FailureStage      string `json:"failure_stage,omitempty"`
+	RevisionRefreshes int    `json:"revision_refreshes,omitempty"`
 }
 
 func sha256Hex(s string) string {
@@ -74,24 +79,38 @@ func (k *Kernel) ExportWorkspace(ctx context.Context, docID string) (WorkspaceSn
 	if err != nil {
 		return WorkspaceSnapshot{}, fmt.Errorf("DOC_META_FAILED: %w", err)
 	}
+	if meta.DocID != docID || strings.TrimSpace(meta.Revision) == "" {
+		return WorkspaceSnapshot{}, errBaseChanged
+	}
 	outline, err := k.outlineAt(ctx, docID, meta.Revision)
 	if err != nil {
 		return WorkspaceSnapshot{}, fmt.Errorf("DOC_OUTLINE_FAILED: %w", err)
 	}
 	sections := make([]WorkspaceSection, 0, len(outline))
+	seen := make(map[string]bool, len(outline))
 	for _, node := range outline {
-		content, readErr := k.provider.ReadSection(ctx, docID, node.SectionID)
+		if node.SectionID == "" || seen[node.SectionID] {
+			return WorkspaceSnapshot{}, errIdentity
+		}
+		seen[node.SectionID] = true
+		snap, readErr := k.snapshot(ctx, docID, node.SectionID, meta.Revision)
+		content := snap.Content
 		if readErr != nil {
 			return WorkspaceSnapshot{}, fmt.Errorf("DOC_SECTION_READ_FAILED: %w", readErr)
 		}
 		sections = append(sections, WorkspaceSection{
 			SectionID: node.SectionID,
 			Heading:   node.Heading,
+			Anchor:    node.Anchor,
 			Level:     node.Level,
 			Protected: node.Protected,
 			Content:   content,
 			SHA256:    sha256Hex(content),
 		})
+	}
+	end, err := k.provider.Meta(ctx, docID)
+	if err != nil || checkRevision(end, docID, meta.Revision) != nil {
+		return WorkspaceSnapshot{}, errBaseChanged
 	}
 	return WorkspaceSnapshot{
 		DocID:    docID,
@@ -101,12 +120,32 @@ func (k *Kernel) ExportWorkspace(ctx context.Context, docID string) (WorkspaceSn
 	}, nil
 }
 
+// WithEffectiveProtection returns a private copy for editing and quality checks.
+// Keep the original flags for sameOutline, even on already protected descendants.
+func (s WorkspaceSnapshot) WithEffectiveProtection() WorkspaceSnapshot {
+	sections := make([]WorkspaceSection, len(s.Sections))
+	var locked bool
+	var lockedLevel int
+	for i, sec := range s.Sections {
+		if locked && sec.Level <= lockedLevel {
+			locked = false
+		}
+		if sec.Protected && !locked {
+			locked, lockedLevel = true, sec.Level
+		}
+		sec.Protected = locked
+		sections[i] = sec
+	}
+	s.Sections = sections
+	return s
+}
+
 // validateUpdates refuses any update targeting an unknown or protected
 // section or exceeding the patch size limit, and returns the IDs whose
 // content actually changes, sorted.
 func validateUpdates(before WorkspaceSnapshot, updates map[string]string) (map[string]WorkspaceSection, []string, error) {
 	sectionByID := make(map[string]WorkspaceSection, len(before.Sections))
-	for _, sec := range before.Sections {
+	for _, sec := range before.WithEffectiveProtection().Sections {
 		sectionByID[sec.SectionID] = sec
 	}
 	ids := make([]string, 0, len(updates))
@@ -143,13 +182,11 @@ func (k *Kernel) PreviewWorkspaceUpdates(ctx context.Context, before WorkspaceSn
 	if err != nil {
 		return WorkspaceCommitResult{}, err
 	}
-	staged := before
-	staged.Sections = make([]WorkspaceSection, len(before.Sections))
-	for i, sec := range before.Sections {
+	staged := before.WithEffectiveProtection()
+	for i, sec := range staged.Sections {
 		if body, ok := updates[sec.SectionID]; ok {
-			sec.Content = body
+			staged.Sections[i].Content = body
 		}
-		staged.Sections[i] = sec
 	}
 	preview := &Kernel{cfg: k.cfg, provider: stagedDoc{staged}}
 	nodes, summary, _, err := preview.SkeletonSummary(ctx, before.DocID, true)
@@ -165,11 +202,15 @@ func (k *Kernel) PreviewWorkspaceUpdates(ctx context.Context, before WorkspaceSn
 type stagedDoc struct{ snap WorkspaceSnapshot }
 
 func (d stagedDoc) Outline(_ context.Context, _ string) ([]OutlineNode, error) {
-	out := make([]OutlineNode, 0, len(d.snap.Sections))
-	for _, sec := range d.snap.Sections {
-		out = append(out, OutlineNode{SectionID: sec.SectionID, Level: sec.Level, Heading: sec.Heading, Protected: sec.Protected})
+	return d.snap.outline(), nil
+}
+
+func (s WorkspaceSnapshot) outline() []OutlineNode {
+	out := make([]OutlineNode, 0, len(s.Sections))
+	for _, sec := range s.Sections {
+		out = append(out, OutlineNode{SectionID: sec.SectionID, Level: sec.Level, Heading: sec.Heading, Anchor: sec.Anchor, Protected: sec.Protected})
 	}
-	return out, nil
+	return out
 }
 
 func (d stagedDoc) Meta(_ context.Context, docID string) (DocMeta, error) {
@@ -195,9 +236,6 @@ func (d stagedDoc) ReadSection(_ context.Context, _ string, sectionID string) (s
 
 // gateResult assembles the doc_gate verdict shared by preview and commit.
 func gateResult(nodes []SkeletonNode, summary *DocSummary, changed []string, protectedIntact, readbackOK bool, revision string, minCards int) WorkspaceCommitResult {
-	if summary != nil && summary.Revision != "" {
-		revision = summary.Revision
-	}
 	changedSet := make(map[string]bool, len(changed))
 	for _, sid := range changed {
 		changedSet[sid] = true
@@ -216,7 +254,7 @@ func gateResult(nodes []SkeletonNode, summary *DocSummary, changed []string, pro
 			CharCount: chars,
 		})
 	}
-	craftPassed := summary != nil && summary.CraftChecksPassed && summary.UniqueTitles
+	craftPassed := summary != nil && summary.Revision == revision && summary.CraftChecksPassed && summary.UniqueTitles
 	cardCount := 0
 	if summary != nil {
 		cardCount = summary.TotalCards
@@ -240,30 +278,42 @@ const maxRevisionRefreshes = 2
 
 // isRevisionConflict reports an optimistic-lock rejection from a provider.
 func isRevisionConflict(code string) bool {
-	head, _, _ := strings.Cut(code, ":")
-	head, _, _ = strings.Cut(strings.TrimSpace(head), "(")
-	switch head {
+	switch code {
 	case "DOC_BASE_CHANGED", "DOC_REVISION_CONFLICT", "DOC_REVISION_MISMATCH", "REVISION_CONFLICT", "REVISION_MISMATCH":
 		return true
 	}
 	return false
 }
 
+var errConditionalWriteRequired = errors.New("DOC_CONDITIONAL_WRITE_REQUIRED")
+
 // refreshRevision returns the document's current revision when every section
 // this commit depends on still holds the expected content, so a revision that
 // moved because of unrelated edits is rebased instead of failing the commit.
 // expected maps section IDs to the content they must hold right now.
-func (k *Kernel) refreshRevision(ctx context.Context, docID, revision string, expected map[string]string) (string, bool, error) {
+func (k *Kernel) refreshRevision(ctx context.Context, docID, revision string, outline []OutlineNode, expected map[string]string) (string, bool, error) {
 	meta, err := k.provider.Meta(ctx, docID)
 	if err != nil {
-		return "", false, fmt.Errorf("DOC_META_FAILED: %w", err)
+		return "", false, errors.New("DOC_META_FAILED")
 	}
-	if meta.Revision == "" || meta.Revision == revision {
+	if meta.DocID != docID || strings.TrimSpace(meta.Revision) == "" {
+		return "", false, errBaseChanged
+	}
+	// RevisionCheckedWrite alone leaves a race between check and write.
+	if !meta.ConditionalWrite {
+		return "", false, errConditionalWriteRequired
+	}
+	// Compare the ordered outline even at an acknowledged patch revision.
+	current, err := k.outlineAt(ctx, docID, meta.Revision)
+	if err != nil || !sameOutline(outline, current) {
+		return "", false, errBaseChanged
+	}
+	if meta.Revision == revision {
 		return revision, false, nil
 	}
 	for sid, want := range expected {
-		got, readErr := k.provider.ReadSection(ctx, docID, sid)
-		if readErr != nil || got != want {
+		got, readErr := k.snapshot(ctx, docID, sid, meta.Revision)
+		if readErr != nil || got.Content != want {
 			return "", false, errBaseChanged
 		}
 	}
@@ -288,6 +338,9 @@ func (k *Kernel) CommitWorkspaceUpdates(
 	if k.provider == nil {
 		return WorkspaceCommitResult{}, errors.New("DOC_PROVIDER_UNCONFIGURED")
 	}
+	if before.DocID != docID || strings.TrimSpace(before.Revision) == "" {
+		return WorkspaceCommitResult{}, errBaseChanged
+	}
 	sectionByID, targets, err := validateUpdates(before, updates)
 	if err != nil {
 		return WorkspaceCommitResult{}, err
@@ -297,7 +350,7 @@ func (k *Kernel) CommitWorkspaceUpdates(
 	expected := make(map[string]string)
 	protectedHashes := make(map[string]string)
 	for _, sec := range before.Sections {
-		if sec.Protected {
+		if sectionByID[sec.SectionID].Protected {
 			protectedHashes[sec.SectionID] = sec.SHA256
 			expected[sec.SectionID] = sec.Content
 		}
@@ -306,88 +359,119 @@ func (k *Kernel) CommitWorkspaceUpdates(
 		expected[sid] = sectionByID[sid].Content
 	}
 
+	outline := before.outline()
 	revision := before.Revision
 	refreshes := 0
-	if len(targets) > 0 {
-		rev, moved, refreshErr := k.refreshRevision(ctx, docID, revision, expected)
-		if refreshErr != nil {
-			return WorkspaceCommitResult{}, refreshErr
+	// Record acknowledged writes before readback. A transport error can
+	// hide a successful write even on the first request.
+	progress := WorkspaceCommitResult{}
+	fail := func(stage string, unknown bool, cause error) (WorkspaceCommitResult, error) {
+		if !unknown && len(progress.ChangedSections) == 0 {
+			return WorkspaceCommitResult{FailureStage: stage, RevisionRefreshes: refreshes}, cause
 		}
-		if moved {
-			revision = rev
-			refreshes++
-		}
+		progress.ReconcileRequired = true
+		progress.FailureStage = stage
+		progress.WriteUnknown = unknown
+		progress.RevisionRefreshes = refreshes
+		return progress, errors.New("DOC_RECONCILIATION_REQUIRED")
 	}
-
-	changed := make([]string, 0, len(targets))
 	for _, sid := range targets {
 		newContent := updates[sid]
-		var patchRes PatchResult
+		conflict := false
 		for {
-			opID := fmt.Sprintf("sidecar_%s_%s", sid, revision)
-			patchRes, err = k.provider.Patch(ctx, PatchRequest{
-				DocID:            docID,
-				SectionID:        sid,
-				ExpectedRevision: revision,
-				OperationID:      opID,
-				Mode:             "replace",
-				Content:          newContent,
-			})
-			code := ""
-			if err != nil {
-				code = err.Error()
-			} else if !patchRes.Applied {
-				code = patchRes.ErrorCode
+			// Recheck the capability on every attempt, including after a rebase.
+			rev, moved, refreshErr := k.refreshRevision(ctx, docID, revision, outline, expected)
+			if errors.Is(refreshErr, errConditionalWriteRequired) {
+				return fail("conditional_write_required", false, refreshErr)
 			}
-			if code == "" || !isRevisionConflict(code) || refreshes >= maxRevisionRefreshes {
-				break
-			}
-			rev, moved, refreshErr := k.refreshRevision(ctx, docID, revision, expected)
 			if refreshErr != nil {
-				return WorkspaceCommitResult{}, refreshErr
+				return fail("conflict", false, refreshErr)
 			}
-			if !moved {
+			if moved {
+				if refreshes >= maxRevisionRefreshes {
+					return fail("conflict", false, errBaseChanged)
+				}
+				revision = rev
+				refreshes++
+				conflict = false
+				continue
+			}
+			if conflict {
+				return fail("conflict", false, errBaseChanged)
+			}
+			// Bind the key to the exact request, including its optimistic lock.
+			opID := "sidecar_" + sha256Hex(fmt.Sprintf("%q", []string{docID, sid, revision, "replace", newContent}))
+			patch, patchErr := k.provider.Patch(ctx, PatchRequest{
+				DocID: docID, SectionID: sid, ExpectedRevision: revision, OperationID: opID, Mode: "replace", Content: newContent,
+			})
+			if patch.Uncertain || (patch.OperationID != "" && patch.OperationID != opID) ||
+				(patch.DocID != "" && patch.DocID != docID) || (patch.SectionID != "" && patch.SectionID != sid) {
+				return fail("patch", true, nil)
+			}
+			if patch.Applied {
+				if patchErr != nil || patch.DraftOnly || patch.ErrorCode != "" ||
+					patch.OperationID != opID || patch.DocID != docID || patch.SectionID != sid ||
+					strings.TrimSpace(patch.Revision) == "" || patch.Revision == revision {
+					return fail("patch", true, nil)
+				}
+				revision = patch.Revision
+				progress.Revision = revision
+				progress.ChangedSections = append(progress.ChangedSections, sid)
 				break
 			}
-			revision = rev
-			refreshes++
-		}
-		if err != nil {
-			return WorkspaceCommitResult{}, err
-		}
-		if !patchRes.Applied {
-			code := patchRes.ErrorCode
-			if code == "" {
-				code = "DOC_PATCH_REJECTED"
+			// Only an explicit lock rejection permits a bounded rebase.
+			if patchErr != nil {
+				if patchErr != errBaseChanged || patch.ErrorCode != "" {
+					return fail("patch", true, nil)
+				}
+			} else if patch.OperationID != opID || patch.ErrorCode == "" {
+				return fail("patch", true, nil)
+			} else if !isRevisionConflict(patch.ErrorCode) {
+				return fail("patch", false, errors.New("DOC_PATCH_REJECTED"))
 			}
-			return WorkspaceCommitResult{}, errors.New(code)
+			conflict = true
 		}
-		if patchRes.Revision != "" {
-			revision = patchRes.Revision
-		}
-		// Authoritative readback verification after commit.
-		committedText, readErr := k.provider.ReadSection(ctx, docID, sid)
-		if readErr != nil || committedText != newContent {
-			return WorkspaceCommitResult{}, errors.New("DOC_READBACK_MISMATCH")
+		got, readErr := k.snapshot(ctx, docID, sid, revision)
+		if readErr != nil || got.Content != newContent {
+			return fail("readback", false, nil)
 		}
 		expected[sid] = newContent
-		changed = append(changed, sid)
 	}
 
-	// Verify every protected section remained byte-identical after writes.
-	for sid, expectedHash := range protectedHashes {
-		afterText, readErr := k.provider.ReadSection(ctx, docID, sid)
-		if readErr != nil || sha256Hex(afterText) != expectedHash {
-			return WorkspaceCommitResult{}, errors.New(CodeReadbackProtectedChanged)
+	// Compare all targets again, including earlier writes. Compute quality
+	// from these same bytes, with revision checks bracketing provider reads.
+	after, err := k.ExportWorkspace(ctx, docID)
+	if err != nil || after.Revision != revision {
+		return fail("snapshot", false, errBaseChanged)
+	}
+	for _, sec := range after.Sections {
+		if hash, ok := protectedHashes[sec.SectionID]; ok && sec.SHA256 != hash {
+			return fail("protected", false, errors.New(CodeReadbackProtectedChanged))
+		}
+		if want, ok := expected[sec.SectionID]; ok {
+			if sec.Content != want {
+				return fail("readback", false, errBaseChanged)
+			}
+			delete(expected, sec.SectionID)
 		}
 	}
-
-	// Deterministic doc-craft & structural summary check via SkeletonSummary.
-	nodes, summary, _, err := k.SkeletonSummary(ctx, docID, true)
-	if err != nil {
-		return WorkspaceCommitResult{}, err
+	if len(expected) != 0 || !sameOutline(outline, after.outline()) {
+		return fail("readback", false, errBaseChanged)
 	}
-	res := gateResult(nodes, summary, changed, true, true, revision, minCards)
+	verified := &Kernel{cfg: k.cfg, provider: stagedDoc{after.WithEffectiveProtection()}}
+	nodes, summary, _, err := verified.SkeletonSummary(ctx, docID, true)
+	if err != nil {
+		return fail("summary", false, errors.New("DOC_SUMMARY_FAILED"))
+	}
+	end, err := k.provider.Meta(ctx, docID)
+	if err != nil || checkRevision(end, docID, revision) != nil {
+		return fail("snapshot", false, errBaseChanged)
+	}
+	res := gateResult(nodes, summary, progress.ChangedSections, true, true, revision, minCards)
 	res.RevisionRefreshes = refreshes
+	if !res.Passed && len(res.ChangedSections) > 0 {
+		res.ReconcileRequired = true
+		res.FailureStage = "quality"
+	}
 	return res, nil
 }

@@ -494,12 +494,18 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp
 		"attempts": outcome.Attempts,
 		"rewrites": outcome.Rewrites,
 	}
+	result := mcp.SidecarWorkerResult{Payload: outcome.Payload}
 	if docPreview != nil {
-		if err := w.commitDoc(ctx, req, *docSnap, out, *docPreview, gate, outcome.Payload); err != nil {
+		// A compliance rewrite cannot attest to completion of the authoring task.
+		reported, _ := out.Payload["status"].(string)
+		if isDocFailure(reported) || strings.EqualFold(strings.TrimSpace(reported), "PARTIAL") {
+			outcome.Payload["status"] = strings.TrimSpace(reported)
+		}
+		if err := w.commitDoc(ctx, req, *docSnap, out, *docPreview, gate, &result); err != nil {
 			return mcp.SidecarWorkerResult{}, err
 		}
 	}
-	return mcp.SidecarWorkerResult{Payload: outcome.Payload}, nil
+	return result, nil
 }
 
 // markDocPrecheck records that the doc_gate verdict is an in-memory precheck
@@ -530,12 +536,51 @@ func markDocPrecheck(meta map[string]any, preview dockernel.WorkspaceCommitResul
 // the OutboundRedactionGate and the in-memory doc_gate, replaces the precheck
 // verdict with the committed one, and makes status agree with it.
 func (w *Worker) commitDoc(ctx context.Context, req mcp.SidecarWorkerRequest, snap dockernel.WorkspaceSnapshot, out SessionOutput,
-	preview dockernel.WorkspaceCommitResult, gate *redaction.Gate, payload map[string]any) error {
+	preview dockernel.WorkspaceCommitResult, gate *redaction.Gate, result *mcp.SidecarWorkerResult) error {
+	payload := result.Payload
 	if !preview.Passed {
 		reconcileDocStatus(payload, false, "Host did not write the document: the doc_gate precheck failed (see verification.doc_gate.precheck_failures).")
 		return nil
 	}
 	res, err := w.docs.CommitWorkspaceUpdates(ctx, req.DocID, snap, out.DocUpdates, w.MinDocCards)
+	result.DocReconcileRequired = res.ReconcileRequired
+	if res.ReconcileRequired || res.FailureStage == "conditional_write_required" {
+		// Never route post-write failures through Run's pool fallback. Discard
+		// proposed success claims and untrusted provider identifiers/diagnostics.
+		gap := "Reconcile the current document and revision before any further write. Do not replay this request."
+		if res.FailureStage == "conditional_write_required" {
+			gap = "Atomic conditional writes unavailable. No further patch was sent. " + gap
+			if !res.ReconcileRequired {
+				gap = "Atomic conditional writes unavailable. No writes applied. Do not retry until supported."
+			}
+		}
+		status := payload["status"]
+		redactionReceipt := payload["redaction_gate"]
+		clear(payload)
+		payload["mode"] = req.Mode
+		payload["asset_ref"] = req.AssetRef
+		payload["redaction_gate"] = redactionReceipt
+		payload["status"] = status
+		payload["summary"] = gap
+		payload["gaps"] = []any{gap}
+		receipt := map[string]any{
+			"passed": false, "reconcile_required": res.ReconcileRequired, "retryable": false,
+			"failure_stage": res.FailureStage, "applied_count": len(res.ChangedSections),
+			"write_unknown": res.WriteUnknown, "revision_refreshes": res.RevisionRefreshes,
+			"readback_ok": res.ReadbackOK, "protected_intact": res.ProtectedIntact,
+		}
+		if !res.ReconcileRequired {
+			receipt["committed"] = false
+			payload["status"] = "BLOCKED"
+		} else if res.ReadbackOK {
+			receipt["committed"] = true
+		}
+		payload["verification"] = map[string]any{"doc_gate": receipt}
+		if reported, _ := status.(string); res.ReconcileRequired && !isDocFailure(reported) {
+			payload["status"] = "PARTIAL"
+		}
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -556,20 +601,18 @@ func (w *Worker) commitDoc(ctx context.Context, req mcp.SidecarWorkerRequest, sn
 	return nil
 }
 
-// reconcileDocStatus makes the worker's status agree with the host's
-// deterministic doc_gate. The worker cannot write or read back the document,
-// so a worker that reported failure for lack of a write channel is corrected
-// when the host committed and verified its sections, and an OK is downgraded
-// when the gate failed.
+func isDocFailure(status string) bool {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "FAILED", "FAIL", "BLOCKED", "ERROR":
+		return true
+	}
+	return false
+}
+
+// A verified write cannot resolve an authoring failure.
 func reconcileDocStatus(payload map[string]any, gatePassed bool, gap string) {
 	reported, _ := payload["status"].(string)
-	norm := strings.ToUpper(strings.TrimSpace(reported))
-	switch {
-	case gatePassed && (norm == "FAILED" || norm == "FAIL" || norm == "BLOCKED" || norm == "ERROR"):
-		payload["status"] = "OK"
-		payload["worker_reported_status"] = reported
-		payload["status_reconciled"] = "doc_gate_passed"
-	case !gatePassed && (norm == "OK" || norm == ""):
+	if !gatePassed && !isDocFailure(reported) && !strings.EqualFold(strings.TrimSpace(reported), "PARTIAL") {
 		payload["status"] = "PARTIAL"
 		payload["status_reconciled"] = "doc_gate_failed"
 		switch gaps := payload["gaps"].(type) {
@@ -775,7 +818,8 @@ func (w *Worker) runDocAgentSession(ctx context.Context, req mcp.SidecarWorkerRe
 	editableFiles := make([]string, 0, len(docSnap.Sections))
 	secSummary := make([]map[string]any, 0, len(docSnap.Sections))
 
-	for _, sec := range docSnap.Sections {
+	sections := docSnap.WithEffectiveProtection().Sections
+	for _, sec := range sections {
 		sp := filepath.Join(secDir, sec.SectionID+".md")
 		if err := os.WriteFile(sp, []byte(sec.Content), 0o600); err != nil {
 			return SessionOutput{}, err
@@ -864,7 +908,7 @@ func (w *Worker) runDocAgentSession(ctx context.Context, req mcp.SidecarWorkerRe
 	// Harvest edited non-protected section files BEFORE temp workspace cleanup
 	// through verified file descriptors pinned to secDir with per-file and
 	// aggregate size limits, rejecting symlinks, identity changes, and incomplete reads.
-	docUpdates, harvestErr := readVerifiedDocUpdates(secDir, secDirInfo, docSnap.Sections, maxDocSectionBytes, maxDocTotalBytes)
+	docUpdates, harvestErr := readVerifiedDocUpdates(secDir, secDirInfo, sections, maxDocSectionBytes, maxDocTotalBytes)
 	if harvestErr != nil {
 		return SessionOutput{}, harvestErr
 	}
@@ -2008,7 +2052,7 @@ func (e *defaultSessionExecutor) executeHTTP(ctx context.Context, req mcp.Sideca
 		"focus_questions": req.FocusQuestions,
 	}
 	if docSnap != nil {
-		promptMap["document"] = docSnap
+		promptMap["document"] = docSnap.WithEffectiveProtection()
 	}
 	body, err := json.Marshal(promptMap)
 	if err != nil {

@@ -123,6 +123,8 @@ func (k *Kernel) SkeletonSummary(ctx context.Context, docID string, slots bool) 
 		}
 	}
 	out := make([]SkeletonNode, 0, len(nodes))
+	// Workspace gates already hold all bodies in memory. Only remote reads are capped.
+	_, staged := k.provider.(stagedDoc)
 	truncated := false
 	seenTitles := map[string]bool{}
 	uniqueTitles := true
@@ -155,7 +157,7 @@ func (k *Kernel) SkeletonSummary(ctx context.Context, docID string, slots bool) 
 				summary.EditableSections++
 			}
 		}
-		if slots && index < MaxSlotSections {
+		if slots && (staged || index < MaxSlotSections) {
 			body, readErr := k.provider.ReadSection(ctx, docID, node.SectionID)
 			if readErr != nil {
 				return nil, nil, false, errors.New("DOC_SECTION_READ_FAILED")
@@ -178,13 +180,13 @@ func (k *Kernel) SkeletonSummary(ctx context.Context, docID string, slots bool) 
 				summary.FluffHits += secSlots.FluffHits
 			}
 		}
-		truncated = truncated || slots && index >= MaxSlotSections
+		truncated = truncated || slots && !staged && index >= MaxSlotSections
 		out = append(out, view)
 	}
 	if summary != nil {
 		summary.UniqueTitles = uniqueTitles
 		summary.FirstScreenConclusion = hasFirstScreenConclusion(strings.Join(nonProtectedBodies, "\n"))
-		summary.CraftChecksPassed = summary.FirstScreenConclusion &&
+		summary.CraftChecksPassed = !truncated && summary.FirstScreenConclusion &&
 			summary.DeepHeadings == 0 &&
 			summary.MaxTableRows <= 12 &&
 			summary.MaxTableCols <= 6 &&

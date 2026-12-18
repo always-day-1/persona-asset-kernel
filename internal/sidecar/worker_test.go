@@ -424,6 +424,14 @@ func TestDefaultExecutorPreValidatesGitAndWiresWorktreeAgent(t *testing.T) {
 	}
 }
 
+func mixedProtectionSections() []dockernel.WorkspaceSection {
+	return []dockernel.WorkspaceSection{
+		{SectionID: "blk_001", Heading: "决策", Level: 1, Content: "待撰写"},
+		{SectionID: "audit_anchor", Heading: "归档保护区", Level: 1, Protected: true, Content: "不可修改保护内容"},
+		{SectionID: "child", Heading: "附注", Level: 2, Content: "只读子节"},
+	}
+}
+
 func TestWorkerHTTPDocUsesPoolMaxTokensNotHardcoded8192(t *testing.T) {
 	cfg := config.Default()
 	cfg.Domains.ControlledDocs = []string{"sandbox-doc-1"}
@@ -443,13 +451,19 @@ func TestWorkerHTTPDocUsesPoolMaxTokensNotHardcoded8192(t *testing.T) {
 		docID:    "sandbox-doc-1",
 		title:    "受控副本",
 		revision: 1,
-		sections: []dockernel.WorkspaceSection{
-			{SectionID: "blk_001", Heading: "决策", Level: 1, Protected: false, Content: "待撰写"},
-		},
+		sections: mixedProtectionSections(),
 	}
 	docK := dockernel.New(cfg, prov, nil)
 	httpClient := &stubLLM{
 		fn: func(req llm.CompletionRequest) (llm.CompletionResponse, error) {
+			var input struct{ Document dockernel.WorkspaceSnapshot }
+			if err := json.Unmarshal([]byte(req.UserPrompt), &input); err != nil {
+				t.Fatal(err)
+			}
+			secs := input.Document.Sections
+			if len(secs) != 3 || secs[0].Protected || !secs[1].Protected || !secs[2].Protected {
+				t.Fatalf("unexpected HTTP protection: %+v", secs)
+			}
 			if req.MaxTokens != 16384 {
 				t.Fatalf("expected pool MaxTokens=16384, got %d", req.MaxTokens)
 			}
@@ -494,10 +508,7 @@ func TestWorkerDocAgentMultiTurnSandboxAndRecovery(t *testing.T) {
 		docID:    "sandbox-doc-2",
 		title:    "受控副本",
 		revision: 1,
-		sections: []dockernel.WorkspaceSection{
-			{SectionID: "blk_001", Heading: "决策", Level: 1, Protected: false, Content: "待撰写"},
-			{SectionID: "audit_anchor", Heading: "归档保护区", Level: 1, Protected: true, Content: "不可修改保护内容"},
-		},
+		sections: mixedProtectionSections(),
 	}
 	docK := dockernel.New(cfg, prov, nil)
 	repoK := repokernel.New(cfg, nil)
@@ -510,24 +521,38 @@ func TestWorkerDocAgentMultiTurnSandboxAndRecovery(t *testing.T) {
 					t.Fatalf("expected doc agent MaxTurns=%d, got %d", defaultDocMaxTurns, req.Agent.MaxTurns)
 				}
 				// Verify protected section and fixtures are passed as read-only ExtraMounts.
-				var foundProt, foundFix bool
+				if !strings.Contains(req.SystemPrompt, `Editable section files (MUST ALL be substantively written): ["sections/blk_001.md"]`) {
+					t.Fatal("expected only the editable root in the required file list")
+				}
+				var foundProt, foundChild, foundFix bool
 				var workDir string
 				for _, m := range req.Agent.ExtraMounts {
 					if m.Target == "/work/sections/audit_anchor.md" && !m.Writable {
 						foundProt = true
 						workDir = filepath.Dir(filepath.Dir(m.Source))
 					}
+					if m.Target == "/work/sections/child.md" && !m.Writable {
+						foundChild = true
+					}
 					if m.Target == "/work/fixtures" && !m.Writable {
 						foundFix = true
 					}
 				}
-				if !foundProt || !foundFix || workDir == "" {
+				if !foundProt || !foundChild || !foundFix || workDir == "" {
 					t.Fatalf("missing protected/fixtures ro mounts: %+v", req.Agent.ExtraMounts)
 				}
 				newSec := "# 核心结论与待决策项\n\n结论：净压缩 91.6%，建议立项推进下一步。\n\n" +
 					`<svg viewBox="0 0 600 200"><text>A</text></svg>` + "\n" +
 					`<svg viewBox="0 0 600 200"><text>B</text></svg>`
 				_ = os.WriteFile(filepath.Join(workDir, "sections", "blk_001.md"), []byte(newSec), 0o600)
+				check, err := dockernel.CheckWorkspaceDir(workDir, 0)
+				if err != nil || !check.Passed || len(check.UnchangedSections) != 0 {
+					t.Fatalf("doc-check: %+v err=%v", check, err)
+				}
+				// Simulate a runner bypassing the mount. Harvest must still exclude the child.
+				if err := os.WriteFile(filepath.Join(workDir, "sections", "child.md"), []byte("tampered"), 0600); err != nil {
+					t.Fatal(err)
+				}
 				// Simulate error_max_turns with empty final result but rich AgentNotes!
 				return llm.CompletionResponse{
 					FinishReason: "error_max_turns",
@@ -556,6 +581,9 @@ func TestWorkerDocAgentMultiTurnSandboxAndRecovery(t *testing.T) {
 	dg := ver["doc_gate"].(map[string]any)
 	if dg["passed"] != true || dg["revision"] != "2" || dg["card_count"] != 2 || ver["synthesized"] != true {
 		t.Fatalf("unexpected doc agent verification: %+v", ver)
+	}
+	if prov.sections[2].Content != "只读子节" || prov.sections[2].Protected || prov.revision != 2 {
+		t.Fatal("inherited child or original outline changed")
 	}
 	if len(agentClient.reqs) != 2 {
 		t.Fatalf("expected 1 agent run + 1 synthesis HTTP call, got %d", len(agentClient.reqs))

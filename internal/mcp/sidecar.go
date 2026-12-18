@@ -41,6 +41,8 @@ type SidecarWorkerRequest struct {
 // SidecarWorkerResult is the redacted structured payload returned by an L2 worker.
 type SidecarWorkerResult struct {
 	Payload map[string]any
+	// Set only by the host commit path, never inferred from model output.
+	DocReconcileRequired bool `json:"-"`
 }
 
 // SidecarWorker executes isolated L2 worker sessions behind the 2-tool Sidecar surface.
@@ -420,6 +422,9 @@ func (s *Server) buildSidecarTools() []toolDef {
 				if s.sidecarGate != nil {
 					if v := s.sidecarGate.InspectJSON(out); !v.Passed {
 						s.breaker.record(true)
+						if in.Mode == "doc" && res.DocReconcileRequired {
+							return nil, errors.New("DOC_RECONCILIATION_REQUIRED_DO_NOT_REPLAY")
+						}
 						return nil, errors.New(redaction.CodeBlocked)
 					}
 				}
