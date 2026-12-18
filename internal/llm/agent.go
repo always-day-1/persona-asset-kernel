@@ -38,12 +38,14 @@ const (
 	// AgentCLITarget is the canonical virtual mount target of the agent CLI
 	// executable shared between llm.callAgent and platform sandbox launchers.
 	AgentCLITarget = "/opt/claude/claude"
-	agentWorkDir   = "/work"
-	agentHome      = "/home/agent"
-	agentRunDir    = "/run/agent"
-	agentKernel    = "/opt/kernel/persona-asset-kernel"
-	agentSettings  = "/etc/agent/settings.json"
-	agentListen    = "127.0.0.1:17080"
+	// AgentSettingsTarget is the canonical virtual mount target of the read-only
+	// agent settings JSON file shared between llm.callAgent and platform sandbox launchers.
+	AgentSettingsTarget = "/etc/agent/settings.json"
+	agentWorkDir        = "/work"
+	agentHome           = "/home/agent"
+	agentRunDir         = "/run/agent"
+	agentKernel         = "/opt/kernel/persona-asset-kernel"
+	agentListen         = "127.0.0.1:17080"
 	// Streaming output carries every turn, not just a final result, so the
 	// stdout cap is sized for a full session rather than one JSON object.
 	agentMaxStdout = 64 << 20
@@ -1288,7 +1290,7 @@ func agentArgs(pool config.LLMPoolConfig, readOnly bool, maxTurns int, hostLoopb
 		"--allowedTools", allowedTools,
 		"--disallowedTools", disallowedTools)
 	if pool.AgentSettings != "" {
-		args = append(args, "--settings", agentSettings)
+		args = append(args, "--settings", AgentSettingsTarget)
 	}
 	return args
 }
@@ -1447,7 +1449,7 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 		mounts = append(mounts, AgentMount{Source: darwinTmp, Target: "/tmp", Writable: true})
 	}
 	if pool.AgentSettings != "" {
-		mounts = append(mounts, AgentMount{Source: pool.AgentSettings, Target: agentSettings})
+		mounts = append(mounts, AgentMount{Source: pool.AgentSettings, Target: AgentSettingsTarget})
 	}
 	if len(req.Agent.ExtraMounts) > 0 {
 		mounts = append(mounts, req.Agent.ExtraMounts...)

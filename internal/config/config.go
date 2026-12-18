@@ -447,6 +447,11 @@ type GatesConfig struct {
 	RustupHome     string `json:"rustup_home,omitempty"`
 	PythonHome     string `json:"python_home,omitempty"`
 	PytestPackages string `json:"pytest_packages,omitempty"`
+	// PythonVenv names a host offline Python virtualenv directory holding
+	// bin/python3 (and optional pyvenv.cfg). Writable L2 sandboxes mount it
+	// read-only (plus any non-/usr base interpreter prefix) with offline pip
+	// and user-site isolation environment variables set.
+	PythonVenv string `json:"python_venv,omitempty"`
 	// BrowserBinary is an optional host headless browser executable whose parent
 	// directory is mounted read-only at /browser (with CHROME set) inside L2 sandboxes.
 	BrowserBinary string `json:"browser_binary,omitempty"`
@@ -549,7 +554,7 @@ var DeprecatedFields = []DeprecatedConfigField{
 	{"gates.allowed_commands", "unused; L2 agents run under the sandbox with their own Bash permissions and are not constrained by this list"},
 	{"gates.presets", "unused; the old Recipe/preset execution layer was removed"},
 	{"gates.preset_dirs", "unused together with gates.presets"},
-	{"gates.python_home", "unused; Python toolchains are resolved inside the sandbox"},
+	{"gates.python_home", "unused; use gates.python_venv to mount a read-only offline Python virtualenv into writable sandboxes"},
 	{"gates.pytest_packages", "unused; test commands are produced by the worker and deterministic receipts"},
 }
 
@@ -678,7 +683,7 @@ func (c *Config) NormalizeAndValidate() error {
 	if c.Gates.BrowserBinary != "" {
 		c.Gates.BrowserBinary = filepath.Clean(expandHome(strings.TrimSpace(c.Gates.BrowserBinary)))
 	}
-	for _, dir := range []*string{&c.Gates.CargoHome, &c.Gates.RustToolchain, &c.Gates.RustupHome} {
+	for _, dir := range []*string{&c.Gates.CargoHome, &c.Gates.RustToolchain, &c.Gates.RustupHome, &c.Gates.PythonVenv} {
 		if strings.TrimSpace(*dir) != "" {
 			*dir = filepath.Clean(expandHome(strings.TrimSpace(*dir)))
 		}
