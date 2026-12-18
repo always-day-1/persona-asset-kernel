@@ -277,6 +277,23 @@ gates:
   # rustup_home: "~/.rustup"
   # rust_toolchain: "/opt/rust/toolchains/stable-x86_64-unknown-linux-gnu"
   # cargo_home: "~/.cargo"
+  # Optional read-only offline Python virtualenv for writable L2 sandboxes (code and doc).
+  # python_venv names a virtualenv directory holding bin/python3 (and optional pyvenv.cfg).
+  # Linux bwrap mounts it read-only at /opt/python/venv (falling back to
+  # /runtime/python-venv if /opt/python/venv collides with base prefix or mounts,
+  # plus any non-/usr base interpreter prefix read-only) and masks any
+  # pip.conf/.pypirc/.netrc with /dev/null; macOS Seatbelt grants read-only
+  # access to the canonical virtualenv and base prefix while explicitly denying
+  # writes and sensitive pip/credential files. Both prepend venv/bin to PATH, set
+  # VIRTUAL_ENV, PYTHONNOUSERSITE=1, PYTHONDONTWRITEBYTECODE=1, PIP_NO_INDEX=1,
+  # PIP_DISABLE_PIP_VERSION_CHECK=1, PIP_CONFIG_FILE=/dev/null, and PIP_NO_CACHE_DIR=1,
+  # and fail closed on launch if the virtualenv or base prefix fails revalidation.
+  # Because Linux remounts the virtualenv at a fixed sandbox path, prefer invoking
+  # console scripts as `python3 -m <module>` (e.g. `python3 -m pytest`) rather than
+  # relying on host-path shebangs inside venv/bin/. For `--copies` virtualenvs backed
+  # by a custom non-/usr Python, create the venv from the canonical `<prefix>/bin/python3`
+  # path so `pyvenv.cfg` `home` remains resolvable inside the Linux sandbox.
+  # python_venv: "/opt/venvs/project-offline"
   # Optional extra read-only runtime mounts (sandbox_target: host_source).
   # extra_ro_mounts:
   #   "/etc/fonts": "/etc/fonts"
@@ -293,7 +310,8 @@ gates:
   # pytest_packages fields are removed from the template: they only fed the
   # old Recipe layer and never constrained the L2 agent. Old configs still
   # parse for one compatibility release but emit a deprecation warning and
-  # the fields are ignored.
+  # the fields are ignored. Use gates.python_venv for read-only offline Python
+  # virtualenvs.
   byproduct_globs:
     - "__pycache__"
     - "*.pyc"
