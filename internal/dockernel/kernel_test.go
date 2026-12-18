@@ -34,7 +34,7 @@ func (m *mockDocProvider) Patch(ctx context.Context, req PatchRequest) (PatchRes
 	m.patched = append(m.patched, req)
 	m.sections[req.SectionID] = req.Content
 	m.meta.Revision = "rev-2"
-	return PatchResult{DocID: req.DocID, SectionID: req.SectionID, Revision: "rev-2", Applied: true, URL: m.meta.URL}, nil
+	return PatchResult{DocID: req.DocID, SectionID: req.SectionID, Revision: "rev-2", Applied: true, OperationID: req.OperationID, URL: m.meta.URL}, nil
 }
 func (m *mockDocProvider) ReadSection(ctx context.Context, docID, sectionID string) (string, error) {
 	v, ok := m.sections[sectionID]
