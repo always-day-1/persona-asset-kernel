@@ -3,10 +3,13 @@ package config
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 )
@@ -16,10 +19,16 @@ func trustedOwner(info os.FileInfo) bool {
 	return ok && (stat.Uid == 0 || stat.Uid == uint32(os.Geteuid())) && info.Mode().Perm()&0o022 == 0
 }
 
-// isTrustedDarwinPackageDir allows Homebrew's 0775 admin/wheel install
+// IsTrustedDarwinPackageDir allows Homebrew's 0775 admin/wheel install
 // subtrees under /opt/homebrew and /usr/local while explicitly excluding
 // mutable runtime state/config directories such as etc, var, and tmp.
-func isTrustedDarwinPackageDir(dir string, info os.FileInfo) bool {
+func IsTrustedDarwinPackageDir(dir string, info os.FileInfo) bool {
+	return IsTrustedDarwinPackageDirForUID(dir, info, uint32(os.Geteuid()))
+}
+
+// IsTrustedDarwinPackageDirForUID is like IsTrustedDarwinPackageDir for an
+// explicit effective UID (shared by config and repokernel).
+func IsTrustedDarwinPackageDirForUID(dir string, info os.FileInfo, uid uint32) bool {
 	if runtime.GOOS != "darwin" {
 		return false
 	}
@@ -27,7 +36,7 @@ func isTrustedDarwinPackageDir(dir string, info os.FileInfo) bool {
 	if !ok || info.Mode().Perm()&0o002 != 0 {
 		return false
 	}
-	if stat.Uid != 0 && stat.Uid != uint32(os.Geteuid()) {
+	if stat.Uid != 0 && stat.Uid != uid {
 		return false
 	}
 	if stat.Gid != 0 && stat.Gid != 80 {
@@ -48,7 +57,47 @@ func isTrustedDarwinPackageDir(dir string, info os.FileInfo) bool {
 		}
 		return false
 	}
+	// Python.org macOS framework installer installs 0775 root:admin directories
+	// under /Library/Frameworks/Python.framework/Versions/3.*.
+	const pyFramework = "/library/frameworks/python.framework"
+	if lower == pyFramework || lower == pyFramework+"/versions" {
+		return true
+	}
+	if strings.HasPrefix(lower, pyFramework+"/versions/") {
+		rest := strings.TrimPrefix(lower, pyFramework+"/versions/")
+		ver, afterVer, hasAfter := strings.Cut(rest, "/")
+		if !isPython3VersionSegment(ver) {
+			return false
+		}
+		if !hasAfter {
+			return true
+		}
+		sub, _, _ := strings.Cut(afterVer, "/")
+		switch sub {
+		case "bin", "lib", "include", "share", "resources":
+			return true
+		}
+		return false
+	}
 	return false
+}
+
+func isTrustedDarwinPackageDir(dir string, info os.FileInfo) bool {
+	return IsTrustedDarwinPackageDir(dir, info)
+}
+
+var sensitiveHomeSubpaths = []string{
+	".ssh", ".aws", ".gnupg", ".kube", ".persona", ".docker",
+	".claude", ".codex", ".netrc", ".pypirc", ".git-credentials",
+	".pip", ".config/pip", ".cache/pip", ".config/persona-asset-kernel",
+	"Library/Keychains", "Library/Application Support/pip", "Library/Caches/pip",
+}
+
+// SensitiveHomeSubpaths lists host HOME-relative credential, secret, and
+// package-manager config/cache subpaths that must never be mounted or exposed
+// to L2 sandboxes (single source of truth shared with Darwin Seatbelt).
+func SensitiveHomeSubpaths() []string {
+	return slices.Clone(sensitiveHomeSubpaths)
 }
 
 func trustedToolDir(dir string) bool {
@@ -113,6 +162,22 @@ func (gates GatesConfig) ConfiguredTool(name string, roots []string) (string, er
 	return real, nil
 }
 
+func trustedFileInDir(dir string, info os.FileInfo) bool {
+	if trustedOwner(info) {
+		return true
+	}
+	return isTrustedDarwinPackageDir(dir, info)
+}
+
+func overlapsAnyRoot(candidate string, roots []string) bool {
+	for _, root := range roots {
+		if overlap, err := pathsOverlapCheck(candidate, root); err != nil || overlap {
+			return true
+		}
+	}
+	return false
+}
+
 func TrustedRuntimeDir(dir string, roots []string) (string, error) {
 	denied := errors.New("gates: invalid or untrusted runtime directory")
 	if !toolPath.MatchString(dir) || filepath.Clean(dir) != dir || !trustedToolDir(dir) {
@@ -122,18 +187,8 @@ func TrustedRuntimeDir(dir string, roots []string) (string, error) {
 	if err != nil || real == "/" || !trustedToolDir(real) {
 		return "", denied
 	}
-	for _, root := range roots {
-		resolved, err := canonicalPath(root)
-		if err != nil {
-			resolved = root
-		}
-		for _, workspace := range []string{root, resolved} {
-			for _, candidate := range []string{dir, real} {
-				if strings.HasPrefix(candidate+"/", workspace+"/") || strings.HasPrefix(workspace+"/", candidate+"/") {
-					return "", denied
-				}
-			}
-		}
+	if overlapsAnyRoot(dir, roots) || overlapsAnyRoot(real, roots) {
+		return "", denied
 	}
 	return real, nil
 }
@@ -162,6 +217,11 @@ func (gates GatesConfig) ValidateRuntimes(roots []string) error {
 	}
 	if gates.RustToolchain != "" || gates.RustupHome != "" || gates.CargoHome != "" {
 		if _, _, err := gates.RustRuntime(roots); err != nil {
+			return err
+		}
+	}
+	if gates.PythonVenv != "" {
+		if _, err := gates.PythonRuntime(roots); err != nil {
 			return err
 		}
 	}
@@ -241,30 +301,768 @@ func rustupDefaultToolchain(settings string) (string, error) {
 	return "", denied
 }
 
-// isSensitiveHostPath blocks mounting sensitive user/system credential locations.
+// PythonRuntimeInfo holds the validated canonical paths for an offline Python
+// virtualenv runtime: VenvDir is the virtualenv root, BasePrefix is any
+// required non-system base interpreter prefix outside VenvDir, and RealPython
+// is the canonical regular executable target of bin/python3.
+type PythonRuntimeInfo struct {
+	VenvDir    string
+	BasePrefix string
+	RealPython string
+}
+
+type pyvenvCfgInfo struct {
+	Home         string
+	HasHome      bool
+	MinorVersion string
+}
+
+func extractPython3Minor(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	parts := strings.Split(trimmed, ".")
+	if len(parts) < 2 || parts[0] != "3" || len(parts[1]) == 0 || len(parts[1]) > 3 {
+		return ""
+	}
+	for i := 0; i < len(parts[1]); i++ {
+		if parts[1][i] < '0' || parts[1][i] > '9' {
+			return ""
+		}
+	}
+	return "3." + parts[1]
+}
+
+func isPython3MinorBinaryName(name string) bool {
+	if !strings.HasPrefix(name, "python3.") {
+		return false
+	}
+	return extractPython3Minor(strings.TrimPrefix(name, "python")) != ""
+}
+
+// parsePyvenvCfg extracts `home = <dir>` and optional Python 3 minor version
+// (`version` / `version_info`) from a validated regular pyvenv.cfg file
+// (<= 64 KiB), opening with O_NOFOLLOW and cross-checking inode identity.
+// It rejects empty or duplicate home keys.
+func parsePyvenvCfg(cfgPath string, expected os.FileInfo) (pyvenvCfgInfo, error) {
+	f, err := os.OpenFile(cfgPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return pyvenvCfgInfo{}, errors.New("gates.python_venv: unreadable pyvenv.cfg")
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() > 64<<10 || (expected != nil && !os.SameFile(fi, expected)) {
+		return pyvenvCfgInfo{}, errors.New("gates.python_venv: invalid or untrusted pyvenv.cfg")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, (64<<10)+1))
+	if err != nil || len(data) > 64<<10 {
+		return pyvenvCfgInfo{}, errors.New("gates.python_venv: unreadable pyvenv.cfg")
+	}
+	var info pyvenvCfgInfo
+	var versionInfoMinor string
+	for _, rawLine := range strings.Split(string(data), "\n") {
+		line := strings.TrimSuffix(rawLine, "\r")
+		key, val, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		switch strings.TrimSpace(key) {
+		case "home":
+			trimmed := strings.TrimSpace(val)
+			if trimmed == "" {
+				return pyvenvCfgInfo{}, errors.New("gates.python_venv: empty home in pyvenv.cfg")
+			}
+			if info.HasHome {
+				return pyvenvCfgInfo{}, errors.New("gates.python_venv: duplicate home in pyvenv.cfg")
+			}
+			info.Home = trimmed
+			info.HasHome = true
+		case "version":
+			if info.MinorVersion == "" {
+				info.MinorVersion = extractPython3Minor(val)
+			}
+		case "version_info":
+			if versionInfoMinor == "" {
+				versionInfoMinor = extractPython3Minor(val)
+			}
+		}
+	}
+	if info.MinorVersion == "" {
+		info.MinorVersion = versionInfoMinor
+	}
+	return info, nil
+}
+
+func sameResolvedPath(a, b string) bool {
+	if pathEqualOS(a, b) {
+		return true
+	}
+	ia, errA := os.Stat(a)
+	ib, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(ia, ib)
+}
+
+// resolvePyvenvHomeBasePrefix validates pyvenv.cfg's `home = <dir>` via
+// component-by-component traversal and derives any required non-system base
+// interpreter prefix (supporting both direct `<prefix>/bin` installs and
+// shim/symlink directories such as CommandLineTools/usr/bin, ~/.local/bin, or
+// /opt/homebrew/opt/python-3.X/bin).
+func resolvePyvenvHomeBasePrefix(rawHome, minorVersion, venvDir, realPy string, pyInVenv bool, roots []string) (string, error) {
+	if rawHome == "" || !filepath.IsAbs(rawHome) || strings.ContainsAny(rawHome, "\x00\r\n") ||
+		isSensitiveHostPath(rawHome) || overlapsAnyRoot(rawHome, roots) {
+		return "", errors.New("gates.python_venv: invalid or untrusted pyvenv.cfg home")
+	}
+	realHome, err := resolveTrustedPathComponentByComponent(rawHome, roots)
+	if err != nil {
+		return "", fmt.Errorf("gates.python_venv: pyvenv.cfg home: %w", err)
+	}
+	if isSensitiveHostPath(realHome) || overlapsAnyRoot(realHome, roots) {
+		return "", errors.New("gates.python_venv: untrusted pyvenv.cfg home")
+	}
+	homeInfo, err := os.Lstat(realHome)
+	if err != nil || !homeInfo.IsDir() || !trustedToolDir(realHome) {
+		return "", errors.New("gates.python_venv: pyvenv.cfg home is not a trusted directory")
+	}
+	if pathHasPrefixOS(realHome, venvDir) || isSystemMountedPythonDir(realHome) {
+		return "", nil
+	}
+	if prefix, perr := pythonBasePrefixFromBinDir(realHome, venvDir, roots); perr == nil {
+		return prefix, nil
+	}
+	// Support trusted shim/symlink bin directories (e.g., ~/.local/bin,
+	// /opt/homebrew/bin, versioned Homebrew opt bin dirs, CommandLineTools/usr/bin)
+	// whose python3 or python3.<minor> executable resolves to a trusted system
+	// or custom base Python prefix.
+	var candidates []string
+	appendCandidate := func(name string) {
+		if name == "" || slices.Contains(candidates, name) {
+			return
+		}
+		candidates = append(candidates, name)
+	}
+	if !pyInVenv {
+		base := filepath.Base(realPy)
+		if strings.HasPrefix(base, "python3") && base != "python3" {
+			appendCandidate(base)
+		}
+	}
+	if minorVersion != "" {
+		appendCandidate("python" + minorVersion)
+	} else if pyInVenv {
+		if entries, derr := os.ReadDir(filepath.Join(venvDir, "bin")); derr == nil {
+			for _, entry := range entries {
+				if isPython3MinorBinaryName(entry.Name()) {
+					appendCandidate(entry.Name())
+				}
+			}
+		}
+	}
+	appendCandidate("python3")
+	for _, name := range candidates {
+		candPath := filepath.Join(realHome, name)
+		homePy, rerr := resolveTrustedPathComponentByComponent(candPath, roots)
+		if rerr != nil {
+			continue
+		}
+		if isSensitiveHostPath(homePy) || overlapsAnyRoot(homePy, roots) {
+			return "", errors.New("gates.python_venv: pyvenv.cfg home interpreter is untrusted")
+		}
+		homePyDir := filepath.Dir(homePy)
+		if !trustedToolDir(homePyDir) || isSensitiveHostPath(homePyDir) || overlapsAnyRoot(homePyDir, roots) {
+			return "", errors.New("gates.python_venv: pyvenv.cfg home interpreter resides in untrusted directory")
+		}
+		info, lerr := os.Lstat(homePy)
+		if lerr != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 || !trustedFileInDir(homePyDir, info) {
+			continue
+		}
+		if pathHasPrefixOS(homePy, venvDir) || isSystemMountedPython(homePy) {
+			return "", nil
+		}
+		return pythonBasePrefix(homePy, venvDir, roots)
+	}
+	return "", errors.New("gates.python_venv: cannot establish trusted base interpreter prefix from pyvenv.cfg home")
+}
+
+// PythonRuntime resolves the trusted read-only Python virtualenv directory,
+// any required base interpreter prefix (when the resolved interpreter binary or
+// pyvenv.cfg home lives outside system mounts and the virtualenv itself), and
+// the canonical interpreter executable path. All fields are empty when
+// python_venv is unset.
+func (gates GatesConfig) PythonRuntime(roots []string) (PythonRuntimeInfo, error) {
+	if gates.PythonVenv == "" {
+		return PythonRuntimeInfo{}, nil
+	}
+	if !toolPath.MatchString(gates.PythonVenv) || filepath.Clean(gates.PythonVenv) != gates.PythonVenv ||
+		!filepath.IsAbs(gates.PythonVenv) || isSensitiveHostPath(gates.PythonVenv) ||
+		isBroadRuntimeRoot(gates.PythonVenv) || overlapsAnyRoot(gates.PythonVenv, roots) {
+		return PythonRuntimeInfo{}, errors.New("gates.python_venv: invalid or untrusted virtualenv directory")
+	}
+	resolvedVenv, err := resolveTrustedPathComponentByComponent(gates.PythonVenv, roots)
+	if err != nil {
+		return PythonRuntimeInfo{}, fmt.Errorf("gates.python_venv: %w", err)
+	}
+	venvDir, err := TrustedRuntimeDir(gates.PythonVenv, roots)
+	if err != nil || venvDir != resolvedVenv || isSensitiveHostPath(venvDir) || isBroadRuntimeRoot(venvDir) || overlapsAnyRoot(venvDir, roots) {
+		return PythonRuntimeInfo{}, errors.New("gates.python_venv: invalid or untrusted virtualenv directory")
+	}
+	binDir := filepath.Join(venvDir, "bin")
+	binLstat, err := os.Lstat(binDir)
+	if err != nil || !binLstat.IsDir() || !trustedToolDir(binDir) || isSensitiveHostPath(binDir) || overlapsAnyRoot(binDir, roots) {
+		return PythonRuntimeInfo{}, errors.New("gates.python_venv: missing or untrusted bin directory")
+	}
+	cfgPath := filepath.Join(venvDir, "pyvenv.cfg")
+	var cfgInfoParsed pyvenvCfgInfo
+	if cfgInfo, cfgErr := os.Lstat(cfgPath); cfgErr == nil {
+		if !cfgInfo.Mode().IsRegular() || cfgInfo.Size() > 64<<10 || !trustedFileInDir(venvDir, cfgInfo) {
+			return PythonRuntimeInfo{}, errors.New("gates.python_venv: invalid or untrusted pyvenv.cfg")
+		}
+		cfgInfoParsed, err = parsePyvenvCfg(cfgPath, cfgInfo)
+		if err != nil {
+			return PythonRuntimeInfo{}, err
+		}
+	} else if !errors.Is(cfgErr, os.ErrNotExist) {
+		return PythonRuntimeInfo{}, errors.New("gates.python_venv: unreadable pyvenv.cfg")
+	}
+
+	pyPath := filepath.Join(binDir, "python3")
+	realPy, err := resolveTrustedPathComponentByComponent(pyPath, roots)
+	if err != nil {
+		return PythonRuntimeInfo{}, fmt.Errorf("gates.python_venv: bin/python3: %w", err)
+	}
+	if isSensitiveHostPath(realPy) || overlapsAnyRoot(realPy, roots) {
+		return PythonRuntimeInfo{}, errors.New("gates.python_venv: cannot resolve trusted bin/python3")
+	}
+	realPyDir := filepath.Dir(realPy)
+	if !trustedToolDir(realPyDir) || isSensitiveHostPath(realPyDir) || overlapsAnyRoot(realPyDir, roots) {
+		return PythonRuntimeInfo{}, errors.New("gates.python_venv: bin/python3 resides in untrusted directory")
+	}
+	pyInfo, err := os.Lstat(realPy)
+	if err != nil || !pyInfo.Mode().IsRegular() || pyInfo.Mode().Perm()&0o111 == 0 || !trustedFileInDir(realPyDir, pyInfo) {
+		return PythonRuntimeInfo{}, errors.New("gates.python_venv: missing trusted executable bin/python3")
+	}
+
+	pyInVenv := pathHasPrefixOS(realPy, venvDir)
+	var homeBasePrefix string
+	if cfgInfoParsed.HasHome {
+		homeBasePrefix, err = resolvePyvenvHomeBasePrefix(cfgInfoParsed.Home, cfgInfoParsed.MinorVersion, venvDir, realPy, pyInVenv, roots)
+		if err != nil {
+			return PythonRuntimeInfo{}, err
+		}
+	}
+
+	var basePrefix string
+	switch {
+	case pyInVenv:
+		// Self-contained or `--copies` virtualenv: use pyvenv.cfg home prefix if non-system.
+		basePrefix = homeBasePrefix
+	case isSystemMountedPython(realPy):
+		if homeBasePrefix != "" {
+			return PythonRuntimeInfo{}, errors.New("gates.python_venv: pyvenv.cfg home disagrees with system bin/python3")
+		}
+		basePrefix = ""
+	default:
+		basePrefix, err = pythonBasePrefix(realPy, venvDir, roots)
+		if err != nil {
+			return PythonRuntimeInfo{}, err
+		}
+		if homeBasePrefix != "" && !sameResolvedPath(basePrefix, homeBasePrefix) {
+			return PythonRuntimeInfo{}, errors.New("gates.python_venv: pyvenv.cfg home disagrees with bin/python3 base interpreter prefix")
+		}
+	}
+	if basePrefix != "" {
+		if overlap, err := pathsOverlapCheck(venvDir, basePrefix); err != nil || overlap {
+			return PythonRuntimeInfo{}, errors.New("gates.python_venv: virtualenv must stay outside base interpreter prefix")
+		}
+	}
+	return PythonRuntimeInfo{
+		VenvDir:    venvDir,
+		BasePrefix: basePrefix,
+		RealPython: realPy,
+	}, nil
+}
+
+func hasDarwinUsrLocalPython3() bool {
+	entries, err := os.ReadDir("/usr/local/lib")
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), "python3") {
+			continue
+		}
+		if info, serr := os.Stat(filepath.Join("/usr/local/lib", entry.Name())); serr == nil && info.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+func isSystemMountedPythonDir(dir string) bool {
+	clean := filepath.Clean(dir)
+	if runtime.GOOS == "darwin" {
+		if pathHasPrefixOS(clean, "/usr/bin") || pathHasPrefixOS(clean, "/bin") {
+			return true
+		}
+		if pathHasPrefixOS(clean, "/usr/local/bin") && hasDarwinUsrLocalPython3() {
+			return true
+		}
+		return false
+	}
+	return clean == "/usr" || strings.HasPrefix(clean, "/usr/") || clean == "/bin" || strings.HasPrefix(clean, "/bin/")
+}
+
+func isSystemMountedPython(realPy string) bool {
+	return isSystemMountedPythonDir(filepath.Dir(realPy))
+}
+
+func splitRawPathComponents(p string) []string {
+	var parts []string
+	for _, seg := range strings.Split(p, string(filepath.Separator)) {
+		if seg == "" || seg == "." {
+			continue
+		}
+		parts = append(parts, seg)
+	}
+	return parts
+}
+
+// insideAnyRoot reports whether existing path candidate equals or lies inside
+// any controlled root (by lexical path, canonical path, or inode identity).
+// Resolution errors fail closed (return true). Unlike overlapsAnyRoot, an
+// ancestor directory above a controlled root (such as /var or /tmp) is NOT
+// considered inside the root.
+func insideAnyRoot(candidate string, roots []string) bool {
+	if len(roots) == 0 {
+		return false
+	}
+	cleanCand := filepath.Clean(candidate)
+	candInfo, candErr := os.Lstat(cleanCand)
+	if candErr != nil {
+		return true
+	}
+	var canonCand string
+	if candInfo.Mode()&os.ModeSymlink == 0 {
+		if got, cerr := canonicalPath(cleanCand); cerr == nil {
+			canonCand = got
+		} else if !errors.Is(cerr, os.ErrPermission) {
+			// On Darwin, traversal-only (0111 / Seatbelt-restricted) ancestors
+			// allow lstat/stat/SameFile but deny open/ReadDir inside canonicalPath;
+			// fall back to case-aware pathHasPrefixOS + SameFile ancestor identity
+			// below while still failing closed on any non-permission resolution error.
+			return true
+		}
+	}
+	for _, root := range roots {
+		cleanRoot := filepath.Clean(root)
+		if pathHasPrefixOS(cleanCand, cleanRoot) {
+			return true
+		}
+		rb, eb, errB := resolveOverlapTarget(cleanRoot)
+		if errB != nil {
+			return true
+		}
+		if pathHasPrefixOS(cleanCand, rb) {
+			return true
+		}
+		if rootLstat, rerr := os.Lstat(cleanRoot); rerr == nil && os.SameFile(candInfo, rootLstat) {
+			return true
+		}
+		if candInfo.Mode()&os.ModeSymlink == 0 {
+			checkPath := cleanCand
+			if canonCand != "" {
+				checkPath = canonCand
+				if pathHasPrefixOS(canonCand, rb) {
+					return true
+				}
+			}
+			if eb == rb {
+				same, serr := sameOrAncestorIdentity(checkPath, eb)
+				if serr != nil || same {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// resolveTrustedPathComponentByComponent resolves an absolute path using true
+// POSIX component-by-component traversal (os.Lstat at every component and
+// symlink hop, splicing symlink targets before remaining components including
+// ".."), enforcing owner/permission trust, sensitive-credential exclusions, and
+// controlled-root isolation at every hop, then cross-checking the final object
+// against canonicalPath (F_GETPATH on Darwin) and os.SameFile.
+func resolveTrustedPathComponentByComponent(startPath string, roots []string) (string, error) {
+	if startPath == "" || !filepath.IsAbs(startPath) || strings.ContainsAny(startPath, "\x00\r\n") || startPath == "/" {
+		return "", errors.New("invalid path")
+	}
+	const maxSymlinkHops = 40
+	euid := uint32(os.Geteuid())
+	resolved := "/"
+	pending := splitRawPathComponents(startPath)
+	hops := 0
+
+	for len(pending) > 0 {
+		comp := pending[0]
+		pending = pending[1:]
+		if comp == "" || comp == "." {
+			continue
+		}
+		if comp == ".." {
+			resolved = filepath.Dir(resolved)
+			if resolved != "/" {
+				if isSensitiveCredentialPath(resolved) || insideAnyRoot(resolved, roots) {
+					return "", errors.New("traverses sensitive or controlled path")
+				}
+			}
+			continue
+		}
+		next := filepath.Join(resolved, comp)
+		if isSensitiveCredentialPath(next) {
+			return "", errors.New("traverses sensitive path")
+		}
+		info, err := os.Lstat(next)
+		if err != nil {
+			return "", errors.New("missing or unreadable path component")
+		}
+		if insideAnyRoot(next, roots) {
+			return "", errors.New("traverses controlled workspace")
+		}
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || (stat.Uid != 0 && stat.Uid != euid) {
+			return "", errors.New("untrusted path owner")
+		}
+
+		if info.Mode()&os.ModeSymlink != 0 {
+			hops++
+			if hops > maxSymlinkHops {
+				return "", errors.New("symlink chain too deep or cyclic")
+			}
+			if resolved != "/" && !trustedToolDir(resolved) {
+				return "", errors.New("symlink inside untrusted directory")
+			}
+			target, rerr := os.Readlink(next)
+			if rerr != nil || target == "" || strings.ContainsAny(target, "\x00\r\n") {
+				return "", errors.New("unreadable symlink")
+			}
+			targetComps := splitRawPathComponents(target)
+			if filepath.IsAbs(target) {
+				resolved = "/"
+			}
+			// Splice target components BEFORE remaining pending components so
+			// "symlink/.." follows true POSIX semantics instead of lexical clean.
+			combined := make([]string, 0, len(targetComps)+len(pending))
+			combined = append(combined, targetComps...)
+			combined = append(combined, pending...)
+			pending = combined
+			continue
+		}
+
+		if info.IsDir() {
+			if len(pending) > 0 {
+				if info.Mode().Perm()&0o022 != 0 && info.Mode()&os.ModeSticky == 0 && !isTrustedDarwinPackageDir(next, info) {
+					return "", errors.New("traverses group- or world-writable directory")
+				}
+			} else {
+				if !trustedOwner(info) && !isTrustedDarwinPackageDir(next, info) {
+					return "", errors.New("untrusted target directory permissions")
+				}
+			}
+			resolved = next
+			continue
+		}
+
+		if len(pending) > 0 {
+			return "", errors.New("non-directory intermediate component")
+		}
+		resolved = next
+	}
+
+	if resolved == "/" || isSensitiveHostPath(resolved) || insideAnyRoot(resolved, roots) {
+		return "", errors.New("resolved target is sensitive or controlled")
+	}
+	canon, err := canonicalPath(resolved)
+	if err != nil || canon == "/" || isSensitiveHostPath(canon) || insideAnyRoot(canon, roots) {
+		return "", errors.New("cannot establish canonical path identity")
+	}
+	resolvedInfo, err1 := os.Lstat(resolved)
+	canonInfo, err2 := os.Lstat(canon)
+	if err1 != nil || err2 != nil || !os.SameFile(resolvedInfo, canonInfo) {
+		return "", errors.New("canonical path identity mismatch")
+	}
+	if resolvedInfo.IsDir() {
+		if !trustedOwner(resolvedInfo) && !isTrustedDarwinPackageDir(canon, resolvedInfo) {
+			return "", errors.New("untrusted target directory permissions")
+		}
+	}
+	return canon, nil
+}
+
+// hasPythonStdlibLayout reports whether dir exhibits a standard Python 3
+// interpreter installation prefix (lib/python3*, lib64/python3*, or a macOS
+// framework Versions/3.* prefix with lib/).
+func hasPythonStdlibLayout(dir string) bool {
+	for _, libName := range []string{"lib", "lib64"} {
+		entries, err := os.ReadDir(filepath.Join(dir, libName))
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if !strings.HasPrefix(entry.Name(), "python3") {
+				continue
+			}
+			if info, serr := os.Stat(filepath.Join(dir, libName, entry.Name())); serr == nil && info.IsDir() {
+				return true
+			}
+		}
+	}
+	if filepath.Base(filepath.Dir(dir)) == "Versions" && isPython3VersionSegment(filepath.Base(dir)) {
+		if info, err := os.Stat(filepath.Join(dir, "lib")); err == nil && info.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+func isPython3VersionSegment(ver string) bool {
+	if !strings.HasPrefix(ver, "3.") || len(ver) <= 2 {
+		return false
+	}
+	return ver[2] >= '0' && ver[2] <= '9'
+}
+
+// isPythonFrameworkAppBundleBinDir reports whether binDir is the MacOS binary
+// directory inside a macOS Python.framework (or Python3.framework) Versions/3.*
+// Resources/Python.app/Contents/MacOS bundle (4 hops below Versions/3.*).
+func isPythonFrameworkAppBundleBinDir(binDir string) bool {
+	clean := filepath.ToSlash(filepath.Clean(binDir))
+	match := clean
+	if runtime.GOOS == "darwin" {
+		match = strings.ToLower(clean)
+	}
+	const suffix = "/resources/python.app/contents/macos"
+	if runtime.GOOS == "darwin" {
+		if !strings.HasSuffix(match, suffix) {
+			return false
+		}
+		prefix := strings.TrimSuffix(match, suffix)
+		ver := path.Base(prefix)
+		parent := path.Dir(prefix)
+		if path.Base(parent) != "versions" || !isPython3VersionSegment(ver) {
+			return false
+		}
+		fw := path.Base(path.Dir(parent))
+		return fw == "python.framework" || fw == "python3.framework"
+	}
+	const exactSuffix = "/Resources/Python.app/Contents/MacOS"
+	if !strings.HasSuffix(clean, exactSuffix) {
+		return false
+	}
+	prefix := strings.TrimSuffix(clean, exactSuffix)
+	ver := path.Base(prefix)
+	parent := path.Dir(prefix)
+	if path.Base(parent) != "Versions" || !isPython3VersionSegment(ver) {
+		return false
+	}
+	fw := path.Base(path.Dir(parent))
+	return fw == "Python.framework" || fw == "Python3.framework"
+}
+
+// pythonBasePrefix finds a narrowly scoped trusted read-only prefix directory
+// for a resolved Python interpreter outside system mounts and venvDir (such as
+// /opt/python/3.12 or a macOS framework Versions/3.x directory). It checks at
+// most 2 parent hops above binDir (or 4 hops strictly inside a macOS
+// Python.framework/Versions/3.*/Resources/Python.app/Contents/MacOS bundle)
+// and requires a recognized Python 3 stdlib layout; it never climbs into broad
+// host roots and fails explicitly if venvDir overlaps the base interpreter prefix.
+func pythonBasePrefix(realPy, venvDir string, roots []string) (string, error) {
+	return pythonBasePrefixFromBinDir(filepath.Dir(realPy), venvDir, roots)
+}
+
+func pythonBasePrefixFromBinDir(binDir, venvDir string, roots []string) (string, error) {
+	denied := errors.New("gates.python_venv: cannot establish trusted base interpreter prefix")
+	maxHops := 2
+	if isPythonFrameworkAppBundleBinDir(binDir) {
+		maxHops = 4
+	}
+	cur := binDir
+	for hop := 1; hop <= maxHops; hop++ {
+		parent := filepath.Dir(cur)
+		if parent == cur || parent == "/" {
+			break
+		}
+		cur = parent
+		if isBroadRuntimeRoot(cur) {
+			break
+		}
+		if !hasPythonStdlibLayout(cur) {
+			continue
+		}
+		if overlap, err := pathsOverlapCheck(venvDir, cur); err != nil || overlap {
+			return "", errors.New("gates.python_venv: virtualenv must stay outside base interpreter prefix")
+		}
+		if isSensitiveHostPath(cur) || overlapsAnyRoot(cur, roots) {
+			return "", denied
+		}
+		resolved, err := resolveTrustedPathComponentByComponent(cur, roots)
+		if err != nil {
+			return "", denied
+		}
+		real, err := TrustedRuntimeDir(resolved, roots)
+		if err != nil || real != resolved || isBroadRuntimeRoot(real) || isSensitiveHostPath(real) || overlapsAnyRoot(real, roots) {
+			return "", denied
+		}
+		if overlap, err := pathsOverlapCheck(venvDir, real); err != nil || overlap {
+			return "", errors.New("gates.python_venv: virtualenv must stay outside base interpreter prefix")
+		}
+		return real, nil
+	}
+	return "", denied
+}
+
+func pathEqualOS(a, b string) bool {
+	if runtime.GOOS == "darwin" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+func pathHasPrefixOS(p, prefix string) bool {
+	if pathEqualOS(p, prefix) {
+		return true
+	}
+	if runtime.GOOS == "darwin" {
+		return strings.HasPrefix(strings.ToLower(p), strings.ToLower(prefix)+"/")
+	}
+	return strings.HasPrefix(p, prefix+"/")
+}
+
+func hostHomeRoots() []string {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return nil
+	}
+	cleanHome := filepath.Clean(home)
+	out := []string{cleanHome}
+	if realHome, cerr := canonicalPath(cleanHome); cerr == nil && realHome != "" && !pathEqualOS(realHome, cleanHome) {
+		out = append(out, realHome)
+	}
+	return out
+}
+
+// isBroadRuntimeRoot rejects overly wide host roots (/, $HOME, ~/.config,
+// ~/.local, ~/.cache, /tmp, /opt, /opt/homebrew, /usr, /usr/local, etc.) that
+// must never be mounted whole as a virtualenv or base interpreter prefix.
+func isBroadRuntimeRoot(p string) bool {
+	clean := filepath.Clean(p)
+	for _, broad := range []string{
+		"/", "/bin", "/sbin", "/etc", "/private", "/private/etc",
+		"/tmp", "/private/tmp", "/var", "/private/var",
+		"/dev", "/proc", "/sys", "/run", "/lib", "/lib64", "/srv",
+		"/Volumes", "/Applications",
+		"/usr", "/usr/local",
+		"/usr/local/Cellar", "/usr/local/opt", "/usr/local/Frameworks", "/usr/local/Caskroom",
+		"/opt", "/opt/homebrew",
+		"/opt/homebrew/Cellar", "/opt/homebrew/opt", "/opt/homebrew/Frameworks", "/opt/homebrew/Caskroom",
+		"/home", "/Users", "/Library", "/Library/Frameworks",
+		"/Library/Frameworks/Python.framework", "/Library/Frameworks/Python.framework/Versions",
+		"/System",
+	} {
+		if pathEqualOS(clean, broad) {
+			return true
+		}
+	}
+	homeSubRoots := []string{
+		"",
+		".config",
+		".local",
+		".local/share",
+		".local/state",
+		".cache",
+		"Library",
+		"Library/Application Support",
+		"Library/Caches",
+	}
+	pi, perr := os.Stat(clean)
+	for _, h := range hostHomeRoots() {
+		for _, sub := range homeSubRoots {
+			target := h
+			if sub != "" {
+				target = filepath.Join(h, filepath.FromSlash(sub))
+			}
+			if pathEqualOS(clean, target) {
+				return true
+			}
+			if perr == nil {
+				if ti, terr := os.Stat(target); terr == nil && os.SameFile(pi, ti) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// isSensitiveCredentialPath blocks sensitive credential, secret, and pip
+// config/cache locations even as intermediate traversal segments. It derives
+// directly from sensitiveHomeSubpaths so config and Darwin Seatbelt share a
+// single source of truth.
+func isSensitiveCredentialPath(p string) bool {
+	clean := filepath.Clean(p)
+	slash := filepath.ToSlash(clean)
+	if runtime.GOOS == "darwin" {
+		slash = strings.ToLower(slash)
+	}
+	pathSegs := strings.Split(strings.TrimPrefix(slash, "/"), "/")
+	for _, entry := range sensitiveHomeSubpaths {
+		needle := filepath.ToSlash(entry)
+		if runtime.GOOS == "darwin" {
+			needle = strings.ToLower(needle)
+		}
+		subSegs := strings.Split(needle, "/")
+		if len(subSegs) == 1 {
+			if slices.Contains(pathSegs, subSegs[0]) {
+				return true
+			}
+			continue
+		}
+		if len(pathSegs) >= len(subSegs) {
+			for i := 0; i <= len(pathSegs)-len(subSegs); i++ {
+				if slices.Equal(pathSegs[i:i+len(subSegs)], subSegs) {
+					return true
+				}
+			}
+		}
+	}
+	for _, blocked := range []string{
+		"/etc/shadow", "/etc/gshadow", "/etc/sudoers",
+		"/private/etc/shadow", "/private/etc/gshadow", "/private/etc/sudoers",
+		"/root",
+	} {
+		if pathHasPrefixOS(clean, blocked) {
+			return true
+		}
+	}
+	return false
+}
+
+// isSensitiveHostPath blocks mounting sensitive user/system credential
+// locations as well as "/" or host "$HOME" itself.
 func isSensitiveHostPath(p string) bool {
 	clean := filepath.Clean(p)
 	if clean == "/" {
 		return true
 	}
-	if home, err := os.UserHomeDir(); err == nil && filepath.Clean(home) == clean {
-		return true
-	}
-	for _, seg := range strings.Split(filepath.ToSlash(clean), "/") {
-		if runtime.GOOS == "darwin" {
-			seg = strings.ToLower(seg)
-		}
-		switch seg {
-		case ".ssh", ".aws", ".gnupg", ".kube", ".persona", ".docker", ".netrc":
+	pi, perr := os.Stat(clean)
+	for _, h := range hostHomeRoots() {
+		if pathEqualOS(clean, h) {
 			return true
 		}
-	}
-	for _, blocked := range []string{"/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/root"} {
-		if clean == blocked || strings.HasPrefix(clean, blocked+"/") {
-			return true
+		if perr == nil {
+			if hi, herr := os.Stat(h); herr == nil && os.SameFile(pi, hi) {
+				return true
+			}
 		}
 	}
-	return false
+	return isSensitiveCredentialPath(clean)
 }
 
 // TrustedBrowserBinary verifies a configured host headless browser executable

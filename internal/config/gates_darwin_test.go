@@ -31,6 +31,14 @@ func TestDarwinGatesHomebrewTrustExcludesEtcAndVar(t *testing.T) {
 		"/opt/homebrew/opt/go/libexec/bin",
 		"/usr/local",
 		"/usr/local/bin",
+		"/Library/Frameworks/Python.framework",
+		"/Library/Frameworks/Python.framework/Versions",
+		"/Library/Frameworks/Python.framework/Versions/3.12",
+		"/Library/Frameworks/Python.framework/Versions/3.12/bin",
+		"/Library/Frameworks/Python.framework/Versions/3.12/lib/python3.12",
+		"/Library/Frameworks/Python.framework/Versions/3.12/include",
+		"/Library/Frameworks/Python.framework/Versions/3.12/share",
+		"/Library/Frameworks/Python.framework/Versions/3.12/Resources/Python.app/Contents/MacOS",
 	} {
 		if !isTrustedDarwinPackageDir(dir, info) {
 			t.Fatalf("expected %q to be trusted", dir)
@@ -45,6 +53,10 @@ func TestDarwinGatesHomebrewTrustExcludesEtcAndVar(t *testing.T) {
 		"/opt/homebrew/tmp",
 		"/usr/local/etc",
 		"/usr/local/var",
+		"/Library/Frameworks/Python.framework/Versions/2.7/bin",
+		"/Library/Frameworks/Python.framework/Versions/3.12/etc",
+		"/Library/Frameworks/Python.framework/Versions/3.12/var",
+		"/Library/Frameworks/Other.framework/Versions/3.12/bin",
 	} {
 		if isTrustedDarwinPackageDir(dir, info) {
 			t.Fatalf("mutable/non-package dir %q must be denied", dir)
