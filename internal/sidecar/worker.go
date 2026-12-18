@@ -818,7 +818,8 @@ func (w *Worker) runDocAgentSession(ctx context.Context, req mcp.SidecarWorkerRe
 	editableFiles := make([]string, 0, len(docSnap.Sections))
 	secSummary := make([]map[string]any, 0, len(docSnap.Sections))
 
-	for _, sec := range docSnap.Sections {
+	sections := docSnap.WithEffectiveProtection().Sections
+	for _, sec := range sections {
 		sp := filepath.Join(secDir, sec.SectionID+".md")
 		if err := os.WriteFile(sp, []byte(sec.Content), 0o600); err != nil {
 			return SessionOutput{}, err
@@ -907,7 +908,7 @@ func (w *Worker) runDocAgentSession(ctx context.Context, req mcp.SidecarWorkerRe
 	// Harvest edited non-protected section files BEFORE temp workspace cleanup
 	// through verified file descriptors pinned to secDir with per-file and
 	// aggregate size limits, rejecting symlinks, identity changes, and incomplete reads.
-	docUpdates, harvestErr := readVerifiedDocUpdates(secDir, secDirInfo, docSnap.Sections, maxDocSectionBytes, maxDocTotalBytes)
+	docUpdates, harvestErr := readVerifiedDocUpdates(secDir, secDirInfo, sections, maxDocSectionBytes, maxDocTotalBytes)
 	if harvestErr != nil {
 		return SessionOutput{}, harvestErr
 	}
@@ -2051,7 +2052,7 @@ func (e *defaultSessionExecutor) executeHTTP(ctx context.Context, req mcp.Sideca
 		"focus_questions": req.FocusQuestions,
 	}
 	if docSnap != nil {
-		promptMap["document"] = docSnap
+		promptMap["document"] = docSnap.WithEffectiveProtection()
 	}
 	body, err := json.Marshal(promptMap)
 	if err != nil {

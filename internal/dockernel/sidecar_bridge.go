@@ -120,16 +120,13 @@ func (k *Kernel) ExportWorkspace(ctx context.Context, docID string) (WorkspaceSn
 	}, nil
 }
 
-// validateUpdates refuses any update targeting an unknown or protected
-// section or exceeding the patch size limit, and returns the IDs whose
-// content actually changes, sorted.
-func validateUpdates(before WorkspaceSnapshot, updates map[string]string) (map[string]WorkspaceSection, []string, error) {
-	sectionByID := make(map[string]WorkspaceSection, len(before.Sections))
-	// Keep the raw protection flags for outline comparisons, but enforce
-	// inherited protection on the entire subtree during preview and commit.
+// WithEffectiveProtection returns a private copy for editing and quality checks.
+// Keep the original flags for sameOutline, even on already protected descendants.
+func (s WorkspaceSnapshot) WithEffectiveProtection() WorkspaceSnapshot {
+	sections := make([]WorkspaceSection, len(s.Sections))
 	var locked bool
 	var lockedLevel int
-	for _, sec := range before.Sections {
+	for i, sec := range s.Sections {
 		if locked && sec.Level <= lockedLevel {
 			locked = false
 		}
@@ -137,6 +134,18 @@ func validateUpdates(before WorkspaceSnapshot, updates map[string]string) (map[s
 			locked, lockedLevel = true, sec.Level
 		}
 		sec.Protected = locked
+		sections[i] = sec
+	}
+	s.Sections = sections
+	return s
+}
+
+// validateUpdates refuses any update targeting an unknown or protected
+// section or exceeding the patch size limit, and returns the IDs whose
+// content actually changes, sorted.
+func validateUpdates(before WorkspaceSnapshot, updates map[string]string) (map[string]WorkspaceSection, []string, error) {
+	sectionByID := make(map[string]WorkspaceSection, len(before.Sections))
+	for _, sec := range before.WithEffectiveProtection().Sections {
 		sectionByID[sec.SectionID] = sec
 	}
 	ids := make([]string, 0, len(updates))
@@ -173,13 +182,11 @@ func (k *Kernel) PreviewWorkspaceUpdates(ctx context.Context, before WorkspaceSn
 	if err != nil {
 		return WorkspaceCommitResult{}, err
 	}
-	staged := before
-	staged.Sections = make([]WorkspaceSection, len(before.Sections))
-	for i, sec := range before.Sections {
+	staged := before.WithEffectiveProtection()
+	for i, sec := range staged.Sections {
 		if body, ok := updates[sec.SectionID]; ok {
-			sec.Content = body
+			staged.Sections[i].Content = body
 		}
-		staged.Sections[i] = sec
 	}
 	preview := &Kernel{cfg: k.cfg, provider: stagedDoc{staged}}
 	nodes, summary, _, err := preview.SkeletonSummary(ctx, before.DocID, true)
@@ -451,7 +458,7 @@ func (k *Kernel) CommitWorkspaceUpdates(
 	if len(expected) != 0 || !sameOutline(outline, after.outline()) {
 		return fail("readback", false, errBaseChanged)
 	}
-	verified := &Kernel{cfg: k.cfg, provider: stagedDoc{after}}
+	verified := &Kernel{cfg: k.cfg, provider: stagedDoc{after.WithEffectiveProtection()}}
 	nodes, summary, _, err := verified.SkeletonSummary(ctx, docID, true)
 	if err != nil {
 		return fail("summary", false, errors.New("DOC_SUMMARY_FAILED"))

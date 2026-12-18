@@ -556,3 +556,30 @@ func TestDocFinalRedactionThroughMCP(t *testing.T) {
 		})
 	}
 }
+
+func TestDocInheritedProtectionCommit(t *testing.T) {
+	for _, tc := range []struct{ name, target, want string }{
+		{"deny child", "child", "DOC_PROTECTED_SECTION_DENIED"},
+		{"flag only", "blk_001", "DOC_BASE_CHANGED"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, base := docFixture(t, nil)
+			base.sections = mixedProtectionSections()
+			d := &faultDoc{memoryDocProvider: base}
+			w.docs = dockernel.New(w.cfg, d, nil)
+			ctx := context.Background()
+			snap, err := w.docs.ExportWorkspace(ctx, base.docID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.target == "blk_001" {
+				// Only the raw flag changes. Effective protection stays true.
+				base.sections[2].Protected = true
+			}
+			_, err = w.docs.CommitWorkspaceUpdates(ctx, base.docID, snap, map[string]string{tc.target: goodDocBody}, 2)
+			if err == nil || !strings.HasPrefix(err.Error(), tc.want) || len(d.requests) != 0 || snap.Sections[2].Protected {
+				t.Fatalf("err=%v patches=%d raw=%v", err, len(d.requests), snap.Sections[2].Protected)
+			}
+		})
+	}
+}
