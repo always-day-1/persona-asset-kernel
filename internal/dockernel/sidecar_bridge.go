@@ -15,6 +15,7 @@ import (
 type WorkspaceSection struct {
 	SectionID string `json:"section_id"`
 	Heading   string `json:"heading"`
+	Anchor    string `json:"anchor,omitempty"`
 	Level     int    `json:"level"`
 	Protected bool   `json:"protected"`
 	Content   string `json:"content"`
@@ -100,6 +101,7 @@ func (k *Kernel) ExportWorkspace(ctx context.Context, docID string) (WorkspaceSn
 		sections = append(sections, WorkspaceSection{
 			SectionID: node.SectionID,
 			Heading:   node.Heading,
+			Anchor:    node.Anchor,
 			Level:     node.Level,
 			Protected: node.Protected,
 			Content:   content,
@@ -123,7 +125,18 @@ func (k *Kernel) ExportWorkspace(ctx context.Context, docID string) (WorkspaceSn
 // content actually changes, sorted.
 func validateUpdates(before WorkspaceSnapshot, updates map[string]string) (map[string]WorkspaceSection, []string, error) {
 	sectionByID := make(map[string]WorkspaceSection, len(before.Sections))
+	// Keep the raw protection flags for outline comparisons, but enforce
+	// inherited protection on the entire subtree during preview and commit.
+	var locked bool
+	var lockedLevel int
 	for _, sec := range before.Sections {
+		if locked && sec.Level <= lockedLevel {
+			locked = false
+		}
+		if sec.Protected && !locked {
+			locked, lockedLevel = true, sec.Level
+		}
+		sec.Protected = locked
 		sectionByID[sec.SectionID] = sec
 	}
 	ids := make([]string, 0, len(updates))
@@ -182,11 +195,15 @@ func (k *Kernel) PreviewWorkspaceUpdates(ctx context.Context, before WorkspaceSn
 type stagedDoc struct{ snap WorkspaceSnapshot }
 
 func (d stagedDoc) Outline(_ context.Context, _ string) ([]OutlineNode, error) {
-	out := make([]OutlineNode, 0, len(d.snap.Sections))
-	for _, sec := range d.snap.Sections {
-		out = append(out, OutlineNode{SectionID: sec.SectionID, Level: sec.Level, Heading: sec.Heading, Protected: sec.Protected})
+	return d.snap.outline(), nil
+}
+
+func (s WorkspaceSnapshot) outline() []OutlineNode {
+	out := make([]OutlineNode, 0, len(s.Sections))
+	for _, sec := range s.Sections {
+		out = append(out, OutlineNode{SectionID: sec.SectionID, Level: sec.Level, Heading: sec.Heading, Anchor: sec.Anchor, Protected: sec.Protected})
 	}
-	return out, nil
+	return out
 }
 
 func (d stagedDoc) Meta(_ context.Context, docID string) (DocMeta, error) {
@@ -267,7 +284,7 @@ var errConditionalWriteRequired = errors.New("DOC_CONDITIONAL_WRITE_REQUIRED")
 // this commit depends on still holds the expected content, so a revision that
 // moved because of unrelated edits is rebased instead of failing the commit.
 // expected maps section IDs to the content they must hold right now.
-func (k *Kernel) refreshRevision(ctx context.Context, docID, revision string, expected map[string]string) (string, bool, error) {
+func (k *Kernel) refreshRevision(ctx context.Context, docID, revision string, outline []OutlineNode, expected map[string]string) (string, bool, error) {
 	meta, err := k.provider.Meta(ctx, docID)
 	if err != nil {
 		return "", false, errors.New("DOC_META_FAILED")
@@ -278,6 +295,11 @@ func (k *Kernel) refreshRevision(ctx context.Context, docID, revision string, ex
 	// RevisionCheckedWrite alone leaves a race between check and write.
 	if !meta.ConditionalWrite {
 		return "", false, errConditionalWriteRequired
+	}
+	// Compare the ordered outline even at an acknowledged patch revision.
+	current, err := k.outlineAt(ctx, docID, meta.Revision)
+	if err != nil || !sameOutline(outline, current) {
+		return "", false, errBaseChanged
 	}
 	if meta.Revision == revision {
 		return revision, false, nil
@@ -321,7 +343,7 @@ func (k *Kernel) CommitWorkspaceUpdates(
 	expected := make(map[string]string)
 	protectedHashes := make(map[string]string)
 	for _, sec := range before.Sections {
-		if sec.Protected {
+		if sectionByID[sec.SectionID].Protected {
 			protectedHashes[sec.SectionID] = sec.SHA256
 			expected[sec.SectionID] = sec.Content
 		}
@@ -330,6 +352,7 @@ func (k *Kernel) CommitWorkspaceUpdates(
 		expected[sid] = sectionByID[sid].Content
 	}
 
+	outline := before.outline()
 	revision := before.Revision
 	refreshes := 0
 	// Record acknowledged writes before readback. A transport error can
@@ -350,7 +373,7 @@ func (k *Kernel) CommitWorkspaceUpdates(
 		conflict := false
 		for {
 			// Recheck the capability on every attempt, including after a rebase.
-			rev, moved, refreshErr := k.refreshRevision(ctx, docID, revision, expected)
+			rev, moved, refreshErr := k.refreshRevision(ctx, docID, revision, outline, expected)
 			if errors.Is(refreshErr, errConditionalWriteRequired) {
 				return fail("conditional_write_required", false, refreshErr)
 			}
@@ -415,17 +438,17 @@ func (k *Kernel) CommitWorkspaceUpdates(
 		return fail("snapshot", false, errBaseChanged)
 	}
 	for _, sec := range after.Sections {
-		if hash, ok := protectedHashes[sec.SectionID]; ok && (!sec.Protected || sec.SHA256 != hash) {
+		if hash, ok := protectedHashes[sec.SectionID]; ok && sec.SHA256 != hash {
 			return fail("protected", false, errors.New(CodeReadbackProtectedChanged))
 		}
 		if want, ok := expected[sec.SectionID]; ok {
-			if sec.Content != want || sec.Protected != sectionByID[sec.SectionID].Protected {
+			if sec.Content != want {
 				return fail("readback", false, errBaseChanged)
 			}
 			delete(expected, sec.SectionID)
 		}
 	}
-	if len(expected) != 0 {
+	if len(expected) != 0 || !sameOutline(outline, after.outline()) {
 		return fail("readback", false, errBaseChanged)
 	}
 	verified := &Kernel{cfg: k.cfg, provider: stagedDoc{after}}

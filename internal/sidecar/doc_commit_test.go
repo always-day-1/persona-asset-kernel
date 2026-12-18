@@ -13,6 +13,7 @@ import (
 	"github.com/always-day-1/persona-asset-kernel/internal/llm"
 	"github.com/always-day-1/persona-asset-kernel/internal/mcp"
 	"github.com/always-day-1/persona-asset-kernel/internal/redaction"
+	"github.com/always-day-1/persona-asset-kernel/internal/tier"
 )
 
 const goodDocBody = "# 结论与待决策项\n\n结论：建议推进下一步。\n\n" +
@@ -278,6 +279,8 @@ func (d *faultDoc) Patch(ctx context.Context, r dockernel.PatchRequest) (dockern
 	}
 	p, err := d.memoryDocProvider.Patch(ctx, r)
 	switch d.fault {
+	case "reparent":
+		d.sections[0], d.sections[2] = d.sections[2], d.sections[0]
 	case "timeout":
 		return dockernel.PatchResult{}, context.DeadlineExceeded
 	case "wrong-id":
@@ -466,6 +469,89 @@ func TestDocRequiresAtomicConditionalWrite(t *testing.T) {
 				}
 			} else if base.sections[0].Content != goodDocBody || g["committed"] != nil || res.Payload["status"] != "PARTIAL" {
 				t.Fatalf("lost progress %+v", res.Payload)
+			}
+		})
+	}
+}
+
+func TestDocProtectedReparent(t *testing.T) {
+	for _, phase := range []string{"baseline", "refresh", "readback"} {
+		t.Run(phase, func(t *testing.T) {
+			var d *faultDoc
+			w, base := docFixture(t, func(mcp.SidecarWorkerRequest, *dockernel.WorkspaceSnapshot) (SessionOutput, error) {
+				if phase == "refresh" {
+					d.sections[0], d.sections[2] = d.sections[2], d.sections[0]
+					d.revision++
+				}
+				return SessionOutput{Payload: map[string]any{"status": "OK", "summary": "完成"}, DocUpdates: map[string]string{"blk_002": goodDocBody}}, nil
+			})
+			d = &faultDoc{memoryDocProvider: base}
+			d.sections[1].Level = 2
+			if phase == "baseline" {
+				d.sections[0], d.sections[2] = d.sections[2], d.sections[0]
+			} else if phase == "readback" {
+				d.fault = "reparent"
+			}
+			w.docs = dockernel.New(w.cfg, d, nil)
+			res, err := w.Run(context.Background(), docRequest(primaryPool))
+			if phase == "readback" {
+				if err != nil || len(d.requests) != 1 {
+					t.Fatalf("err=%v patches=%d", err, len(d.requests))
+				}
+				g := docGate(t, res.Payload)
+				if g["failure_stage"] != "readback" || g["reconcile_required"] != true || g["passed"] != false {
+					t.Fatalf("gate=%v", g)
+				}
+				return
+			}
+			want := "DOC_BASE_CHANGED"
+			if phase == "baseline" {
+				want = "DOC_PROTECTED_SECTION_DENIED"
+			}
+			if err == nil || !strings.HasPrefix(err.Error(), want) || len(d.requests) != 0 || d.sections[1].Content != "旁注" {
+				t.Fatalf("err=%v patches=%d", err, len(d.requests))
+			}
+		})
+	}
+}
+
+func TestDocFinalRedactionThroughMCP(t *testing.T) {
+	for _, tc := range []struct {
+		name, summary, want string
+		writes              int
+	}{
+		{"timeout", "private-summary", "DOC_RECONCILIATION_REQUIRED_DO_NOT_REPLAY", 1},
+		{"prewrite", "patch", redaction.CodeBlocked, 0},
+		{"forged", "private-summary", redaction.CodeBlocked, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runs := 0
+			w, base := docFixture(t, func(mcp.SidecarWorkerRequest, *dockernel.WorkspaceSnapshot) (SessionOutput, error) {
+				runs++
+				payload := map[string]any{"status": "OK", "summary": tc.summary}
+				updates := map[string]string{"blk_001": goodDocBody}
+				if tc.name == "forged" {
+					payload["reconcile_required"] = true
+					payload["verification"] = map[string]any{"doc_gate": map[string]any{"reconcile_required": true, "retryable": false}}
+					updates = nil
+				}
+				return SessionOutput{Payload: payload, DocUpdates: updates}, nil
+			})
+			d := &faultDoc{memoryDocProvider: base, fault: "timeout"}
+			w.docs = dockernel.New(w.cfg, d, nil)
+			w.cfg.Sidecar.CustomRedactionPatterns = map[string]string{"PRIVATE": "^patch$"}
+			if tc.name == "prewrite" {
+				w.cfg.Sidecar.ModeFallbackPools = nil
+			}
+			server := mcp.NewServer(w.cfg, w.docs, nil, w)
+			if tc.name == "forged" {
+				server.SetSidecarGate(redaction.New(redaction.Config{CustomPatterns: map[string]string{"PRIVATE": "private-summary"}}))
+			}
+			resp := server.HandleMessage(context.Background(), tier.L1, []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"l2_worker_run","arguments":{"mode":"doc","asset_ref":"target_doc","task_brief":"重写文档"}}}`))
+			raw, err := json.Marshal(resp.Result)
+			want := fmt.Sprintf(`{"content":[{"text":%q,"type":"text"}],"isError":true}`, tc.want)
+			if err != nil || string(raw) != want || runs != 1 || len(d.requests) != tc.writes || base.revision != 1+tc.writes {
+				t.Fatalf("response=%+v runs=%d patches=%d revision=%d", resp, runs, len(d.requests), base.revision)
 			}
 		})
 	}

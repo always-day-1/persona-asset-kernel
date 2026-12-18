@@ -494,17 +494,18 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp
 		"attempts": outcome.Attempts,
 		"rewrites": outcome.Rewrites,
 	}
+	result := mcp.SidecarWorkerResult{Payload: outcome.Payload}
 	if docPreview != nil {
 		// A compliance rewrite cannot attest to completion of the authoring task.
 		reported, _ := out.Payload["status"].(string)
 		if isDocFailure(reported) || strings.EqualFold(strings.TrimSpace(reported), "PARTIAL") {
 			outcome.Payload["status"] = strings.TrimSpace(reported)
 		}
-		if err := w.commitDoc(ctx, req, *docSnap, out, *docPreview, gate, outcome.Payload); err != nil {
+		if err := w.commitDoc(ctx, req, *docSnap, out, *docPreview, gate, &result); err != nil {
 			return mcp.SidecarWorkerResult{}, err
 		}
 	}
-	return mcp.SidecarWorkerResult{Payload: outcome.Payload}, nil
+	return result, nil
 }
 
 // markDocPrecheck records that the doc_gate verdict is an in-memory precheck
@@ -535,12 +536,14 @@ func markDocPrecheck(meta map[string]any, preview dockernel.WorkspaceCommitResul
 // the OutboundRedactionGate and the in-memory doc_gate, replaces the precheck
 // verdict with the committed one, and makes status agree with it.
 func (w *Worker) commitDoc(ctx context.Context, req mcp.SidecarWorkerRequest, snap dockernel.WorkspaceSnapshot, out SessionOutput,
-	preview dockernel.WorkspaceCommitResult, gate *redaction.Gate, payload map[string]any) error {
+	preview dockernel.WorkspaceCommitResult, gate *redaction.Gate, result *mcp.SidecarWorkerResult) error {
+	payload := result.Payload
 	if !preview.Passed {
 		reconcileDocStatus(payload, false, "Host did not write the document: the doc_gate precheck failed (see verification.doc_gate.precheck_failures).")
 		return nil
 	}
 	res, err := w.docs.CommitWorkspaceUpdates(ctx, req.DocID, snap, out.DocUpdates, w.MinDocCards)
+	result.DocReconcileRequired = res.ReconcileRequired
 	if res.ReconcileRequired || res.FailureStage == "conditional_write_required" {
 		// Never route post-write failures through Run's pool fallback. Discard
 		// proposed success claims and untrusted provider identifiers/diagnostics.
