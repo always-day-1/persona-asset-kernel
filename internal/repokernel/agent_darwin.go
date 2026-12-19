@@ -112,6 +112,7 @@ func parseLoopbackHTTPPort(rawURL string) int {
 // writable scratch mounts.
 func (k *Kernel) agentLauncherWithMode(work, workdir string, readOnly bool) func(context.Context, []llm.AgentMount, []string, []string) (*exec.Cmd, error) {
 	return func(ctx context.Context, mounts []llm.AgentMount, argv, env []string) (*exec.Cmd, error) {
+		env = append([]string(nil), env...)
 		launcher, err := k.executable("sandbox-exec")
 		if err != nil {
 			return nil, err
@@ -124,16 +125,19 @@ func (k *Kernel) agentLauncherWithMode(work, workdir string, readOnly bool) func
 		// Build virtual -> real path mappings (longest virtual prefix first).
 		mappings := []sbPathMap{{virtual: "/work", real: realWork, isDir: true}}
 		var (
-			readDirs           []string
-			readFiles          []string
-			writeDirs          []string
-			writeFiles         []string
-			roOverlays         []sbPathMap
-			sandboxTmp         string
-			relaySocket        string
-			verifiedCLIBinary  string
-			hasBrowser         bool
-			denySensitiveFiles []string
+			readDirs              []string
+			readFiles             []string
+			writeDirs             []string
+			writeFiles            []string
+			roOverlays            []sbPathMap
+			sandboxTmp            string
+			relaySocket           string
+			verifiedCLIBinary     string
+			verifiedAgentSettings string
+			hasBrowser            bool
+			denySensitiveFiles    []string
+			denyWriteDirs         []string
+			pythonVenvPath        string
 		)
 		if !readOnly {
 			writeDirs = append(writeDirs, realWork)
@@ -158,6 +162,11 @@ func (k *Kernel) agentLauncherWithMode(work, workdir string, readOnly bool) func
 				if m.Target == llm.AgentCLITarget && !m.Writable {
 					if info, serr := os.Lstat(realSrc); serr == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 {
 						verifiedCLIBinary = realSrc
+					}
+				}
+				if m.Target == llm.AgentSettingsTarget && !m.Writable {
+					if info, serr := os.Lstat(realSrc); serr == nil && info.Mode().IsRegular() {
+						verifiedAgentSettings = realSrc
 					}
 				}
 			}
@@ -211,7 +220,13 @@ func (k *Kernel) agentLauncherWithMode(work, workdir string, readOnly bool) func
 					hasBrowser = true
 				}
 			}
-			for target, src := range k.cfg.Gates.ExtraROMounts {
+			extraTargets := make([]string, 0, len(k.cfg.Gates.ExtraROMounts))
+			for target := range k.cfg.Gates.ExtraROMounts {
+				extraTargets = append(extraTargets, target)
+			}
+			sort.Strings(extraTargets)
+			for _, target := range extraTargets {
+				src := k.cfg.Gates.ExtraROMounts[target]
 				if realSrc, err := config.TrustedExtraROMount(src, target, k.cfg.Domains.ControlledPaths); err == nil {
 					if realCanonical, isDir, rerr := resolveRealPath(realSrc); rerr == nil {
 						if isDir {
@@ -257,10 +272,71 @@ func (k *Kernel) agentLauncherWithMode(work, workdir string, readOnly bool) func
 				}
 				env = append(env, rustEnv...)
 			}
+			pyInfo, pyErr := k.pythonRuntime()
+			if pyErr != nil {
+				return nil, pyErr
+			}
+			if pyInfo.VenvDir != "" {
+				venvDir := pyInfo.VenvDir
+				basePrefix := pyInfo.BasePrefix
+				// realWork is already included in writeDirs when !readOnly.
+				writePaths := make([]string, 0, len(writeDirs)+len(writeFiles))
+				writePaths = append(writePaths, writeDirs...)
+				writePaths = append(writePaths, writeFiles...)
+				for _, wp := range writePaths {
+					if hasPathPrefix(venvDir, wp) || hasPathPrefix(wp, venvDir) {
+						return nil, errors.New("SANDBOX_FAILED: python_venv overlaps writable path")
+					}
+					if basePrefix != "" && (hasPathPrefix(basePrefix, wp) || hasPathPrefix(wp, basePrefix)) {
+						return nil, errors.New("SANDBOX_FAILED: python_venv base prefix overlaps writable path")
+					}
+				}
+				readDirs = append(readDirs, venvDir)
+				denyWriteDirs = append(denyWriteDirs, venvDir)
+				if basePrefix != "" {
+					readDirs = append(readDirs, basePrefix)
+					denyWriteDirs = append(denyWriteDirs, basePrefix)
+				}
+				for _, root := range []string{venvDir, basePrefix} {
+					if root == "" {
+						continue
+					}
+					for _, name := range pythonVenvSensitiveFiles {
+						p := filepath.Join(root, name)
+						if info, lerr := os.Lstat(p); lerr == nil {
+							if !info.Mode().IsRegular() {
+								return nil, fmt.Errorf("SANDBOX_FAILED: unsupported non-regular %s in python_venv", name)
+							}
+						} else if !errors.Is(lerr, os.ErrNotExist) {
+							return nil, fmt.Errorf("SANDBOX_FAILED: cannot inspect %s in python_venv: %w", name, lerr)
+						}
+						denySensitiveFiles = append(denySensitiveFiles, p)
+					}
+				}
+				venvVirtualTarget := ""
+				for _, cand := range []string{sandboxPythonVenv, sandboxPythonVenvFallback} {
+					collides := false
+					for _, m := range mappings {
+						if hasPathPrefix(m.virtual, cand) || hasPathPrefix(cand, m.virtual) {
+							collides = true
+							break
+						}
+					}
+					if !collides {
+						venvVirtualTarget = cand
+						break
+					}
+				}
+				if venvVirtualTarget != "" {
+					mappings = append(mappings, sbPathMap{virtual: venvVirtualTarget, real: venvDir, isDir: true})
+				}
+				pathDirs = append([]string{filepath.Join(venvDir, "bin")}, pathDirs...)
+				pythonVenvPath = venvDir
+			}
 		}
 
 		// Sort path mappings longest virtual prefix first for deterministic translation.
-		sort.Slice(mappings, func(i, j int) bool {
+		sort.SliceStable(mappings, func(i, j int) bool {
 			return len(mappings[i].virtual) > len(mappings[j].virtual)
 		})
 
@@ -339,6 +415,9 @@ func (k *Kernel) agentLauncherWithMode(work, workdir string, readOnly bool) func
 				"TMP="+sandboxTmp,
 			)
 		}
+		if pythonVenvPath != "" {
+			translatedEnv = appendAuthoritativePythonVenvEnv(translatedEnv, pythonVenvPath)
+		}
 		if !hasPath {
 			defaultPath := []string{"/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"}
 			translatedEnv = append(translatedEnv, "PATH="+strings.Join(append(pathDirs, defaultPath...), ":"))
@@ -352,20 +431,22 @@ func (k *Kernel) agentLauncherWithMode(work, workdir string, readOnly bool) func
 		}
 
 		profile, err := buildDarwinSeatbeltProfile(darwinSeatbeltSpec{
-			realWork:           realWork,
-			readOnly:           readOnly,
-			readDirs:           readDirs,
-			readFiles:          readFiles,
-			verifiedCLIBinary:  verifiedCLIBinary,
-			writeDirs:          writeDirs,
-			writeFiles:         writeFiles,
-			roOverlays:         roOverlays,
-			controlledPaths:    k.cfg.Domains.ControlledPaths,
-			denySensitiveFiles: denySensitiveFiles,
-			relayPort:          relayPort,
-			relayBindInSandbox: relayBindInSandbox,
-			relaySocket:        relaySocket,
-			hasBrowser:         hasBrowser,
+			realWork:              realWork,
+			readOnly:              readOnly,
+			readDirs:              readDirs,
+			readFiles:             readFiles,
+			verifiedCLIBinary:     verifiedCLIBinary,
+			verifiedAgentSettings: verifiedAgentSettings,
+			writeDirs:             writeDirs,
+			writeFiles:            writeFiles,
+			roOverlays:            roOverlays,
+			controlledPaths:       k.cfg.Domains.ControlledPaths,
+			denySensitiveFiles:    denySensitiveFiles,
+			denyWriteDirs:         denyWriteDirs,
+			relayPort:             relayPort,
+			relayBindInSandbox:    relayBindInSandbox,
+			relaySocket:           relaySocket,
+			hasBrowser:            hasBrowser,
 		})
 		if err != nil {
 			return nil, err
@@ -380,20 +461,22 @@ func (k *Kernel) agentLauncherWithMode(work, workdir string, readOnly bool) func
 }
 
 type darwinSeatbeltSpec struct {
-	realWork           string
-	readOnly           bool
-	readDirs           []string
-	readFiles          []string
-	verifiedCLIBinary  string
-	writeDirs          []string
-	writeFiles         []string
-	roOverlays         []sbPathMap
-	controlledPaths    []string
-	denySensitiveFiles []string
-	relayPort          int
-	relayBindInSandbox bool
-	relaySocket        string
-	hasBrowser         bool
+	realWork              string
+	readOnly              bool
+	readDirs              []string
+	readFiles             []string
+	verifiedCLIBinary     string
+	verifiedAgentSettings string
+	writeDirs             []string
+	writeFiles            []string
+	roOverlays            []sbPathMap
+	controlledPaths       []string
+	denySensitiveFiles    []string
+	denyWriteDirs         []string
+	relayPort             int
+	relayBindInSandbox    bool
+	relaySocket           string
+	hasBrowser            bool
 }
 
 func buildDarwinSeatbeltProfile(spec darwinSeatbeltSpec) (string, error) {
@@ -618,10 +701,7 @@ func buildDarwinSeatbeltProfile(spec darwinSeatbeltSpec) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("SANDBOX_FAILED: cannot establish host home boundary: %w", err)
 		}
-		for _, secretDir := range []string{
-			".ssh", ".aws", ".gnupg", ".kube", ".persona", ".docker",
-			".claude", ".codex", ".netrc", ".git-credentials", "Library/Keychains",
-		} {
+		for _, secretDir := range config.SensitiveHomeSubpaths() {
 			fullSecret, serr := resolveDarwinBoundaryPath(filepath.Join(realHome, secretDir))
 			if serr != nil {
 				return "", fmt.Errorf("SANDBOX_FAILED: cannot establish credential boundary %q: %w", secretDir, serr)
@@ -646,6 +726,20 @@ func buildDarwinSeatbeltProfile(spec darwinSeatbeltSpec) (string, error) {
 			}
 			sb.WriteString("(allow file-read* file-read-metadata file-test-existence (literal " + q + "))\n")
 		}
+		// Limit the ~/.config/persona-asset-kernel exception strictly to the
+		// verified read-only agent settings file mounted at llm.AgentSettingsTarget
+		// (never sibling config.yaml, writable mounts, or arbitrary read mounts).
+		akConfigRoot, akErr := resolveDarwinBoundaryPath(filepath.Join(realHome, ".config", "persona-asset-kernel"))
+		if akErr != nil {
+			return "", fmt.Errorf("SANDBOX_FAILED: cannot establish kernel config boundary: %w", akErr)
+		}
+		if spec.verifiedAgentSettings != "" && hasPathPrefix(spec.verifiedAgentSettings, akConfigRoot) {
+			q, err := sbQuote(spec.verifiedAgentSettings)
+			if err != nil {
+				return "", err
+			}
+			sb.WriteString("(allow file-read* file-read-metadata file-test-existence (literal " + q + "))\n")
+		}
 	}
 	for _, f := range spec.denySensitiveFiles {
 		resolved, ferr := resolveDarwinBoundaryPath(f)
@@ -657,6 +751,17 @@ func buildDarwinSeatbeltProfile(spec darwinSeatbeltSpec) (string, error) {
 			return "", err
 		}
 		sb.WriteString("(deny file-read* file-write* file-read-metadata file-test-existence (literal " + q + "))\n")
+	}
+	for _, d := range spec.denyWriteDirs {
+		resolved, derr := resolveDarwinBoundaryPath(d)
+		if derr != nil {
+			return "", fmt.Errorf("SANDBOX_FAILED: cannot establish read-only directory boundary %q: %w", d, derr)
+		}
+		q, err := sbQuote(resolved)
+		if err != nil {
+			return "", err
+		}
+		sb.WriteString("(deny file-write* (subpath " + q + "))\n")
 	}
 
 	//    c) Read-only worktree mode forbids all writes under realWork.

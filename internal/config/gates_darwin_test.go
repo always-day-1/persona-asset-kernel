@@ -4,7 +4,9 @@ package config
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -31,6 +33,14 @@ func TestDarwinGatesHomebrewTrustExcludesEtcAndVar(t *testing.T) {
 		"/opt/homebrew/opt/go/libexec/bin",
 		"/usr/local",
 		"/usr/local/bin",
+		"/Library/Frameworks/Python.framework",
+		"/Library/Frameworks/Python.framework/Versions",
+		"/Library/Frameworks/Python.framework/Versions/3.12",
+		"/Library/Frameworks/Python.framework/Versions/3.12/bin",
+		"/Library/Frameworks/Python.framework/Versions/3.12/lib/python3.12",
+		"/Library/Frameworks/Python.framework/Versions/3.12/include",
+		"/Library/Frameworks/Python.framework/Versions/3.12/share",
+		"/Library/Frameworks/Python.framework/Versions/3.12/Resources/Python.app/Contents/MacOS",
 	} {
 		if !isTrustedDarwinPackageDir(dir, info) {
 			t.Fatalf("expected %q to be trusted", dir)
@@ -45,6 +55,14 @@ func TestDarwinGatesHomebrewTrustExcludesEtcAndVar(t *testing.T) {
 		"/opt/homebrew/tmp",
 		"/usr/local/etc",
 		"/usr/local/var",
+		"/Library/Frameworks/Python.framework/Versions/2.7/bin",
+		"/Library/Frameworks/Python.framework/Versions/3.12/etc",
+		"/Library/Frameworks/Python.framework/Versions/3.12/var",
+		"/Library/Frameworks/Other.framework/Versions/3.12/bin",
+		"/Applications",
+		"/Applications/Xcode.app",
+		"/Applications/Xcode.app/Contents/Developer",
+		"/Applications/Xcode.app/Contents/Developer/usr/bin",
 	} {
 		if isTrustedDarwinPackageDir(dir, info) {
 			t.Fatalf("mutable/non-package dir %q must be denied", dir)
@@ -108,5 +126,76 @@ func TestDarwinCanonicalPathFailsClosedOnUnreadableParentEnumeration(t *testing.
 	// be enumerated via ReadDir: canonicalPath MUST return an error (fail closed).
 	if got, err := canonicalPath(zero); err == nil {
 		t.Fatalf("expected error when parent enumeration fails on mode-0000 entry, got %q", got)
+	}
+}
+
+func TestDarwinPythonVenvRejectsXcodeAppLayoutUnderGroupWritableApplications(t *testing.T) {
+	base := t.TempDir()
+	realBase, err := canonicalPath(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := []string{filepath.Join(realBase, "workspace")}
+
+	// Simulate macOS /Applications (0775 root:admin, group-writable, non-sticky)
+	// containing Xcode.app's bundled Python3.framework. Directory trust rules
+	// intentionally exclude /Applications so Xcode-backed venvs must fail closed.
+	appsDir := filepath.Join(realBase, "Applications")
+	xcodeRoot := filepath.Join(appsDir, "Xcode.app", "Contents", "Developer")
+	xcodeUsrBin := filepath.Join(xcodeRoot, "usr", "bin")
+	xcodeFwVer := filepath.Join(xcodeRoot, "Library", "Frameworks", "Python3.framework", "Versions", "3.9")
+	xcodeFwBin := filepath.Join(xcodeFwVer, "bin")
+	for _, d := range []string{
+		xcodeUsrBin,
+		xcodeFwBin,
+		filepath.Join(xcodeFwVer, "lib", "python3.9"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	xcodePy := filepath.Join(xcodeFwBin, "python3.9")
+	if err := os.WriteFile(xcodePy, []byte("#!/bin/sh\necho xcode-py\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../Library/Frameworks/Python3.framework/Versions/3.9/bin/python3.9", filepath.Join(xcodeUsrBin, "python3")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(appsDir, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(appsDir, 0o755) })
+
+	xcodeVenv := filepath.Join(realBase, "xcode-venv")
+	makeFakePythonVenv(t, xcodeVenv, filepath.Join(xcodeUsrBin, "python3"))
+	cfgText := "home = " + xcodeUsrBin + "\ninclude-system-site-packages = false\nversion = 3.9.6\n"
+	if err := os.WriteFile(filepath.Join(xcodeVenv, "pyvenv.cfg"), []byte(cfgText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := (GatesConfig{PythonVenv: xcodeVenv}).PythonRuntime(roots); err == nil {
+		t.Fatalf("Xcode-style layout under 0775 Applications unexpectedly accepted: %+v", got)
+	} else if !strings.Contains(err.Error(), "traverses group- or world-writable directory") {
+		t.Fatalf("unexpected Xcode layout error: %v", err)
+	}
+
+	// If real Xcode.app is installed on this Darwin host and /Applications is
+	// group-writable (standard macOS 0775), also verify a genuine Xcode-created
+	// venv fails closed with the same directory-trust error.
+	const realXcodePy = "/Applications/Xcode.app/Contents/Developer/usr/bin/python3"
+	if appsInfo, aerr := os.Lstat("/Applications"); aerr == nil && appsInfo.Mode().Perm()&0o022 != 0 {
+		if _, xerr := os.Stat(realXcodePy); xerr == nil {
+			t.Run("real_xcode_app_venv_rejected", func(t *testing.T) {
+				realXcodeVenv := filepath.Join(realBase, "real-xcode-venv")
+				cmd := exec.Command(realXcodePy, "-m", "venv", "--without-pip", realXcodeVenv)
+				if out, cerr := cmd.CombinedOutput(); cerr != nil {
+					t.Skipf("real Xcode python3 could not create venv: %v\n%s", cerr, out)
+				}
+				if got, rerr := (GatesConfig{PythonVenv: realXcodeVenv}).PythonRuntime(roots); rerr == nil {
+					t.Fatalf("real Xcode.app venv unexpectedly accepted: %+v", got)
+				} else if !strings.Contains(rerr.Error(), "traverses group- or world-writable directory") {
+					t.Fatalf("unexpected real Xcode.app venv error: %v", rerr)
+				}
+			})
+		}
 	}
 }
