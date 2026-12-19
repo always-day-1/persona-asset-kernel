@@ -20,6 +20,8 @@ import (
 
 func newTestServer(repoRoots ...string) *Server {
 	cfg := config.Default()
+	// The breaker is off by default; tests exercise it explicitly.
+	cfg.Sidecar.RedactionBreakerThreshold = 5
 	root := "/srv/ws"
 	repoPath := "/srv/ws/demo"
 	if len(repoRoots) > 0 && repoRoots[0] != "" {

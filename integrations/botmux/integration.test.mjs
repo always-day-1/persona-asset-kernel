@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
@@ -17,18 +18,25 @@ import {
   checkedFile,
   checkedTree,
   detectHostConflicts,
+  formatHostMatrix,
+  inspectHostMatrix,
+  isSerialDispatchCli,
   ensureSecureL2TempDir,
   isTrustedDarwinPackageDir,
   loadConfig,
   masks,
   runPreflightCheck,
+  withDispatchGuidance,
   verifyExistingSecureL2TempDir,
   withKernelMcp,
   withL1Instructions,
 } from './index.mjs';
 import register, {
-  ALLOWED_L1_TOOLS, ALLOWED_WORKER_MODES, DEFAULT_CALL_TIMEOUT_MS, EXIT_KERNEL_UNAVAILABLE, KernelClient, filterRequest, inspectKernel,
-  callTimeout, extractRegisteredRefs, loadPolicy, preflight, preflightPolicy, preflightRegisteredRefs,
+  ALLOWED_L1_TOOLS, ALLOWED_WORKER_MODES, BoundedLineReader, CODE_TRANSPORT_CONNECTION_LOST,
+  DEFAULT_CALL_TIMEOUT_MS, EXIT_KERNEL_UNAVAILABLE, KernelClient, MAX_FRAME_BYTES,
+  filterRequest, frameTooLargeError, inspectKernel,
+  callTimeout, extractRegisteredRefs, instructionsFingerprint, loadPolicy, preflight, preflightPolicy,
+  preflightRegisteredRefs, safeToRetryMethod, transportLostError,
 } from './mcp.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -57,6 +65,7 @@ function startKernel(path, { serverName = 'persona-asset-kernel', tools = EXPECT
     state.connections++;
     state.sockets.add(conn);
     conn.on('close', () => state.sockets.delete(conn));
+    conn.on('end', () => conn.end());
     let buffer = '';
     conn.on('data', chunk => {
       buffer += chunk;
@@ -115,8 +124,8 @@ function writeConfig(dir, config) {
 }
 
 /** A spawned stdio bridge with a line reader. */
-function startBridge(args) {
-  const child = spawn(node, [bridgePath, ...args], { stdio: ['pipe', 'pipe', 'pipe'] });
+function startBridge(args, env = {}) {
+  const child = spawn(node, [bridgePath, ...args], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...env } });
   const lines = [];
   const waiters = [];
   let buffer = '';
@@ -243,7 +252,11 @@ test('KernelClient reuses one connection, passes isError and RPC codes, and reco
   const held = client.call('l2_worker_run', { mode: 'code', asset_ref: 'demo', task_brief: 'hold', hold: true });
   await new Promise(resolve => setTimeout(resolve, 100));
   await kernel.close();
-  await assert.rejects(held, /KERNEL_CONNECTION_LOST/);
+  await assert.rejects(held, err => err.code === -32010
+    && err.data?.recoverable === true
+    && err.data?.retryable === true
+    && err.data?.safe_to_retry === false
+    && Number.isInteger(err.data?.retry_after_ms));
   rmSync(socket, { force: true });
   kernel = await startKernel(socket);
   t.after(() => kernel.close());
@@ -292,7 +305,9 @@ test('stdio bridge skips blank lines, preflights, replays initialize after a res
   const { dir, socket } = fixture();
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   let kernel = await startKernel(socket);
-  const bridge = startBridge(['--socket', socket, '--policy', preflightPolicy(['docs.controlled.example'])]);
+  const bridge = startBridge(['--socket', socket, '--policy', preflightPolicy(['docs.controlled.example'])], {
+    ASSET_KERNEL_BRIDGE_RECONNECT_BASE_MS: '10',
+  });
   t.after(() => bridge.child.kill());
   bridge.send('');
   bridge.send('   ');
@@ -313,16 +328,66 @@ test('stdio bridge skips blank lines, preflights, replays initialize after a res
   bridge.send({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'l2_worker_run', arguments: { mode: 'code', asset_ref: 'demo', task_brief: 'hold', hold: true } } });
   await new Promise(resolve => setTimeout(resolve, 200));
   await kernel.close();
-  assert.equal((await bridge.next(m => m.id === 5)).error.message, 'KERNEL_CONNECTION_LOST');
+  const lostWorker = await bridge.next(m => m.id === 5);
+  assert.equal(lostWorker.error.code, -32010);
+  assert.equal(lostWorker.error.data.recoverable, true);
+  assert.equal(lostWorker.error.data.retryable, true);
+  assert.equal(lostWorker.error.data.safe_to_retry, false, 'l2_worker_run must never be auto-retried');
+  assert.ok(Number.isInteger(lostWorker.error.data.retry_after_ms));
   rmSync(socket, { force: true });
   kernel = await startKernel(socket);
   bridge.send({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'list_assets', arguments: {} } });
   assert.equal((await bridge.next(m => m.id === 6)).result.isError, false);
   assert.equal(kernel.initialize[0].clientInfo.name, 'cli-under-test', 'reconnect replays the client initialize');
+  assert.ok(kernel.initialize[0].clientInfo.bridgeInstanceId, 'initialize carries stable bridge instance id');
+  assert.deepEqual(kernel.calls.map(call => call.name), ['list_assets'], 'lost l2_worker_run must not be replayed after reconnect');
 
+  // After a successful first connect, permanent loss keeps the bridge alive and
+  // retrying with a capped backoff instead of exiting 69.
   await kernel.close();
   rmSync(socket, { force: true });
-  assert.equal(await bridge.exited, EXIT_KERNEL_UNAVAILABLE);
+  const stillAlive = await Promise.race([
+    bridge.exited.then(() => false),
+    new Promise(resolve => setTimeout(() => resolve(true), 500)),
+  ]);
+  assert.equal(stillAlive, true, 'established bridge must keep reconnecting');
+  kernel = await startKernel(socket);
+  t.after(() => kernel.close());
+  bridge.send({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'list_assets', arguments: {} } });
+  assert.equal((await bridge.next(m => m.id === 7)).result.isError, false, 'continuous reconnect recovers');
+
+  // Clean stdin EOF drains and exits 0.
+  bridge.child.stdin.end();
+  assert.equal(await bridge.exited, 0);
+});
+
+test('stdio bridge forwards the list_assets view argument verbatim', async t => {
+  const { dir, socket } = fixture();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const kernel = await startKernel(socket);
+  t.after(() => kernel.close());
+  const bridge = startBridge(['--socket', socket, '--policy', preflightPolicy(['docs.controlled.example'])]);
+  t.after(() => bridge.child.kill());
+  bridge.send(initialize);
+  assert.equal((await bridge.next(m => m.id === 1)).result.serverInfo.name, 'persona-asset-kernel');
+  bridge.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+
+  bridge.send({ jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'list_assets', arguments: { view: 'budget' } } });
+  const resp = await bridge.next(m => m.id === 10);
+  assert.equal(resp.result.isError, false);
+  // The safe enum/boolean is forwarded untouched to the kernel.
+  assert.equal(resp.result.structuredContent.echo.view, 'budget');
+  const forwarded = kernel.calls[kernel.calls.length - 1];
+  assert.equal(forwarded.name, 'list_assets');
+  assert.equal(forwarded.arguments.view, 'budget');
+
+  // An unknown view is still delivered (the kernel owns the INVALID_ARGUMENTS
+  // enum decision); the bridge does not strip or rewrite it.
+  bridge.send({ jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'list_assets', arguments: { view: 'nope' } } });
+  const bad = await bridge.next(m => m.id === 11);
+  assert.equal(bad.result.structuredContent.echo.view, 'nope');
+  bridge.child.stdin.end();
+  assert.equal(await bridge.exited, 0);
 });
 
 test('stdio bridge refuses an unsafe socket at startup', async t => {
@@ -390,7 +455,11 @@ test('MCP registration is added without changing any original argument', () => {
     const at = args.findIndex(arg => arg.startsWith('-'));
     assert.deepEqual([...wrapped.slice(0, at), ...wrapped.slice(at + added)], args, cli);
     if (cli === 'claude-code') assert.deepEqual(JSON.parse(wrapped[at + 1]).mcpServers.asset_kernel.args, server.args);
-    if (cli === 'codex') assert.ok(wrapped.includes('mcp_servers.asset_kernel.tool_timeout_sec=660'));
+    if (cli === 'codex') {
+      assert.ok(wrapped.includes('mcp_servers.asset_kernel.tool_timeout_sec=660'));
+      assert.ok(wrapped.includes('mcp_servers.asset_kernel.supports_parallel_tool_calls=true'),
+        'Codex must opt asset_kernel into parallel tool calls');
+    }
     if (cli === 'pi') assert.deepEqual(wrapped.slice(0, 2), ['--extension', '/b/mcp.mjs']);
     if (cli === 'antigravity') assert.equal(added, 0);
   }
@@ -877,13 +946,23 @@ test('L1 Sidecar guidance injects cleanly for claude-code and pi without clobber
   assert.ok(promptIdx >= 0);
   assert.match(cliArgs[promptIdx + 1], /^botmux base\n\nAsset Kernel Lightweight Sidecar Rules:/);
   assert.equal('ASSET_KERNEL_L1_INSTRUCTIONS' in claudePlan.env, false);
+  // Claude Code gets an idle timeout strictly above the Codex 2400 s floor.
+  assert.ok(Number(claudePlan.env.CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT) > 2400);
 
-  for (const envCli of ['pi', 'codex', 'antigravity']) {
+  // Codex keeps the parallel guidance verbatim; agy/Pi get the serial note.
+  const codexPlan = await beforeAgentSpawn(
+    { cliId: 'codex', bin: '/bin/true', args: ['--version'], cwd: f.work, env: { HOME: f.home }, backendType: 'pty' },
+    { configPath: guidanceConfig },
+  );
+  assert.equal(codexPlan.env.ASSET_KERNEL_L1_INSTRUCTIONS, DEFAULT_L1_PATH_GUIDANCE);
+  for (const envCli of ['pi', 'antigravity']) {
     const plan = await beforeAgentSpawn(
       { cliId: envCli, bin: '/bin/true', args: ['--version'], cwd: f.work, env: { HOME: f.home }, backendType: 'pty' },
       { configPath: guidanceConfig },
     );
-    assert.equal(plan.env.ASSET_KERNEL_L1_INSTRUCTIONS, DEFAULT_L1_PATH_GUIDANCE, envCli);
+    assert.ok(plan.env.ASSET_KERNEL_L1_INSTRUCTIONS.startsWith(DEFAULT_L1_PATH_GUIDANCE), envCli);
+    assert.match(plan.env.ASSET_KERNEL_L1_INSTRUCTIONS, /serial/i, envCli);
+    assert.match(plan.env.ASSET_KERNEL_L1_INSTRUCTIONS, /Merge all related questions/i, envCli);
   }
 
   const disabledConfig = writeConfig(f.dir, {
@@ -908,7 +987,8 @@ test('L1 Sidecar guidance injects cleanly for claude-code and pi without clobber
     { cliId: 'pi', bin: '/bin/true', args: [], cwd: f.work, env: { HOME: f.home }, backendType: 'pty' },
     { configPath: fileConfig },
   );
-  assert.equal(filePiPlan.env.ASSET_KERNEL_L1_INSTRUCTIONS, 'Rule 1: call list_assets before l2_worker_run.');
+  assert.ok(filePiPlan.env.ASSET_KERNEL_L1_INSTRUCTIONS.startsWith('Rule 1: call list_assets before l2_worker_run.'));
+  assert.match(filePiPlan.env.ASSET_KERNEL_L1_INSTRUCTIONS, /runs MCP tool calls serially/);
 
   chmodSync(instPath, 0o666);
   await assert.rejects(
@@ -1133,6 +1213,454 @@ test('v0.3.10 default L1 call timeout outlasts the kernel session safety limit',
   assert.equal(callTimeout(), 2_400_000);
   process.env.ASSET_KERNEL_L1_CALL_TIMEOUT_MS = '3000000';
   assert.equal(callTimeout(), 3_000_000);
+});
+
+// ---- WP-07: frame reader, error semantics, progress, host matrix ----
+
+test('WP7 Codex parallel tool calls opt-in is injected as a -c override', () => {
+  const server = { command: '/n', args: ['/b/mcp.mjs'], extension: '/b/mcp.mjs', timeoutMs: 2_400_000 };
+  const wrapped = withKernelMcp('codex', ['exec', '--', 'do work'], server);
+  const flag = 'mcp_servers.asset_kernel.supports_parallel_tool_calls=true';
+  assert.ok(wrapped.includes(flag), wrapped.join(' '));
+  // The value must be passed as a single -c key=value pair (not a bare flag).
+  const idx = wrapped.indexOf(flag);
+  assert.ok(idx > 0 && wrapped[idx - 1] === '-c');
+  // command/args/timeout overrides remain present.
+  assert.ok(wrapped.includes('mcp_servers.asset_kernel.command="/n"'));
+  assert.ok(wrapped.includes('mcp_servers.asset_kernel.tool_timeout_sec=2400'));
+  // Claude and other hosts must not receive the Codex-only override.
+  const cc = withKernelMcp('claude-code', ['-p', 'x'], server);
+  assert.ok(!cc.some(a => String(a).includes('supports_parallel_tool_calls')));
+});
+
+test('WP7 Codex host matrix reads static supports_parallel_tool_calls and reports managed injection', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'wp7-codex-parallel-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  mkdirSync(join(home, '.codex'), { recursive: true });
+
+  // Unset static value -> null, but the plugin still manages the CLI override.
+  writeFileSync(join(home, '.codex', 'config.toml'), [
+    '[mcp_servers.asset_kernel]',
+    'command = "node"',
+    'tool_timeout_sec = 2400',
+  ].join('\n'));
+  let matrix = inspectHostMatrix({ home, env: { ...process.env, HOME: home }, callTimeoutSeconds: 2400 });
+  let codex = matrix.hosts.find(h => h.id === 'codex');
+  assert.equal(codex.parallelToolCalls, null);
+  assert.equal(codex.managedParallelToolCalls, true);
+
+  // Explicit false in static TOML is parsed (the CLI -c override still wins at launch).
+  writeFileSync(join(home, '.codex', 'config.toml'), [
+    '[mcp_servers.asset_kernel]',
+    'supports_parallel_tool_calls = false',
+  ].join('\n'));
+  matrix = inspectHostMatrix({ home, env: { ...process.env, HOME: home }, callTimeoutSeconds: 2400 });
+  codex = matrix.hosts.find(h => h.id === 'codex');
+  assert.equal(codex.parallelToolCalls, false);
+
+  // Explicit true is parsed.
+  writeFileSync(join(home, '.codex', 'config.toml'), [
+    '[mcp_servers.asset_kernel]',
+    'supports_parallel_tool_calls = true',
+  ].join('\n'));
+  matrix = inspectHostMatrix({ home, env: { ...process.env, HOME: home }, callTimeoutSeconds: 2400 });
+  codex = matrix.hosts.find(h => h.id === 'codex');
+  assert.equal(codex.parallelToolCalls, true);
+
+  // A same-named key under an unrelated section must not be attributed to asset_kernel.
+  writeFileSync(join(home, '.codex', 'config.toml'), [
+    '[mcp_servers.other]',
+    'supports_parallel_tool_calls = true',
+  ].join('\n'));
+  matrix = inspectHostMatrix({ home, env: { ...process.env, HOME: home }, callTimeoutSeconds: 2400 });
+  codex = matrix.hosts.find(h => h.id === 'codex');
+  assert.equal(codex.parallelToolCalls, null);
+});
+
+
+test('WP07 BoundedLineReader drains oversized lines and resyncs to the next frame', () => {
+  const reader = new BoundedLineReader(64);
+  const huge = Buffer.alloc(200, 0x78);
+  const events1 = reader.push(Buffer.concat([huge, Buffer.from('\n')]));
+  assert.deepEqual(events1.map(e => e.type), ['oversized']);
+  assert.ok(events1[0].prefix.length <= 64);
+  const events2 = reader.push(Buffer.from('{"jsonrpc":"2.0","id":9}\n'));
+  assert.deepEqual(events2, [{ type: 'line', data: Buffer.from('{"jsonrpc":"2.0","id":9}') }]);
+  // Frames split across chunks still reassemble.
+  const reader2 = new BoundedLineReader(1024);
+  assert.deepEqual(reader2.push(Buffer.from('{"a":')), []);
+  const events3 = reader2.push(Buffer.from('1}\n'));
+  assert.equal(events3[0].data.toString(), '{"a":1}');
+});
+
+test('WP07 transport error classifies safe metadata only and frame error is recoverable', () => {
+  assert.equal(safeToRetryMethod('initialize', {}), true);
+  assert.equal(safeToRetryMethod('tools/list', {}), true);
+  assert.equal(safeToRetryMethod('tools/call', { name: 'list_assets' }), true);
+  assert.equal(safeToRetryMethod('tools/call', { name: 'l2_worker_run' }), false);
+  assert.equal(safeToRetryMethod('ping', {}), false);
+  const lost = transportLostError(7, false, 1000);
+  assert.equal(lost.error.code, CODE_TRANSPORT_CONNECTION_LOST);
+  assert.equal(lost.error.data.safe_to_retry, false);
+  assert.equal(lost.error.data.recoverable, true);
+  assert.equal(lost.error.data.retryable, true);
+  assert.ok(lost.error.data.retry_after_ms > 0);
+  const big = frameTooLargeError('x');
+  assert.equal(big.error.code, -32011);
+  assert.equal(big.error.data.recoverable, true);
+  assert.equal(big.error.data.max_bytes, MAX_FRAME_BYTES);
+  assert.equal(MAX_FRAME_BYTES, 8 * 1024 * 1024);
+});
+
+test('WP07 serial dispatch hint applies to agy/Pi but not CC/Codex', () => {
+  assert.equal(isSerialDispatchCli('antigravity'), true);
+  assert.equal(isSerialDispatchCli('agy'), true);
+  assert.equal(isSerialDispatchCli('pi'), true);
+  assert.equal(isSerialDispatchCli('claude-code'), false);
+  assert.equal(isSerialDispatchCli('codex'), false);
+  const base = 'BASE GUIDANCE';
+  assert.equal(withDispatchGuidance('codex', base), base);
+  assert.equal(withDispatchGuidance('claude-code', base), base);
+  assert.match(withDispatchGuidance('pi', base), /serially/);
+  assert.match(withDispatchGuidance('antigravity', base), /Merge all related questions/);
+  assert.equal(withDispatchGuidance('pi', undefined), undefined);
+});
+
+test('WP07 host matrix inspects agy/codex/CC/Persona entirely under a temp HOME', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'wp07-host-matrix-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const env = { ...process.env, HOME: home };
+
+  // Empty fixture: every host reports its missing/warn state, no real HOME touched.
+  let matrix = inspectHostMatrix({ home, env, callTimeoutSeconds: 2400 });
+  const byId = Object.fromEntries(matrix.hosts.map(h => [h.id, h]));
+  assert.equal(byId.agy.registered, false);
+  assert.ok(byId.agy.findings.some(f => f.code === 'AGY_ASSET_KERNEL_NOT_REGISTERED'));
+  assert.equal(byId.persona.extensionOk, false);
+  assert.equal(byId['claude-code'].timeoutOk, true, 'plugin default idle timeout is above 2400');
+  assert.ok(byId['claude-code'].injectedIdleTimeoutSeconds > 2400);
+
+  // agy registered with an adequate timeout -> ok.
+  mkdirSync(join(home, '.gemini', 'config'), { recursive: true });
+  writeFileSync(join(home, '.gemini', 'config', 'mcp_config.json'), JSON.stringify({
+    mcpServers: { asset_kernel: { command: 'node', args: ['mcp.mjs'], timeoutSeconds: 2400 } },
+  }));
+  // agy with a too-low timeout -> warn.
+  const lowHome = mkdtempSync(join(tmpdir(), 'wp07-matrix-low-'));
+  t.after(() => rmSync(lowHome, { recursive: true, force: true }));
+  mkdirSync(join(lowHome, '.gemini', 'config'), { recursive: true });
+  writeFileSync(join(lowHome, '.gemini', 'config', 'mcp_config.json'), JSON.stringify({
+    mcpServers: { asset_kernel: { timeoutSeconds: 600 } },
+  }));
+  const lowMatrix = inspectHostMatrix({ home: lowHome, env: { ...env, HOME: lowHome }, callTimeoutSeconds: 2400 });
+  const lowAgy = lowMatrix.hosts.find(h => h.id === 'agy');
+  assert.equal(lowAgy.registered, true);
+  assert.equal(lowAgy.timeoutOk, false);
+  assert.ok(lowAgy.findings.some(f => f.code === 'AGY_TIMEOUT_TOO_LOW'));
+
+  // Codex static config with an aligned tool timeout is parsed.
+  mkdirSync(join(home, '.codex'), { recursive: true });
+  writeFileSync(join(home, '.codex', 'config.toml'), [
+    '[mcp_servers.asset_kernel]',
+    'command = "node"',
+    'tool_timeout_sec = 2400',
+  ].join('\n'));
+
+  // CC settings override below the floor -> warn.
+  mkdirSync(join(home, '.claude'), { recursive: true });
+  writeFileSync(join(home, '.claude', 'settings.json'), JSON.stringify({
+    env: { CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT: '1800' },
+  }));
+
+  // Persona extension manifest + a 0600 socket under a fixture XDG runtime dir.
+  const extDir = join(home, '.persona', 'extensions', 'installed', 'asset-kernel', '0.3.12');
+  mkdirSync(extDir, { recursive: true });
+  writeFileSync(join(extDir, 'persona-extension.json'), JSON.stringify({ id: 'asset-kernel', version: '0.3.12' }));
+  const runtimeDir = join(home, 'run');
+  const personaSockDir = join(runtimeDir, 'persona-asset-kernel');
+  mkdirSync(personaSockDir, { recursive: true });
+  const sockPath = join(personaSockDir, 'l1.sock');
+  const sockServer = createServer();
+  await new Promise((resolve, reject) => { sockServer.on('error', reject); sockServer.listen(sockPath, resolve); });
+  chmodSync(sockPath, 0o600);
+  t.after(() => new Promise(resolve => sockServer.close(resolve)));
+
+  matrix = inspectHostMatrix({ home, env: { ...env, XDG_RUNTIME_DIR: runtimeDir }, callTimeoutSeconds: 2400 });
+  const finalById = Object.fromEntries(matrix.hosts.map(h => [h.id, h]));
+  assert.equal(finalById.agy.status, 'ok');
+  assert.equal(finalById.codex.timeoutOk, true);
+  assert.equal(finalById['claude-code'].timeoutOk, false, 'settings 1800s must warn');
+  assert.ok(finalById['claude-code'].findings.some(f => f.code === 'CC_IDLE_TIMEOUT_TOO_LOW'));
+  assert.equal(finalById.persona.extensionOk, true);
+  assert.deepEqual(finalById.persona.installedVersions, ['0.3.12']);
+  assert.equal(finalById.persona.socketPresent, true);
+  assert.equal(finalById.persona.socketOk, true);
+  assert.equal(finalById.persona.status, 'ok');
+  const report = formatHostMatrix(matrix);
+  assert.match(report, /Host matrix/);
+  assert.match(report, /agy/);
+});
+
+test('WP07 runPreflightCheck embeds the host matrix and stays read-only', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'wp07-preflight-matrix-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const dir = mkdtempSync(join(tmpdir(), 'wp07-preflight-cfg-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const configPath = writeConfig(dir, { socket: join(dir, 'l1.sock'), bwrap, node });
+  const result = await runPreflightCheck({
+    configPath, home,
+    botmuxHome: join(home, '.botmux'),
+    env: { HOME: home, PATH: process.env.PATH },
+  });
+  assert.ok(result.hostMatrix);
+  assert.deepEqual(result.hostMatrix.hosts.map(h => h.id), ['agy', 'codex', 'claude-code', 'persona']);
+  // A missing fixture HOME must not create any host directories.
+  assert.equal(existsSync(join(home, '.gemini')), false);
+  assert.equal(existsSync(join(home, '.codex')), false);
+});
+
+test('WP07 spawned bridge emits progress ticks while a call is held and stops after response', async t => {
+  const { dir, socket } = fixture();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let release;
+  const kernel = await new Promise((resolve, reject) => {
+    const server = createServer(conn => {
+      let buffer = '';
+      conn.on('data', chunk => {
+        buffer += chunk.toString('utf8');
+        let nl;
+        while ((nl = buffer.indexOf('\n')) >= 0) {
+          const line = buffer.slice(0, nl);
+          buffer = buffer.slice(nl + 1);
+          if (!line.trim()) continue;
+          const req = JSON.parse(line);
+          const send = msg => conn.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, ...msg }) + '\n');
+          if (req.method === 'initialize') {
+            send({ result: { protocolVersion: '2024-11-05', serverInfo: { name: 'persona-asset-kernel' } } });
+          } else if (req.method === 'tools/list') {
+            send({ result: { tools: EXPECTED_L1_TOOLS.map(name => ({ name, inputSchema: { type: 'object' } })) } });
+          } else if (req.method === 'tools/call') {
+            release = () => send({ result: { isError: false, content: [{ type: 'text', text: 'done' }] } });
+          }
+        }
+      });
+    });
+    server.on('error', reject);
+    server.listen(socket, () => { chmodSync(socket, 0o600); resolve(server); });
+  });
+  const closeKernel = () => new Promise(resolve => {
+    kernel.closeAllConnections?.();
+    kernel.close(resolve);
+  });
+  t.after(() => { bridge.child.kill('SIGKILL'); return closeKernel(); });
+
+  const bridge = startBridge(['--socket', socket], { ASSET_KERNEL_BRIDGE_PROGRESS_MS: '30' });
+  bridge.send(initialize);
+  const initResp = await bridge.next(m => m.id === 1, 5000);
+  assert.equal(initResp.result.serverInfo.name, 'persona-asset-kernel');
+  bridge.send({
+    jsonrpc: '2.0', id: 2, method: 'tools/call',
+    params: { name: 'l2_worker_run', arguments: { mode: 'research', asset_ref: 'demo', task_brief: 'hold' }, _meta: { progressToken: 'tok-z' } },
+  });
+  const tick = await bridge.next(m => m.method === 'notifications/progress' && m.params?.progressToken === 'tok-z', 5000);
+  assert.ok(tick.params.progress >= 1);
+  await bridge.next(m => m.method === 'notifications/progress' && m.params?.progressToken === 'tok-z', 5000);
+  release();
+  const done = await bridge.next(m => m.id === 2 && m.result, 5000);
+  assert.equal(done.result.isError, false);
+  // Drain ticks already queued before the response, then assert no new tick.
+  await new Promise(resolve => setTimeout(resolve, 80));
+  bridge.lines.length = 0;
+  await new Promise(resolve => setTimeout(resolve, 200));
+  const lateProgress = bridge.lines.some(m => m.method === 'notifications/progress' && m.params?.progressToken === 'tok-z');
+  assert.equal(lateProgress, false, 'no progress frames after the final response');
+
+  // Deterministic teardown: stop the bridge before closing the kernel so its
+  // persistent connection cannot hold server.close() open.
+  bridge.child.kill('SIGKILL');
+  await Promise.race([bridge.exited, new Promise(resolve => setTimeout(resolve, 2000))]);
+  await closeKernel();
+});
+
+test('WP07 first connect failure exits 69 without retrying forever', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'wp07-missing-sock-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bridge = startBridge(['--socket', join(dir, 'l1.sock')]);
+  assert.equal(await bridge.exited, EXIT_KERNEL_UNAVAILABLE);
+});
+
+test('WP07 immediate stdin EOF during startup exits 0', async t => {
+  const { dir, socket } = fixture();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const kernel = await startKernel(socket);
+  t.after(() => kernel.close());
+  const bridge = startBridge(['--socket', socket]);
+  bridge.child.stdin.end();
+  const code = await Promise.race([
+    bridge.exited,
+    new Promise(resolve => setTimeout(() => resolve('TIMEOUT'), 8000)),
+  ]);
+  assert.equal(code, 0);
+});
+
+// ---------------------------------------------------------------------------
+// L2-WP4 (route 9): prompt ablation contract. The shipped prompts are the
+// single source of truth; these tests lock the red lines, the stable-code
+// manifest and the host-injection fingerprint so a future slimming edit or a
+// host wiring change cannot silently drop a contract. Mirrors
+// scripts/prompt-contract-check.sh and internal/sidecar/prompt_contract_test.go.
+// ---------------------------------------------------------------------------
+const WP4_REPO_ROOT = realpathSync(join(here, '..', '..'));
+const WP4_INSTRUCTIONS_PATH = join(WP4_REPO_ROOT, 'prompts', 'instructions.md');
+const WP4_SKILL_PATH = join(WP4_REPO_ROOT, 'skills', 'asset-kernel', 'SKILL.md');
+const WP4_MAX_INSTRUCTIONS_BYTES = 18_000;
+const WP4_L1_CODES = [
+  'ASSET_RAW_IDENTIFIER_DENIED',
+  'PLAN_A_ABS_PATH_DENIED',
+  'ASSET_REF_UNKNOWN',
+  'MODE_DENIED',
+  'INNER_LLM_POOL_DENIED',
+  'OUTBOUND_REDACTION_BLOCKED',
+  'CONTROL_PLANE_LEAK_BLOCKED',
+  'THINKING_BUDGET_EXHAUSTED',
+  'DOC_BASE_CHANGED',
+  'REQUEST_CANCELLED',
+  'WORKER_CALL_BUDGET_EXCEEDED',
+  'DOC_PARTIAL_COMMIT',
+  'DOC_WRITE_UNCERTAIN',
+  'DEADLINE_EXCEEDED',
+];
+const WP4_P0_SKILL_CODES = [
+  'DOC_WRITE_UNCERTAIN', 'ASSET_REF_UNKNOWN', 'MODE_DENIED',
+  'WORKER_CALL_BUDGET_EXCEEDED', 'CONTROL_PLANE_LEAK_BLOCKED', 'REQUEST_CANCELLED',
+];
+const WP4_ANCHORS = [
+  ['I1 tier red line', 'Never pass `caller_tier` or `tier`; caller tier is fixed by the transport (`l1.sock`).'],
+  ['I14 exact asset_ref', 'Address assets strictly by an exact registered `asset_ref` from `list_assets` (never a guessed directory name, worktree alias, package name, or raw document token).'],
+  ['I15 identifier list', 'never include host absolute paths, `~/` paths, URLs, SCP Git remotes, internal hostnames, IPv4 addresses, emails, credentials or tokens, verbatim source code blocks, diff hunks, or verbatim document paragraphs.'],
+  ['I15 raw keys', 'Never pass raw asset keys (`worktree`, `doc_id`, `target_path`, `repo_path`).'],
+  ['I16 send-time violation', 'Such an argument already counts as a boundary violation when sent, even though the kernel refuses it.'],
+  ['I16 CJK glue', '策略/capture/fail'],
+  ['I18 raw recovery', 'keep the registered `asset_ref`, and retry without quoting the rejected text.'],
+  ['I18 slash recovery field', 'Rewrite only that field with repository-relative paths without the leading slash or plain route names'],
+  ['I17 no fabrication', 'never fabricate file paths, revisions, contacts, or test results'],
+  ['I13 receipt counts', 'Never take counts from worker prose or `test_results`, never add across calls, and never round or estimate.'],
+  ['I13 unverified fallback', 'say the count is unverified instead of inventing a number'],
+  ['I9 committed flag', 'verification.doc_gate.committed == true'],
+  ['I9 integrity fields', '(`protected_intact`, `readback_ok`)'],
+  ['I9 uncertain readback', '`DOC_WRITE_UNCERTAIN` means acknowledged writes need readback verification'],
+];
+
+test('L2-WP4 shipped prompts keep every red-line anchor, all 14 codes and the byte ceiling', () => {
+  const instructions = readFileSync(WP4_INSTRUCTIONS_PATH, 'utf8');
+  const skill = readFileSync(WP4_SKILL_PATH, 'utf8');
+
+  for (const [group, needle] of WP4_ANCHORS) {
+    assert.ok(instructions.includes(needle), `instructions missing anchor ${group}`);
+  }
+  for (const code of WP4_L1_CODES) {
+    assert.ok(instructions.includes(code), `instructions missing code ${code}`);
+    assert.ok(skill.includes(code), `SKILL missing code ${code}`);
+  }
+  for (const code of WP4_P0_SKILL_CODES) {
+    assert.ok(skill.includes(code), `P0 SKILL sync missing ${code}`);
+  }
+  assert.ok(
+    Buffer.byteLength(instructions, 'utf8') <= WP4_MAX_INSTRUCTIONS_BYTES,
+    `instructions over ${WP4_MAX_INSTRUCTIONS_BYTES} bytes`,
+  );
+
+  const sha = createHash('sha256').update(instructions, 'utf8').digest('hex');
+  assert.equal(instructionsFingerprint(instructions), sha);
+  assert.equal(instructionsFingerprint(null), null);
+  assert.equal(instructionsFingerprint(''), null);
+});
+
+test('L2-WP4 host injection preserves anchors and fingerprints for serial and claude paths', () => {
+  // loadInstructions() trims the file; mirror that before injection.
+  const base = readFileSync(WP4_INSTRUCTIONS_PATH, 'utf8').trim();
+
+  const serial = withDispatchGuidance('pi', base);
+  assert.ok(serial.includes('Host execution mode: this CLI runs MCP tool calls serially.'));
+  for (const [group, needle] of WP4_ANCHORS) {
+    assert.ok(serial.includes(needle), `serial injection lost anchor ${group}`);
+  }
+  // Codex is not serial: the base text passes through untouched.
+  assert.equal(withDispatchGuidance('codex', base), base);
+
+  const claudeArgs = withL1Instructions('claude-code', ['claude', '--mcp-config', 'x.json'], base);
+  const joined = claudeArgs.join('\n');
+  for (const [group, needle] of WP4_ANCHORS) {
+    assert.ok(joined.includes(needle), `claude injection lost anchor ${group}`);
+  }
+  assert.equal(instructionsFingerprint(serial), createHash('sha256').update(serial, 'utf8').digest('hex'));
+});
+
+test('L2-WP4 bridge injects the shipped instructions into initialize and logs its sha256', async t => {
+  const { dir, socket } = fixture();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const kernel = await startKernel(socket);
+  t.after(() => kernel.close());
+
+  const base = readFileSync(WP4_INSTRUCTIONS_PATH, 'utf8').trim();
+  const expectedSha = instructionsFingerprint(base);
+  const expectedBytes = Buffer.byteLength(base, 'utf8');
+  const bridge = startBridge(['--socket', socket], { ASSET_KERNEL_L1_INSTRUCTIONS: base });
+  let stderr = '';
+  bridge.child.stderr.on('data', chunk => { stderr += chunk.toString('utf8'); });
+  t.after(() => { bridge.child.kill('SIGKILL'); });
+
+  bridge.send({
+    jsonrpc: '2.0', id: 1, method: 'initialize',
+    params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'wp4-contract', version: '1' } },
+  });
+  const init = await bridge.next(message => message.id === 1, 10_000);
+  assert.equal(init.result.instructions, base);
+  for (const [group, needle] of WP4_ANCHORS) {
+    assert.ok(init.result.instructions.includes(needle), `bridge initialize lost anchor ${group}`);
+  }
+
+  const deadline = Date.now() + 5_000;
+  while (!stderr.includes(`l1_instructions sha256=${expectedSha}`) && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  assert.match(
+    stderr,
+    new RegExp(`asset-kernel-bridge l1_instructions sha256=${expectedSha} bytes=${expectedBytes}`),
+    'bridge stderr must carry the exact injected-instruction fingerprint',
+  );
+  bridge.child.kill('SIGKILL');
+  await Promise.race([bridge.exited, new Promise(resolve => setTimeout(resolve, 2000))]);
+});
+
+test('L2-WP4 spawn plan and preflight report the injected instructions sha256', { skip: !bwrap && 'bwrap not installed' }, async t => {
+  const f = await sandboxFixture(t);
+  const contractConfig = writeConfig(f.dir, {
+    socket: f.socket, bwrap, node,
+    controlled_paths: [f.controlled],
+    instructions_file: WP4_INSTRUCTIONS_PATH,
+  });
+  const base = readFileSync(WP4_INSTRUCTIONS_PATH, 'utf8').trim();
+  const serial = withDispatchGuidance('pi', base);
+
+  const plan = await beforeAgentSpawn(
+    { cliId: 'pi', bin: '/bin/true', args: [], cwd: f.work, env: { HOME: f.home, PATH: process.env.PATH }, backendType: 'pty' },
+    { configPath: contractConfig },
+  );
+  assert.equal(plan.instructionsSha256, instructionsFingerprint(serial));
+  assert.equal(plan.env.ASSET_KERNEL_L1_INSTRUCTIONS, serial);
+  assert.ok(plan.env.ASSET_KERNEL_L1_INSTRUCTIONS.includes('never fabricate file paths'));
+
+  const report = await runPreflightCheck({
+    configPath: contractConfig,
+    home: f.home,
+    botmuxHome: join(f.home, '.botmux'),
+    env: { HOME: f.home, PATH: process.env.PATH },
+  });
+  assert.deepEqual(report.errors, [], report.errors.join('; '));
+  assert.equal(report.instructionsSha256, instructionsFingerprint(base));
+  assert.equal(report.instructionsBytes, Buffer.byteLength(base, 'utf8'));
+  assert.equal(report.serialInstructionsSha256, instructionsFingerprint(serial));
 });
 
 test('darwin APFS case-insensitive canonicalization via realpathSync.native blocks controlled-cwd and mismatched-case Seatbelt bypasses', { skip: !isDarwin || sandboxSkip }, async t => {

@@ -107,10 +107,11 @@ func TestAgentHarvestStripsNewBinariesAndScratchProbes(t *testing.T) {
 	write("calc/.tmp_check.txt", "probe\n")
 	write("bin/tool", elfBytes+"-rebuilt")
 
-	res, err := k.HarvestCopyResult(context.Background(), base, work, nil, nil, false)
+	plan, err := k.PlanCopyHarvest(context.Background(), base, work, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	res := plan.Result()
 	if !slices.Equal(res.ModifiedFiles, []string{"bin/tool", "calc/calc.go", "calc/calc_test.go"}) {
 		t.Fatalf("unexpected delta %v", res.ModifiedFiles)
 	}

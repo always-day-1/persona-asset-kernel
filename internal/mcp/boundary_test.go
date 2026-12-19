@@ -138,8 +138,8 @@ func TestTransportContractMatchesManifestAndDesign(t *testing.T) {
 	}
 	sortedAllow := slices.Clone(wantManifestAllow)
 	slices.Sort(sortedAllow)
-	if !slices.Equal(sortedAllow, AllowedL1Tools()) {
-		t.Fatalf("bridge allowlist drift: got %v want %v", AllowedL1Tools(), sortedAllow)
+	if !slices.Equal(sortedAllow, allowedL1Tools) {
+		t.Fatalf("bridge allowlist drift: got %v want %v", allowedL1Tools, sortedAllow)
 	}
 	design, err := os.ReadFile("../../DESIGN.md")
 	if err != nil {

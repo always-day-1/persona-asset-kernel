@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"math/rand"
 	"net/http"
 	"os"
 	"os/exec"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
 	"github.com/always-day-1/persona-asset-kernel/internal/procenv"
+	"github.com/always-day-1/persona-asset-kernel/internal/runid"
 )
 
 // CompletionRequest is a single stateless bounded call to an inner_llm pool.
@@ -79,28 +81,6 @@ type CompletionResponse struct {
 	proofs        []attemptProof
 }
 
-// AttemptTally accumulates the attempts (HTTP retries included) made by the
-// inner-LLM calls of one packet.
-type AttemptTally struct {
-	Total, Failed int
-	proofs        []attemptProof
-}
-
-// Add counts the attempts of one Complete call. Clients that do not report
-// attempts are counted as exactly one attempt.
-func (t *AttemptTally) Add(resp CompletionResponse, err error) {
-	n, f := resp.Attempts, resp.FailedAttempts
-	if n <= 0 {
-		n, f = 1, 0
-		if err != nil {
-			f = 1
-		}
-	}
-	t.Total += n
-	t.Failed += f
-	t.proofs = append(t.proofs, resp.proofs...)
-}
-
 // Attempt status values written to every trace line.
 const (
 	AttemptStatusOK    = "ok"
@@ -140,6 +120,9 @@ type Client interface {
 type Router struct {
 	cfg        config.InnerLLMConfig
 	httpClient *http.Client
+	now        func() time.Time
+	rng        *rand.Rand
+	wait       func(ctx context.Context, d time.Duration) error
 }
 
 // AgentPools reports whether a pool runs code-change packets as worktree
@@ -159,6 +142,9 @@ func NewRouter(cfg config.InnerLLMConfig) *Router {
 	return &Router{
 		cfg:        cfg,
 		httpClient: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		now:        time.Now,
+		rng:        rand.New(rand.NewSource(time.Now().UnixNano())),
+		wait:       waitBackoff,
 	}
 }
 
@@ -294,23 +280,28 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 		}
 		feedback := ""
 		if err == nil && req.FormatFeedback != nil {
-			feedback = req.FormatFeedback(resp.Content)
-			if feedback != "" {
-				resp.Content = ""
-				err = errors.New("INNER_OUTPUT_INVALID")
+			if IsOutputTruncated(resp.FinishReason) {
+				err = fmt.Errorf("%w: finish_reason=%s", ErrOutputTruncated, resp.FinishReason)
+			} else {
+				feedback = req.FormatFeedback(resp.Content)
+				if feedback != "" {
+					resp.Content = ""
+					err = errors.New("INNER_OUTPUT_INVALID")
+				}
 			}
 		}
 		resp.Audit = *audit
 		traceErr := recordLLMTrace(traceRecord{
-			required: r.cfg.RequireAudit,
-			tag:      req.TraceTag,
-			attempt:  attempt,
-			pool:     poolName,
-			model:    pool.Model,
-			kind:     kind,
-			duration: time.Since(attemptStart),
-			resp:     resp,
-			err:      err,
+			required:    r.cfg.RequireAudit,
+			tag:         req.TraceTag,
+			workerRunID: runid.FromContext(callCtx),
+			attempt:     attempt,
+			pool:        poolName,
+			model:       pool.Model,
+			kind:        kind,
+			duration:    time.Since(attemptStart),
+			resp:        resp,
+			err:         err,
 		})
 		if traceErr != nil {
 			failed++
@@ -333,14 +324,20 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 			}
 			continue
 		}
-		if witnessErr != nil || err == nil || !isTransientLLMError(err) || attempt == maxAttempts || repairs > 0 {
+		if witnessErr != nil || err == nil || callCtx.Err() != nil || !isTransientLLMError(err) || attempt == maxAttempts || repairs > 0 {
 			break
 		}
-		backoff := time.Duration(attempt) * 2 * time.Second
-		select {
-		case <-callCtx.Done():
+		var retryAfter time.Duration
+		if ue, ok := asUpstreamHTTPError(err); ok {
+			retryAfter = ue.RetryAfter
+		}
+		backoff := retryBackoff(attempt, retryAfter, r.rng)
+		if r.wait == nil {
+			r.wait = waitBackoff
+		}
+		if waitErr := r.wait(callCtx, backoff); waitErr != nil {
 			err = callCtx.Err()
-		case <-time.After(backoff):
+			break
 		}
 		if callCtx.Err() != nil {
 			break
@@ -377,6 +374,15 @@ func agentSessionLimit(pool config.LLMPoolConfig, spec *AgentSpec) time.Duration
 // a generic failure so L1 can retry with a narrower task or another pool.
 const CodeThinkingExhausted = "THINKING_BUDGET_EXHAUSTED"
 
+var ErrOutputTruncated = errors.New("INNER_OUTPUT_TRUNCATED")
+
+func IsOutputTruncated(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "max_tokens", "max_output_tokens", "length", "token_limit", "output_token_limit":
+		return true
+	}
+	return false
+}
 func errThinkingExhausted(stopReason string) error {
 	if stopReason == "" {
 		stopReason = "none"
@@ -399,8 +405,11 @@ func isTransientLLMError(err error) bool {
 	if err == nil {
 		return false
 	}
+	if ue, ok := asUpstreamHTTPError(err); ok {
+		return ue.Transient()
+	}
 	msg := err.Error()
-	for _, code := range []string{"status 429", "status 502", "status 503", "status 504", "connection reset", "EOF"} {
+	for _, code := range []string{"status 408", "status 429", "status 500", "status 502", "status 503", "status 504", "connection reset", "EOF"} {
 		if strings.Contains(msg, code) {
 			return true
 		}
@@ -419,11 +428,6 @@ func auditFrom(ctx context.Context) *CallAudit {
 		return a
 	}
 	return &CallAudit{}
-}
-
-func sha256Hex(b []byte) string {
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
 }
 
 // hashingBody tees the response body into a SHA-256 digest as it is read.
@@ -463,19 +467,21 @@ func captureHTTP(a *CallAudit, resp *http.Response) {
 }
 
 type traceRecord struct {
-	required bool
-	tag      string
-	attempt  int
-	pool     string
-	model    string
-	kind     string
-	duration time.Duration
-	resp     CompletionResponse
-	err      error
+	required    bool
+	tag         string
+	workerRunID string
+	attempt     int
+	pool        string
+	model       string
+	kind        string
+	duration    time.Duration
+	resp        CompletionResponse
+	err         error
 }
 
 var upstreamIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 var traceTagPattern = regexp.MustCompile(`^[A-Za-z0-9._:/-]{1,128}$`)
+var workerRunIDPattern = regexp.MustCompile(`^wr_[A-Za-z0-9_]{1,96}$`)
 
 // recordLLMTrace appends one audit line per attempt to
 // $ASSET_KERNEL_LLM_TRACE_FILE. Every line carries an RFC3339 timestamp, the
@@ -516,12 +522,16 @@ func recordLLMTrace(t traceRecord) error {
 	if !traceTagPattern.MatchString(t.tag) {
 		t.tag = ""
 	}
+	if !workerRunIDPattern.MatchString(t.workerRunID) {
+		t.workerRunID = ""
+	}
 	if !upstreamIDPattern.MatchString(t.resp.FinishReason) {
 		t.resp.FinishReason = ""
 	}
 	rec := map[string]any{
 		"ts":                    time.Now().UTC().Format(time.RFC3339Nano),
 		"trace_tag":             t.tag,
+		"worker_run_id":         t.workerRunID,
 		"attempt_id":            a.AttemptID,
 		"audit_required":        t.required,
 		"attempt":               t.attempt,
@@ -545,7 +555,7 @@ func recordLLMTrace(t traceRecord) error {
 		"completion_tokens":     t.resp.Usage.CompletionTokens,
 		"total_tokens":          t.resp.Usage.TotalTokens,
 		"content_chars":         len(t.resp.Content),
-		"content_sha256":        sha256Hex([]byte(t.resp.Content)),
+		"content_sha256":        SHA256Hex([]byte(t.resp.Content)),
 		"slice_audit":           normAudit.SliceAudit,
 		"slice_manifest_sha256": normAudit.SliceManifestSHA256,
 		"slice_count":           normAudit.SliceCount,
@@ -601,7 +611,7 @@ func (r *Router) callOpenAICompatible(ctx context.Context, poolName string, pool
 		return CompletionResponse{}, err
 	}
 	audit := auditFrom(ctx)
-	audit.RequestSHA256 = sha256Hex(payload)
+	audit.RequestSHA256 = SHA256Hex(payload)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, pool.Endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return CompletionResponse{}, err
@@ -624,7 +634,10 @@ func (r *Router) callOpenAICompatible(ctx context.Context, poolName string, pool
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		_, _ = io.ReadAll(io.LimitReader(body, 4096))
-		return CompletionResponse{}, fmt.Errorf("inner_llm http status %d", resp.StatusCode)
+		return CompletionResponse{}, &UpstreamHTTPError{
+			Status:     resp.StatusCode,
+			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), r.now()),
+		}
 	}
 
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
@@ -772,7 +785,7 @@ func (r *Router) callAnthropicMessages(ctx context.Context, poolName string, poo
 		return CompletionResponse{}, err
 	}
 	audit := auditFrom(ctx)
-	audit.RequestSHA256 = sha256Hex(payload)
+	audit.RequestSHA256 = SHA256Hex(payload)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, pool.Endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return CompletionResponse{}, err
@@ -796,7 +809,10 @@ func (r *Router) callAnthropicMessages(ctx context.Context, poolName string, poo
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		_, _ = io.ReadAll(io.LimitReader(body, 4096))
-		return CompletionResponse{}, fmt.Errorf("inner_llm http status %d", resp.StatusCode)
+		return CompletionResponse{}, &UpstreamHTTPError{
+			Status:     resp.StatusCode,
+			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), r.now()),
+		}
 	}
 
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
@@ -960,17 +976,25 @@ func (r *Router) callCommand(ctx context.Context, poolName string, pool config.L
 		return CompletionResponse{}, err
 	}
 	audit := auditFrom(ctx)
-	audit.RequestSHA256 = sha256Hex(inBytes)
+	audit.RequestSHA256 = SHA256Hex(inBytes)
 	cmd.Stdin = bytes.NewReader(inBytes)
 	cmd.Env = procenv.Scrubbed(os.Environ())
 	stdout := procenv.LimitedBuffer{Max: commandOutputLimit}
 	stderr := procenv.LimitedBuffer{Max: commandStderrLimit}
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
+	procenv.ConfigureProcessGroup(cmd)
 	runErr := cmd.Run()
-	audit.ResponseSHA256 = sha256Hex(stdout.Bytes())
+	procenv.KillProcessGroup(cmd)
+	audit.ResponseSHA256 = SHA256Hex(stdout.Bytes())
 	audit.ResponseBytes = int64(stdout.Len())
 	if runErr != nil {
+		// Cmd.Wait reports ExitError ("signal: killed") before the context cause
+		// that killed the process. Join both so errors.Is(err, context.Canceled/
+		// DeadlineExceeded) works while the exit diagnostic stays in-process.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return CompletionResponse{}, fmt.Errorf("inner_llm command interrupted: %w", errors.Join(ctxErr, runErr))
+		}
 		return CompletionResponse{}, fmt.Errorf("inner_llm command failed: %w", runErr)
 	}
 	if stdout.Exceeded() {

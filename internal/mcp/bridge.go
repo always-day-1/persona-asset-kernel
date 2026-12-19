@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -20,6 +21,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/always-day-1/persona-asset-kernel/internal/version"
 )
 
 const (
@@ -29,11 +32,36 @@ const (
 	DefaultBridgeSocketEnv = "ASSET_KERNEL_L1_SOCKET"
 	DefaultBridgePolicyEnv = "ASSET_KERNEL_L1_POLICY"
 
-	defaultBridgeHandshakeTimeout  = 5 * time.Second
-	defaultBridgeReconnectAttempts = 5
-	defaultBridgeReconnectBase     = 200 * time.Millisecond
-	maxBridgeLineBytes             = 16 * 1024 * 1024
+	defaultBridgeHandshakeTimeout = 5 * time.Second
+	defaultBridgeReconnectBase    = 200 * time.Millisecond
+	// defaultBridgeReconnectMaxDelay caps the post-connect exponential backoff.
+	defaultBridgeReconnectMaxDelay = 5 * time.Second
+	// defaultProgressInterval is the keepalive cadence for in-flight calls that
+	// carried params._meta.progressToken. Tests inject a shorter interval.
+	defaultProgressInterval = 60 * time.Second
+	// defaultRetryAfterMS advises hosts when to retry a transport-lost call.
+	defaultRetryAfterMS = 1000
 )
+
+// MaxJSONFrameBytes is the single NDJSON frame limit shared by the Go bridge,
+// the Node bridge and the kernel Scanner. It is 8 MiB: frames larger than this
+// are rejected with a recoverable error without tearing the connection down, so
+// a 9-16 MiB frame cannot force a reconnect that resets the session budget.
+const MaxJSONFrameBytes = 8 * 1024 * 1024
+
+// JSON-RPC error codes for bridge transport semantics. -32010 separates a
+// recoverable transport loss from the policy-forbidden -32001; -32011 marks a
+// frame that exceeded MaxJSONFrameBytes on a connection that stays alive.
+const (
+	CodeTransportConnectionLost = -32010
+	CodeFrameTooLarge           = -32011
+)
+
+// FrameTooLargeMessage is the stable machine message for oversized frames.
+const FrameTooLargeMessage = "JSON_FRAME_TOO_LARGE"
+
+// TransportLostMessage is the stable machine message for a lost upstream.
+const TransportLostMessage = "KERNEL_TRANSPORT_CONNECTION_LOST"
 
 // allowedL1Tools is the sorted 2-tool L1 allowlist enforced by the bridge.
 var allowedL1Tools = []string{
@@ -46,11 +74,6 @@ var allowedWorkerModes = []string{
 	"code",
 	"doc",
 	"research",
-}
-
-// AllowedL1Tools returns a sorted copy of the exact L1 bridge tool allowlist.
-func AllowedL1Tools() []string {
-	return slices.Clone(allowedL1Tools)
 }
 
 func isAllowedL1Tool(name string) bool {
@@ -105,38 +128,6 @@ func preflightDigest(salt, value string) string {
 	_, _ = h.Write([]byte{0})
 	_, _ = io.WriteString(h, value)
 	return hex.EncodeToString(h.Sum(nil))[:32]
-}
-
-// EncodePreflightPolicy encodes lowercase entries (length >= 4) using the same
-// base64url salted-digest format as integrations/botmux/mcp.mjs.
-func EncodePreflightPolicy(entries []string, salt string) string {
-	seenVals := make(map[string]struct{}, len(entries))
-	seenSizes := make(map[int]struct{})
-	var sizes []int
-	var digests []string
-	for _, entry := range entries {
-		lower := strings.ToLower(entry)
-		rlen := len([]rune(lower))
-		if rlen < 4 {
-			continue
-		}
-		if _, dup := seenVals[lower]; dup {
-			continue
-		}
-		seenVals[lower] = struct{}{}
-		if _, ok := seenSizes[rlen]; !ok {
-			seenSizes[rlen] = struct{}{}
-			sizes = append(sizes, rlen)
-		}
-		digests = append(digests, preflightDigest(salt, lower))
-	}
-	slices.Sort(sizes)
-	payload, _ := json.Marshal(map[string]any{
-		"salt":    salt,
-		"sizes":   sizes,
-		"digests": digests,
-	})
-	return base64.RawURLEncoding.EncodeToString(payload)
 }
 
 // ParsePreflightPolicy decodes an optional ASSET_KERNEL_L1_POLICY token.
@@ -220,55 +211,37 @@ func matchesEnterpriseHost(value string) bool {
 	return false
 }
 
-// PreflightL1Args inspects tools/call arguments before sending to l1.sock.
-// It returns true when a raw path, URL, enterprise host, token, raw-asset key,
-// or salted policy digest is detected.
-func PreflightL1Args(args json.RawMessage, policy *PreflightPolicy) bool {
+// PreflightL1ArgsField is the attributing variant: it returns the first
+// offending field path (for example task_brief or focus_questions[1]), or ""
+// when the arguments are clean. Malformed arguments attribute to "arguments".
+func PreflightL1ArgsField(args json.RawMessage, policy *PreflightPolicy) string {
 	trimmed := bytes.TrimSpace(args)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return false
+		return ""
 	}
 	var top map[string]json.RawMessage
 	if json.Unmarshal(trimmed, &top) == nil {
 		for key := range top {
 			if strings.EqualFold(key, "worktree") || strings.EqualFold(key, "doc_id") ||
 				strings.EqualFold(key, "target_path") || strings.EqualFold(key, "repo_path") {
-				return true
+				return key
 			}
 		}
 	}
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	for {
-		tok, err := dec.Token()
-		if err != nil {
-			return err != io.EOF
-		}
-		if s, ok := tok.(string); ok {
-			if requestPath.MatchString(s) || matchesEnterpriseHost(s) || bridgeRawToken.MatchString(s) || policy.matches(s) {
-				return true
-			}
-		}
-	}
+	field := firstViolatingStringField(trimmed, func(s string) bool {
+		return requestPath.MatchString(s) || matchesEnterpriseHost(s) || bridgeRawToken.MatchString(s) || policy.matches(s)
+	})
+	return field
 }
 
-func bridgeRawIdentifierDenied(id json.RawMessage) *rpcResponse {
-	const hint = "Remove host paths, links, host names and credentials from text. Retry with a registered asset_ref from list_assets and relative file names."
-	return &rpcResponse{
-		JSONRPC: "2.0",
-		ID:      id,
-		Result: map[string]any{
-			"isError": true,
-			"content": []map[string]any{
-				{"type": "text", "text": errRawIdentifier.Error()},
-				{"type": "text", "text": hint},
-			},
-			"structuredContent": map[string]any{
-				"code":        errRawIdentifier.Error(),
-				"recoverable": true,
-				"hint":        hint,
-			},
-		},
+func bridgeRawIdentifierDenied(id json.RawMessage, field string) *rpcResponse {
+	if strings.TrimSpace(field) == "" {
+		field = "arguments"
 	}
+	return recoveryProblem(errRawIdentifier.Error(), field, "RAW_IDENTIFIER_DENIED").
+		withAction(actionRewriteField).
+		withHint(rawIdentifierHint).
+		response(context.Background(), id, "l2_worker_run")
 }
 
 // RegisteredRefs holds the registered asset_ref handle set learned from the L1
@@ -389,27 +362,11 @@ func PreflightL1RegisteredRefs(toolName string, args json.RawMessage, refs *Regi
 
 func bridgeInvalidMode(id json.RawMessage) *rpcResponse {
 	const hint = "mode must be one of: research, doc, code."
-	return &rpcResponse{
-		JSONRPC: "2.0",
-		ID:      id,
-		Result: map[string]any{
-			"isError": true,
-			"content": []map[string]any{
-				{"type": "text", "text": "INVALID_ARGUMENTS"},
-				{"type": "text", "text": "CHECK_MODE"},
-				{"type": "text", "text": "NOT_IN_ENUM"},
-			},
-			"structuredContent": map[string]any{
-				"code":        "INVALID_ARGUMENTS",
-				"error_code":  "INVALID_ARGUMENTS",
-				"field":       "mode",
-				"reason":      "NOT_IN_ENUM",
-				"allowed":     slices.Clone(allowedWorkerModes),
-				"recoverable": true,
-				"hint":        hint,
-			},
-		},
-	}
+	return recoveryProblem("INVALID_ARGUMENTS", "mode", "NOT_IN_ENUM").
+		withAllowed(allowedWorkerModes...).
+		withAction(actionRewriteField).
+		withHint(hint).
+		response(context.Background(), id, "l2_worker_run")
 }
 
 func bridgeUnregisteredRef(id json.RawMessage, allowed []string) *rpcResponse {
@@ -418,27 +375,11 @@ func bridgeUnregisteredRef(id json.RawMessage, allowed []string) *rpcResponse {
 		allowedLabel = strings.Join(allowed, ", ")
 	}
 	hint := fmt.Sprintf("Use only a registered asset_ref handle from list_assets (%s) verbatim; never pass a guessed repo, directory, worktree, or document name.", allowedLabel)
-	return &rpcResponse{
-		JSONRPC: "2.0",
-		ID:      id,
-		Result: map[string]any{
-			"isError": true,
-			"content": []map[string]any{
-				{"type": "text", "text": errRefUnknown.Error()},
-				{"type": "text", "text": "CHECK_ASSET_REF"},
-				{"type": "text", "text": "UNREGISTERED_REF"},
-			},
-			"structuredContent": map[string]any{
-				"code":        errRefUnknown.Error(),
-				"error_code":  errRefUnknown.Error(),
-				"field":       "asset_ref",
-				"reason":      "UNREGISTERED_REF",
-				"allowed":     allowed,
-				"recoverable": true,
-				"hint":        hint,
-			},
-		},
-	}
+	return recoveryProblem(errRefUnknown.Error(), "asset_ref", "UNREGISTERED_REF").
+		withAllowed(allowed...).
+		withAction(actionUseListAssets).
+		withHint(hint).
+		response(context.Background(), id, "l2_worker_run")
 }
 
 func trustedBridgeOwner(info os.FileInfo) bool {
@@ -523,7 +464,10 @@ func CheckBridgeSocket(socketPath string) error {
 	return checkAncestorChain(resolvedParent, false)
 }
 
-var defaultBridgeInitParams = json.RawMessage(`{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"persona-asset-kernel-bridge","version":"0.3.12"}}`)
+var defaultBridgeInitParams = json.RawMessage(fmt.Sprintf(
+	`{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"persona-asset-kernel-bridge","version":%q}}`,
+	version.Version,
+))
 
 type bridgeConn struct {
 	conn *net.UnixConn
@@ -666,7 +610,7 @@ func bridgeHandshake(ctx context.Context, conn *bridgeConn, initParams json.RawM
 		}
 		wantID := canonicalID(json.RawMessage(fmt.Sprintf("%q", id)))
 		for {
-			line, err := readBoundedLine(reader, maxBridgeLineBytes)
+			line, err := readBoundedLine(reader, MaxJSONFrameBytes)
 			if err != nil {
 				return nil, err
 			}
@@ -711,52 +655,192 @@ func bridgeHandshake(ctx context.Context, conn *bridgeConn, initParams json.RawM
 	return verifyToolsListResult(listResult)
 }
 
+// errFrameTooLarge is returned by readBoundedLine when a frame exceeds maxBytes.
+var errFrameTooLarge = errors.New("json-rpc frame exceeds maximum size")
+
 func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
+	line, tooLarge, err := readFrameLine(r, maxBytes)
+	if tooLarge {
+		return line, errFrameTooLarge
+	}
+	return line, err
+}
+
+// readFrameLine reads one NDJSON line bounded by maxBytes. When the line is too
+// large it keeps draining the remainder of the line so the caller can stay on
+// the same connection and resynchronize at the next newline. The returned prefix
+// is at most maxBytes and may be used for best-effort id extraction.
+func readFrameLine(r *bufio.Reader, maxBytes int) (prefix []byte, tooLarge bool, err error) {
 	var buf []byte
 	for {
-		frag, isPrefix, err := r.ReadLine()
+		frag, isPrefix, readErr := r.ReadLine()
 		if len(frag) > 0 {
-			if len(buf)+len(frag) > maxBytes {
-				return nil, errors.New("json-rpc frame exceeds maximum size")
+			if !tooLarge && len(buf)+len(frag) <= maxBytes {
+				buf = append(buf, frag...)
+			} else {
+				tooLarge = true
 			}
-			buf = append(buf, frag...)
 		}
-		if err != nil {
-			if errors.Is(err, io.EOF) && len(buf) > 0 {
-				return buf, nil
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) && len(buf) > 0 && !tooLarge {
+				return buf, false, nil
 			}
-			return nil, err
+			return buf, tooLarge, readErr
 		}
 		if !isPrefix {
-			return buf, nil
+			return buf, tooLarge, nil
 		}
 	}
 }
 
+// extractRPCID best-effort recovers the JSON-RPC id from a truncated frame
+// prefix, so an oversized request still gets a response addressed to its id.
+func extractRPCID(prefix []byte) json.RawMessage {
+	var env struct {
+		ID json.RawMessage `json:"id"`
+	}
+	if json.Unmarshal(bytes.TrimSpace(prefix), &env) == nil && len(bytes.TrimSpace(env.ID)) > 0 {
+		return slices.Clone(env.ID)
+	}
+	// Field order is not guaranteed; scan the prefix for a leading "id".
+	re := regexp.MustCompile(`"id"\s*:\s*("(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)`)
+	if m := re.FindSubmatch(prefix); len(m) == 2 {
+		return slices.Clone(m[1])
+	}
+	return json.RawMessage("null")
+}
+
+// frameTooLargeResponse builds the recoverable error for an oversized frame.
+func frameTooLargeResponse(id json.RawMessage) *rpcResponse {
+	if len(bytes.TrimSpace(id)) == 0 {
+		id = json.RawMessage("null")
+	}
+	return rpcErr(id, CodeFrameTooLarge, FrameTooLargeMessage, map[string]any{
+		"reason":      "frame_too_large",
+		"recoverable": true,
+		"retryable":   true,
+		"max_bytes":   MaxJSONFrameBytes,
+	})
+}
+
+// transportLostResponse builds the split transport error. safeToRetry is true
+// only for the idempotent metadata calls the bridge may retry once.
+func transportLostResponse(id json.RawMessage, safeToRetry bool, retryAfterMS int) *rpcResponse {
+	if len(bytes.TrimSpace(id)) == 0 {
+		id = json.RawMessage("null")
+	}
+	if retryAfterMS <= 0 {
+		retryAfterMS = defaultRetryAfterMS
+	}
+	return rpcErr(id, CodeTransportConnectionLost, TransportLostMessage, map[string]any{
+		"reason":         "transport_connection_lost",
+		"recoverable":    true,
+		"retryable":      true,
+		"safe_to_retry":  safeToRetry,
+		"retry_after_ms": retryAfterMS,
+	})
+}
+
+// safeToRetryMethod reports whether a lost request is one of the read-only
+// metadata calls allowed a single reconnect-after retry. l2_worker_run is
+// never safe to auto-retry because it may execute writes and spend budget.
+func safeToRetryMethod(method string, params json.RawMessage) bool {
+	switch method {
+	case "initialize", "tools/list":
+		return true
+	case "tools/call":
+		var call struct {
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(params, &call) == nil {
+			return call.Name == "list_assets"
+		}
+	}
+	return false
+}
+
+// bridgeInstanceID returns a fresh random stable bridge identity.
+func bridgeInstanceID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		// rand.Read on /dev/urandom failing is not recoverable; fall back to a
+		// time-based identifier rather than crashing the bridge.
+		return fmt.Sprintf("bridge-%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
+}
+
 // BridgeOptions configures the stdio <-> l1.sock MCP bridge.
 type BridgeOptions struct {
-	SocketPath        string
-	Policy            *PreflightPolicy
-	HandshakeTimeout  time.Duration
+	SocketPath string
+	Policy     *PreflightPolicy
+	// HandshakeTimeout bounds each dial/initialize/tools-list round trip.
+	HandshakeTimeout time.Duration
+	// ReconnectAttempts caps reconnect attempts after the first successful
+	// connect. Zero means continuous reconnection with exponential backoff.
 	ReconnectAttempts int
 	ReconnectBase     time.Duration
-	Log               io.Writer
+	// ReconnectMaxDelay caps the exponential backoff (default 5 s).
+	ReconnectMaxDelay time.Duration
+	// ReconnectMaxElapsed, when positive, gives up after this total retry
+	// window. Production callers that set it should use a value >= 5 minutes.
+	ReconnectMaxElapsed time.Duration
+	// ProgressInterval is the keepalive cadence for in-flight calls carrying
+	// params._meta.progressToken (default 60 s; tests inject a short tick).
+	ProgressInterval time.Duration
+	// InstanceID is the stable bridge identity sent in initialize so the
+	// kernel keeps the per-session worker budget across reconnects. Empty
+	// generates a random id for this bridge process.
+	InstanceID string
+	Log        io.Writer
 }
 
 func (o BridgeOptions) withDefaults() BridgeOptions {
 	if o.HandshakeTimeout <= 0 {
 		o.HandshakeTimeout = defaultBridgeHandshakeTimeout
 	}
-	if o.ReconnectAttempts <= 0 {
-		o.ReconnectAttempts = defaultBridgeReconnectAttempts
-	}
 	if o.ReconnectBase <= 0 {
 		o.ReconnectBase = defaultBridgeReconnectBase
+	}
+	if o.ReconnectMaxDelay <= 0 {
+		o.ReconnectMaxDelay = defaultBridgeReconnectMaxDelay
+	}
+	if o.ProgressInterval <= 0 {
+		o.ProgressInterval = defaultProgressInterval
+	}
+	if o.InstanceID == "" {
+		o.InstanceID = bridgeInstanceID()
 	}
 	if o.Log == nil {
 		o.Log = os.Stderr
 	}
 	return o
+}
+
+// reconnectDelay returns the backoff for the given attempt, capped at maxDelay.
+func (o BridgeOptions) reconnectDelay(attempt int) time.Duration {
+	if attempt <= 0 {
+		return 0
+	}
+	delay := o.ReconnectBase << attempt
+	if delay <= 0 || delay > o.ReconnectMaxDelay {
+		return o.ReconnectMaxDelay
+	}
+	return delay
+}
+
+type progressWatch struct {
+	cancel context.CancelFunc
+}
+
+// queuedRequest is a read-only metadata request lost on a dead connection and
+// awaiting its single post-reconnect retry.
+type queuedRequest struct {
+	idKey  string
+	rawID  json.RawMessage
+	method string
+	params json.RawMessage
+	frame  []byte
 }
 
 type bridgeRunner struct {
@@ -775,6 +859,12 @@ type bridgeRunner struct {
 	lastInit       json.RawMessage
 	pending        map[string]json.RawMessage
 	pendingKind    map[string]string
+	pendingMethod  map[string]string
+	pendingParams  map[string]json.RawMessage
+	pendingFrame   map[string][]byte
+	progress       map[string]*progressWatch
+	retried        map[string]bool
+	retryQueue     []queuedRequest
 	fatalErr       error
 
 	fatalCh   chan error
@@ -814,10 +904,140 @@ func (b *bridgeRunner) failFatal(err error) {
 	b.cancel()
 }
 
+func (b *bridgeRunner) startProgress(idKey string, params json.RawMessage) {
+	if idKey == "" {
+		return
+	}
+	var p struct {
+		Meta *struct {
+			ProgressToken json.RawMessage `json:"progressToken"`
+		} `json:"_meta"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil || p.Meta == nil {
+		return
+	}
+	token := json.RawMessage(bytes.TrimSpace(p.Meta.ProgressToken))
+	if len(token) == 0 || bytes.Equal(token, []byte("null")) {
+		return
+	}
+	token = slices.Clone(token)
+	ctx, cancel := context.WithCancel(b.ctx)
+	watch := &progressWatch{cancel: cancel}
+	b.mu.Lock()
+	if b.progress == nil {
+		b.progress = make(map[string]*progressWatch)
+	}
+	if old := b.progress[idKey]; old != nil {
+		old.cancel()
+	}
+	b.progress[idKey] = watch
+	b.mu.Unlock()
+
+	go func() {
+		ticker := time.NewTicker(b.opts.ProgressInterval)
+		defer ticker.Stop()
+		progress := 0
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				progress++
+				// Re-check cancellation while holding the output lock so a
+				// tick that raced the final response can never be written
+				// after it: the response path cancels before taking outMu.
+				b.writeProgressIfActive(ctx, map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "notifications/progress",
+					"params": map[string]any{
+						"progressToken": token,
+						"progress":      progress,
+					},
+				})
+			}
+		}
+	}()
+}
+
+func (b *bridgeRunner) writeProgressIfActive(ctx context.Context, v any) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return
+	}
+	b.outMu.Lock()
+	defer b.outMu.Unlock()
+	select {
+	case <-ctx.Done():
+		return
+	default:
+	}
+	buf := make([]byte, len(raw)+1)
+	copy(buf, raw)
+	buf[len(raw)] = '\n'
+	_, _ = b.out.Write(buf)
+}
+
+func (b *bridgeRunner) stopProgress(idKey string) {
+	if idKey == "" {
+		return
+	}
+	b.mu.Lock()
+	watch := b.progress[idKey]
+	delete(b.progress, idKey)
+	b.mu.Unlock()
+	if watch != nil {
+		watch.cancel()
+	}
+}
+
+// trackPending records an in-flight request so a connection loss can classify
+// it and either answer -32010 or queue it for one safe retry.
+func (b *bridgeRunner) trackPending(idKey string, rawID json.RawMessage, method string, params, frame []byte) {
+	if idKey == "" {
+		return
+	}
+	b.mu.Lock()
+	b.pending[idKey] = slices.Clone(rawID)
+	b.pendingMethod[idKey] = method
+	b.pendingParams[idKey] = slices.Clone(params)
+	b.pendingFrame[idKey] = slices.Clone(frame)
+	if method == "initialize" || method == "tools/list" {
+		b.pendingKind[idKey] = method
+	}
+	b.mu.Unlock()
+}
+
+// resolvePending removes a request when its final response arrives and stops
+// its progress ticker.
+func (b *bridgeRunner) resolvePending(idKey string) (kind string) {
+	b.mu.Lock()
+	kind = b.pendingKind[idKey]
+	delete(b.pending, idKey)
+	delete(b.pendingKind, idKey)
+	delete(b.pendingMethod, idKey)
+	delete(b.pendingParams, idKey)
+	delete(b.pendingFrame, idKey)
+	delete(b.retried, idKey)
+	b.mu.Unlock()
+	b.stopProgress(idKey)
+	return kind
+}
+
 func (b *bridgeRunner) readUpstream(ctx context.Context, conn *bridgeConn) {
 	reader := bufio.NewReaderSize(conn.conn, 64*1024)
 	for {
-		line, err := readBoundedLine(reader, maxBridgeLineBytes)
+		line, tooLarge, err := readFrameLine(reader, MaxJSONFrameBytes)
+		if tooLarge {
+			// The oversized line has already been drained to its newline; stay
+			// on this connection and answer the request with a recoverable error.
+			id := extractRPCID(line)
+			idKey := canonicalID(id)
+			if idKey != "" {
+				b.resolvePending(idKey)
+			}
+			_ = b.writeJSON(frameTooLargeResponse(id))
+			continue
+		}
 		if err != nil {
 			break
 		}
@@ -828,11 +1048,7 @@ func (b *bridgeRunner) readUpstream(ctx context.Context, conn *bridgeConn) {
 		var env rpcEnvelope
 		if json.Unmarshal(trimmed, &env) == nil && env.Method == "" && len(env.ID) > 0 {
 			idKey := canonicalID(env.ID)
-			b.mu.Lock()
-			kind := b.pendingKind[idKey]
-			delete(b.pending, idKey)
-			delete(b.pendingKind, idKey)
-			b.mu.Unlock()
+			kind := b.resolvePending(idKey)
 
 			if kind == "initialize" && env.Error == nil {
 				if err := verifyInitializeResult(env.Result); err != nil {
@@ -862,6 +1078,23 @@ func (b *bridgeRunner) readUpstream(ctx context.Context, conn *bridgeConn) {
 		}
 	}
 
+	b.handleConnLost(conn)
+}
+
+type lostRequest struct {
+	idKey  string
+	rawID  json.RawMessage
+	method string
+	params json.RawMessage
+	frame  []byte
+}
+
+// handleConnLost performs the once-only transition away from a dead upstream
+// connection: unsafe in-flight calls get -32010 immediately, idempotent
+// metadata calls are queued for exactly one post-reconnect retry, and a
+// continuous reconnect loop is started unless stdin ended or a fatal error is
+// already set.
+func (b *bridgeRunner) handleConnLost(conn *bridgeConn) {
 	_ = conn.close()
 
 	b.mu.Lock()
@@ -870,23 +1103,58 @@ func (b *bridgeRunner) readUpstream(ctx context.Context, conn *bridgeConn) {
 		return
 	}
 	b.upstream = nil
-	lostIDs := make([]json.RawMessage, 0, len(b.pending))
-	for _, rawID := range b.pending {
-		lostIDs = append(lostIDs, rawID)
+	lost := make([]lostRequest, 0, len(b.pending))
+	for idKey, rawID := range b.pending {
+		lost = append(lost, lostRequest{
+			idKey:  idKey,
+			rawID:  rawID,
+			method: b.pendingMethod[idKey],
+			params: b.pendingParams[idKey],
+			frame:  b.pendingFrame[idKey],
+		})
 	}
 	clear(b.pending)
 	clear(b.pendingKind)
+	clear(b.pendingMethod)
+	clear(b.pendingParams)
+	clear(b.pendingFrame)
 	stdinDone := b.stdinDone
 	alreadyFatal := b.fatalErr != nil
-	if !stdinDone && !alreadyFatal && ctx.Err() == nil && !b.reconnecting {
+	startReconnect := !stdinDone && !alreadyFatal && b.ctx.Err() == nil && !b.reconnecting
+	if startReconnect {
 		b.reconnecting = true
 		b.reconnCh = make(chan struct{})
-		go b.reconnectLoop(ctx)
 	}
 	b.mu.Unlock()
 
-	for _, id := range lostIDs {
-		_ = b.writeJSON(rpcErr(id, CodeTierMethodForbidden, "KERNEL_CONNECTION_LOST", nil))
+	var retryQueue []queuedRequest
+	for _, req := range lost {
+		b.mu.Lock()
+		alreadyRetried := b.retried[req.idKey]
+		delete(b.retried, req.idKey)
+		b.mu.Unlock()
+		safe := safeToRetryMethod(req.method, req.params) && len(req.frame) > 0 && !alreadyRetried
+		if safe {
+			retryQueue = append(retryQueue, queuedRequest{
+				idKey:  req.idKey,
+				rawID:  req.rawID,
+				method: req.method,
+				params: req.params,
+				frame:  req.frame,
+			})
+			continue
+		}
+		b.stopProgress(req.idKey)
+		_ = b.writeJSON(transportLostResponse(req.rawID, safeToRetryMethod(req.method, req.params), 0))
+	}
+	if len(retryQueue) > 0 {
+		b.mu.Lock()
+		b.retryQueue = append(b.retryQueue, retryQueue...)
+		b.mu.Unlock()
+	}
+
+	if startReconnect {
+		go b.reconnectLoop(b.ctx)
 	}
 	if stdinDone {
 		b.closeDone.Do(func() { close(b.doneCh) })
@@ -894,10 +1162,17 @@ func (b *bridgeRunner) readUpstream(ctx context.Context, conn *bridgeConn) {
 }
 
 func (b *bridgeRunner) reconnectLoop(ctx context.Context) {
-	var lastErr error
-	for attempt := 0; attempt < b.opts.ReconnectAttempts; attempt++ {
-		if attempt > 0 {
-			delay := b.opts.ReconnectBase << attempt
+	startedAt := time.Now()
+	for attempt := 0; ; attempt++ {
+		if b.opts.ReconnectAttempts > 0 && attempt >= b.opts.ReconnectAttempts {
+			b.finishReconnect(nil, unavailableErr("kernel connection lost and reconnect failed after %d attempts", attempt))
+			return
+		}
+		if b.opts.ReconnectMaxElapsed > 0 && time.Since(startedAt) >= b.opts.ReconnectMaxElapsed {
+			b.finishReconnect(nil, unavailableErr("kernel reconnect window exceeded after %s", b.opts.ReconnectMaxElapsed))
+			return
+		}
+		if delay := b.opts.reconnectDelay(attempt); delay > 0 {
 			timer := time.NewTimer(delay)
 			select {
 			case <-ctx.Done():
@@ -908,28 +1183,23 @@ func (b *bridgeRunner) reconnectLoop(ctx context.Context) {
 			}
 		}
 		candidate, err := dialVerifiedSocket(b.opts.SocketPath, b.opts.HandshakeTimeout)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		b.mu.Lock()
-		replayInit := slices.Clone(b.lastInit)
-		b.mu.Unlock()
-		refs, err := bridgeHandshake(ctx, candidate, replayInit, b.opts.HandshakeTimeout)
-		if err != nil {
-			lastErr = err
-			_ = candidate.close()
-			continue
-		}
-		if refs != nil {
+		if err == nil {
 			b.mu.Lock()
-			b.registeredRefs = refs
+			replayInit := slices.Clone(b.lastInit)
 			b.mu.Unlock()
+			refs, handshakeErr := bridgeHandshake(ctx, candidate, replayInit, b.opts.HandshakeTimeout)
+			if handshakeErr == nil {
+				if refs != nil {
+					b.mu.Lock()
+					b.registeredRefs = refs
+					b.mu.Unlock()
+				}
+				b.finishReconnect(candidate, nil)
+				return
+			}
+			_ = candidate.close()
 		}
-		b.finishReconnect(candidate, nil)
-		return
 	}
-	b.finishReconnect(nil, unavailableErr("kernel connection lost and reconnect failed: %v", lastErr))
 }
 
 func (b *bridgeRunner) finishReconnect(candidate *bridgeConn, err error) {
@@ -952,20 +1222,53 @@ func (b *bridgeRunner) finishReconnect(candidate *bridgeConn, err error) {
 			b.closeDone.Do(func() { close(b.doneCh) })
 			return
 		}
-		if err != nil {
+		if err != nil && !errors.Is(err, context.Canceled) {
 			b.failFatal(err)
 		}
 		return
 	}
 	b.upstream = candidate
+	queue := slices.Clone(b.retryQueue)
+	b.retryQueue = nil
 	b.mu.Unlock()
 	if ch != nil {
 		close(ch)
 	}
 	go b.readUpstream(b.ctx, candidate)
+	go b.flushRetryQueue(candidate, queue)
 }
 
-func (b *bridgeRunner) acquireAndTrack(ctx context.Context, idKey string, rawID json.RawMessage, method string) (*bridgeConn, error) {
+// flushRetryQueue re-sends metadata requests that were lost before their
+// single automatic retry. Each request is marked retried so a second loss is
+// answered with -32010 instead of looping forever.
+func (b *bridgeRunner) flushRetryQueue(conn *bridgeConn, queue []queuedRequest) {
+	for _, req := range queue {
+		b.mu.Lock()
+		if b.retried == nil {
+			b.retried = make(map[string]bool)
+		}
+		b.retried[req.idKey] = true
+		b.pending[req.idKey] = slices.Clone(req.rawID)
+		b.pendingMethod[req.idKey] = req.method
+		b.pendingParams[req.idKey] = slices.Clone(req.params)
+		b.pendingFrame[req.idKey] = slices.Clone(req.frame)
+		b.mu.Unlock()
+		if err := conn.writeLine(req.frame); err != nil {
+			_ = conn.close()
+			return
+		}
+	}
+}
+
+type pendingRequest struct {
+	idKey  string
+	rawID  json.RawMessage
+	method string
+	params json.RawMessage
+	frame  []byte
+}
+
+func (b *bridgeRunner) acquireAndTrack(ctx context.Context, req pendingRequest) (*bridgeConn, error) {
 	for {
 		b.mu.Lock()
 		if b.fatalErr != nil {
@@ -975,13 +1278,8 @@ func (b *bridgeRunner) acquireAndTrack(ctx context.Context, idKey string, rawID 
 		}
 		if b.upstream != nil {
 			conn := b.upstream
-			if idKey != "" {
-				b.pending[idKey] = slices.Clone(rawID)
-				if method == "initialize" || method == "tools/list" {
-					b.pendingKind[idKey] = method
-				}
-			}
 			b.mu.Unlock()
+			b.trackPending(req.idKey, req.rawID, req.method, req.params, req.frame)
 			return conn, nil
 		}
 		if b.reconnecting && b.reconnCh != nil {
@@ -1022,11 +1320,25 @@ func (b *bridgeRunner) handleClientLine(ctx context.Context, line []byte) error 
 	}
 	outbound := trimmed
 
+	// Cancellation stops the progress heartbeat immediately even if the
+	// kernel later sends a final response.
+	if env.Method == "notifications/cancelled" {
+		b.stopProgress(cancelledRequestID(env.Params))
+	}
+
 	switch env.Method {
 	case "initialize":
-		b.mu.Lock()
-		b.lastInit = slices.Clone(env.Params)
-		b.mu.Unlock()
+		enriched, params, err := withBridgeInstanceID(trimmed, b.opts.InstanceID)
+		if err == nil {
+			outbound = enriched
+			b.mu.Lock()
+			b.lastInit = params
+			b.mu.Unlock()
+		} else {
+			b.mu.Lock()
+			b.lastInit = slices.Clone(env.Params)
+			b.mu.Unlock()
+		}
 	case "tools/call":
 		var call struct {
 			Name      string          `json:"name"`
@@ -1040,8 +1352,8 @@ func (b *bridgeRunner) handleClientLine(ctx context.Context, line []byte) error 
 				fmt.Sprintf("%s: tool is not allowed on the L1 bridge", ReasonTierMethodForbidden),
 				map[string]any{"reason": ReasonTierMethodForbidden, "tier": "L1"}))
 		}
-		if PreflightL1Args(call.Arguments, b.opts.Policy) {
-			return b.writeJSON(bridgeRawIdentifierDenied(replyID))
+		if field := PreflightL1ArgsField(call.Arguments, b.opts.Policy); field != "" {
+			return b.writeJSON(bridgeRawIdentifierDenied(replyID, field))
 		}
 		b.mu.Lock()
 		refs := b.registeredRefs
@@ -1056,16 +1368,58 @@ func (b *bridgeRunner) handleClientLine(ctx context.Context, line []byte) error 
 	if env.Method != "" && len(bytes.TrimSpace(env.ID)) > 0 {
 		idKey = canonicalID(env.ID)
 	}
-	conn, err := b.acquireAndTrack(ctx, idKey, env.ID, env.Method)
+	conn, err := b.acquireAndTrack(ctx, pendingRequest{
+		idKey:  idKey,
+		rawID:  env.ID,
+		method: env.Method,
+		params: env.Params,
+		frame:  outbound,
+	})
 	if err != nil {
 		return err
 	}
 
 	if err := conn.writeLine(outbound); err != nil {
-		_ = conn.close()
+		// The connection may have closed between acquire and write (idle close
+		// race). Run the same loss path so the request gets -32010 or one safe
+		// retry instead of vanishing.
+		b.handleConnLost(conn)
 		return nil
 	}
+	if idKey != "" {
+		b.startProgress(idKey, env.Params)
+	}
 	return nil
+}
+
+// withBridgeInstanceID injects the stable bridge identity into
+// params.clientInfo.bridgeInstanceId and returns the enriched frame plus the
+// enriched params for handshake replay.
+func withBridgeInstanceID(line []byte, instanceID string) ([]byte, json.RawMessage, error) {
+	var envelope map[string]any
+	if err := json.Unmarshal(line, &envelope); err != nil {
+		return nil, nil, err
+	}
+	params, ok := envelope["params"].(map[string]any)
+	if !ok || params == nil {
+		params = map[string]any{}
+		envelope["params"] = params
+	}
+	clientInfo, _ := params["clientInfo"].(map[string]any)
+	if clientInfo == nil {
+		clientInfo = map[string]any{}
+	}
+	clientInfo["bridgeInstanceId"] = instanceID
+	params["clientInfo"] = clientInfo
+	frame, err := json.Marshal(envelope)
+	if err != nil {
+		return nil, nil, err
+	}
+	paramsRaw, err := json.Marshal(params)
+	if err != nil {
+		return nil, nil, err
+	}
+	return frame, paramsRaw, nil
 }
 
 // RunBridge verifies the resident L1 Unix socket and bridges NDJSON-RPC 2.0
@@ -1101,6 +1455,11 @@ func RunBridge(ctx context.Context, opts BridgeOptions, in io.Reader, out io.Wri
 		registeredRefs: initialRefs,
 		pending:        make(map[string]json.RawMessage),
 		pendingKind:    make(map[string]string),
+		pendingMethod:  make(map[string]string),
+		pendingParams:  make(map[string]json.RawMessage),
+		pendingFrame:   make(map[string][]byte),
+		progress:       make(map[string]*progressWatch),
+		retried:        make(map[string]bool),
 		fatalCh:        make(chan error, 1),
 		doneCh:         make(chan struct{}),
 		cancel:         cancel,
@@ -1108,21 +1467,22 @@ func RunBridge(ctx context.Context, opts BridgeOptions, in io.Reader, out io.Wri
 	go runner.readUpstream(bridgeCtx, upstream)
 
 	type stdinLine struct {
-		data []byte
-		err  error
+		data     []byte
+		tooLarge bool
+		err      error
 	}
 	lineCh := make(chan stdinLine)
 	go func() {
 		defer close(lineCh)
 		reader := bufio.NewReaderSize(in, 64*1024)
 		for {
-			data, err := readBoundedLine(reader, maxBridgeLineBytes)
+			data, tooLarge, err := readFrameLine(reader, MaxJSONFrameBytes)
 			select {
-			case lineCh <- stdinLine{data: data, err: err}:
+			case lineCh <- stdinLine{data: data, tooLarge: tooLarge, err: err}:
 			case <-bridgeCtx.Done():
 				return
 			}
-			if err != nil {
+			if err != nil && !tooLarge {
 				return
 			}
 		}
@@ -1145,6 +1505,12 @@ func RunBridge(ctx context.Context, opts BridgeOptions, in io.Reader, out io.Wri
 			}
 			return ctx.Err()
 		case ev, ok := <-lineCh:
+			if ev.tooLarge {
+				// Oversized client frame: answer recoverably and keep the
+				// session and its budget alive. The line was already drained.
+				_ = runner.writeJSON(frameTooLargeResponse(extractRPCID(ev.data)))
+				continue
+			}
 			if !ok || errors.Is(ev.err, io.EOF) {
 				if len(ev.data) > 0 {
 					if err := runner.handleClientLine(bridgeCtx, ev.data); err != nil {

@@ -3,6 +3,8 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -57,6 +59,8 @@ func newSidecarTestConfig() *config.Config {
 		DocPool:          "doc_fast",
 		AllowedPools:     []string{"primary_agent", "doc_fast"},
 		RepoAllowedPaths: map[string][]string{"repo_main": {"scripts/", "package.json"}},
+		// The breaker is off by default; tests exercise it explicitly.
+		RedactionBreakerThreshold: 5,
 	}
 	_ = cfg.NormalizeAndValidate()
 	return cfg
@@ -256,5 +260,59 @@ func TestSidecarModeAllowedPoolsDenyCodeOverrideOutsideModeList(t *testing.T) {
 	got := []string{worker.calls[0].Pool, worker.calls[1].Pool, worker.calls[2].Pool}
 	if !slices.Equal(got, []string{"primary_agent", "doc_fast", "doc_fast"}) {
 		t.Fatalf("unexpected routed pools %v", got)
+	}
+}
+
+func TestInitializeInstructionsCoverageFirstAndGapTargetedScheduling(t *testing.T) {
+	srv := NewServer(newSidecarTestConfig(), nil, nil, &stubSidecarWorker{})
+	raw, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params":  map[string]any{"protocolVersion": ProtocolVersion},
+	})
+	resp := srv.HandleMessage(withSession(context.Background()), tier.L1, raw)
+	if resp == nil || resp.Error != nil {
+		t.Fatalf("initialize error: %+v", resp)
+	}
+	res := resp.Result.(map[string]any)
+	instructions, _ := res["instructions"].(string)
+	promptBytes, err := os.ReadFile(filepath.Join("..", "..", "prompts", "instructions.md"))
+	if err != nil {
+		t.Fatalf("read prompts/instructions.md: %v", err)
+	}
+	fullPrompt := string(promptBytes)
+
+	for _, want := range []string{
+		"one focused first-wave call per required asset",
+		"With 3 calls and 2 required assets",
+		"question-critical",
+	} {
+		if !strings.Contains(instructions, want) {
+			t.Errorf("initialize instructions missing %q", want)
+		}
+		if !strings.Contains(fullPrompt, want) {
+			t.Errorf("prompts/instructions.md missing %q", want)
+		}
+	}
+}
+
+func TestModeMaxWorkerCallsOnlyLowersSharedCap(t *testing.T) {
+	s := &Server{cfg: &config.Config{Sidecar: config.SidecarConfig{
+		MaxWorkerCalls: 5,
+		ModeMaxWorkerCalls: map[string]int{
+			"research": 5,
+			"code":     3,
+			"doc":      2,
+		},
+	}}}
+	for mode, want := range map[string]int{"research": 5, "code": 3, "doc": 2, "unknown": 5} {
+		if got := s.sidecarMaxWorkerCallsForMode(mode); got != want {
+			t.Fatalf("mode %s max=%d want %d", mode, got, want)
+		}
+	}
+	budget := s.currentBudget(context.Background())
+	if budget.Max != 5 || budget.ModeMaxWorkerCalls["code"] != 3 || budget.ModeMaxWorkerCalls["doc"] != 2 {
+		t.Fatalf("unexpected mode budget: %+v", budget)
 	}
 }

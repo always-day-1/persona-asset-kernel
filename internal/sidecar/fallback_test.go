@@ -11,6 +11,7 @@ import (
 
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
 	"github.com/always-day-1/persona-asset-kernel/internal/dockernel"
+	"github.com/always-day-1/persona-asset-kernel/internal/llm"
 	"github.com/always-day-1/persona-asset-kernel/internal/mcp"
 	"github.com/always-day-1/persona-asset-kernel/internal/redaction"
 	"github.com/always-day-1/persona-asset-kernel/internal/tier"
@@ -65,14 +66,23 @@ func docRequest(pool string) mcp.SidecarWorkerRequest {
 	}
 }
 
-func TestWorkerDocFallsBackOnceOnRedactionBlocked(t *testing.T) {
+func TestWorkerDocDraftRepairOnRedactionBlocked(t *testing.T) {
 	worker, pools, audit := newFallbackFixture(t, fallbackPool, primaryPool)
+	// Primary-pool in-loop rewrites keep leaking and exhaust the bounded
+	// retry budget; the single fallback-pool draft repair returns a clean
+	// field patch. The agent/executor must run exactly once.
+	worker.llm = &stubLLM{fn: func(req llm.CompletionRequest) (llm.CompletionResponse, error) {
+		if req.Pool == fallbackPool {
+			return llm.CompletionResponse{Content: `{"patches":{"summary":"已完成非保护章节撰写。"}}`}, nil
+		}
+		return llm.CompletionResponse{Content: `{"patches":{"summary":"leak /home/u/private/notes.md"}}`}, nil
+	}}
 	res, err := worker.Run(context.Background(), docRequest(primaryPool))
 	if err != nil {
-		t.Fatalf("expected fallback pool to succeed, got %v", err)
+		t.Fatalf("expected fallback draft repair to succeed, got %v", err)
 	}
-	if strings.Join(*pools, ",") != primaryPool+","+fallbackPool {
-		t.Fatalf("expected one primary run then one fallback run, got %v", *pools)
+	if len(*pools) != 1 || (*pools)[0] != primaryPool {
+		t.Fatalf("gate block must not re-run the agent; executor saw pools %v", *pools)
 	}
 	routing := res.Payload["pool_routing"].(map[string]any)
 	if routing["pool"] != fallbackPool || routing["fallback_from_pool"] != primaryPool || routing["fallback_reason"] != redaction.CodeBlocked {
@@ -80,13 +90,13 @@ func TestWorkerDocFallsBackOnceOnRedactionBlocked(t *testing.T) {
 	}
 	ver := res.Payload["verification"].(map[string]any)
 	if ver["pool"] != fallbackPool || ver["fallback_from_pool"] != primaryPool {
-		t.Fatalf("verification must record fallback: %+v", ver)
+		t.Fatalf("verification must record fallback repair: %+v", ver)
 	}
 	if gate := res.Payload["redaction_gate"].(map[string]any); gate["passed"] != true {
-		t.Fatalf("fallback result must pass the gate: %+v", gate)
+		t.Fatalf("repair result must pass the same gate: %+v", gate)
 	}
 	if strings.Contains(mustJSON(t, res.Payload), "/home/") {
-		t.Fatalf("fallback result leaked blocked content: %+v", res.Payload)
+		t.Fatalf("repair result leaked blocked content: %+v", res.Payload)
 	}
 	line := audit.String()
 	for _, want := range []string{`"event":"sidecar_pool_fallback"`, `"from_pool":"doc_primary"`, `"to_pool":"doc_fallback"`, `"outcome":"ok"`} {
@@ -99,17 +109,37 @@ func TestWorkerDocFallsBackOnceOnRedactionBlocked(t *testing.T) {
 	}
 }
 
-func TestWorkerDocFallbackFailsClosedAfterSingleRetry(t *testing.T) {
+func TestWorkerDocFallbackFailsClosedAfterFailedDraftRepair(t *testing.T) {
 	worker, pools, audit := newFallbackFixture(t, fallbackPool, primaryPool, fallbackPool)
+	// Every repair attempt keeps the leak; the fallback must not relax the gate.
+	worker.llm = &stubLLM{fn: func(_ llm.CompletionRequest) (llm.CompletionResponse, error) {
+		return llm.CompletionResponse{Content: `{"patches":{"summary":"still leaking /home/u/private/notes.md"}}`}, nil
+	}}
 	_, err := worker.Run(context.Background(), docRequest(primaryPool))
 	if err == nil || err.Error() != redaction.CodeBlocked {
-		t.Fatalf("expected %s after fallback, got %v", redaction.CodeBlocked, err)
+		t.Fatalf("expected %s after failed repair, got %v", redaction.CodeBlocked, err)
 	}
-	if len(*pools) != 2 {
-		t.Fatalf("fallback must retry exactly once, executor saw pools %v", *pools)
+	if len(*pools) != 1 {
+		t.Fatalf("agent must run exactly once even when repair fails, pools=%v", *pools)
 	}
 	if !strings.Contains(audit.String(), `"outcome":"error"`) || !strings.Contains(audit.String(), `"error_code":"OUTBOUND_REDACTION_BLOCKED"`) {
-		t.Fatalf("audit must record failed fallback: %s", audit.String())
+		t.Fatalf("audit must record failed repair: %s", audit.String())
+	}
+}
+
+func TestWorkerGateBlockWithoutLLMFailsClosedWithoutAgentRerun(t *testing.T) {
+	// Nil rewriter/LLM: after the in-loop gate, no repair is possible and the
+	// whole-order fallback replay must NOT happen.
+	worker, pools, audit := newFallbackFixture(t, fallbackPool, primaryPool)
+	_, err := worker.Run(context.Background(), docRequest(primaryPool))
+	if err == nil || err.Error() != redaction.CodeBlocked {
+		t.Fatalf("expected %s, got %v", redaction.CodeBlocked, err)
+	}
+	if len(*pools) != 1 {
+		t.Fatalf("gate block must not cold-start a second agent, pools=%v", *pools)
+	}
+	if audit.Len() != 0 {
+		t.Fatalf("no repair attempted must not emit fallback audit, got %q", audit.String())
 	}
 }
 
@@ -159,6 +189,14 @@ func TestWorkerFallbackSkippedWhenUnconfiguredSamePoolOrOtherError(t *testing.T)
 
 func TestWorkerFallbackUsesSingleL1WorkerCallBudget(t *testing.T) {
 	worker, pools, _ := newFallbackFixture(t, fallbackPool, primaryPool)
+	// Primary-pool rewrites keep failing; the single fallback-pool draft
+	// repair cleans the field. The agent itself runs once per L1 call.
+	worker.llm = &stubLLM{fn: func(req llm.CompletionRequest) (llm.CompletionResponse, error) {
+		if req.Pool == fallbackPool {
+			return llm.CompletionResponse{Content: `{"patches":{"summary":"已完成非保护章节撰写。"}}`}, nil
+		}
+		return llm.CompletionResponse{Content: `{"patches":{"summary":"leak /home/u/private/notes.md"}}`}, nil
+	}}
 	cfg := worker.cfg
 	cfg.InnerLLM.Pools = map[string]config.LLMPoolConfig{
 		primaryPool:  {Kind: "anthropic_messages", Endpoint: "http://127.0.0.1:8080/v1/messages", Model: "m-a"},
@@ -214,10 +252,10 @@ func TestWorkerFallbackUsesSingleL1WorkerCallBudget(t *testing.T) {
 		used = append(used, payload["worker_budget"].(map[string]any)["used"].(float64))
 	}
 	if len(used) != 2 || used[0] != 1 || used[1] != 2 {
-		t.Fatalf("each fallback-recovered call must consume exactly one worker call, got used=%v", used)
+		t.Fatalf("each draft-repair-recovered call must consume exactly one worker call, got used=%v", used)
 	}
-	if len(*pools) != 4 {
-		t.Fatalf("expected 2 executions per L1 call, got pools=%v", *pools)
+	if len(*pools) != 2 {
+		t.Fatalf("expected one agent execution per L1 call (draft repair is not an agent run), got pools=%v", *pools)
 	}
 }
 

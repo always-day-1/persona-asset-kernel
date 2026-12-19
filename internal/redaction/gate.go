@@ -1,16 +1,23 @@
 package redaction
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -21,7 +28,35 @@ const (
 	DefaultRewriteMaxToken = 8192
 	DefaultMaxRetries      = 2
 	CodeBlocked            = "OUTBOUND_REDACTION_BLOCKED"
+	// CodeIndexCoverageIncomplete is returned in strict index-coverage mode
+	// when truncation, budget exhaustion or read failures make the source
+	// index incomplete.
+	CodeIndexCoverageIncomplete = "INDEX_COVERAGE_INCOMPLETE"
 )
+
+// ErrRewriteFormat marks a rewrite response that failed schema/shell
+// validation and was never fed to the gate.
+var ErrRewriteFormat = errors.New("rewrite output failed schema or shell validation")
+
+var ErrRewriteTruncated = errors.New("rewrite output truncated at token limit")
+
+// RewriteFormatError is an ErrRewriteFormat carrying a closed-vocabulary
+// reason (for example "shell_echo" or "patch_unapplied") for audit logs. It
+// never carries model output.
+type RewriteFormatError struct{ Reason string }
+
+func (e *RewriteFormatError) Error() string { return ErrRewriteFormat.Error() + ": " + e.Reason }
+
+func (e *RewriteFormatError) Is(target error) bool { return target == ErrRewriteFormat }
+
+// RewriteFormatReason returns the audit reason of a RewriteFormatError, or "".
+func RewriteFormatReason(err error) string {
+	var fe *RewriteFormatError
+	if errors.As(err, &fe) {
+		return fe.Reason
+	}
+	return ""
+}
 
 // Config configures an OutboundRedactionGate instance.
 type Config struct {
@@ -44,6 +79,14 @@ type Config struct {
 	// DefaultMaxIndexFileBytes and DefaultMaxIndexTotalBytes.
 	MaxIndexFileBytes  int64
 	MaxIndexTotalBytes int64
+	// Candidates optionally carries metadata-rich discovery results (size and
+	// risk class) collected by the sidecar before reading. When set, it drives
+	// the deterministic two-round allocation; SourceFiles/DataFiles are still
+	// used for repository-relative path registration.
+	Candidates []IndexCandidate
+	// WalkFailures is the number of directory walk errors observed during
+	// discovery. It tightens CoverageComplete (zero relaxation).
+	WalkFailures int
 	// CustomPatterns are host-registered rules keyed by rule ID, such as
 	// internal service, tool or codename patterns. A match blocks the field.
 	CustomPatterns          map[string]string
@@ -55,6 +98,11 @@ type Config struct {
 	// StrictLegacySlash additionally runs the legacy non-CJK-aware slash
 	// detector so outputs also satisfy unmodified legacy wire auditors.
 	StrictLegacySlash bool
+	// StrictIndexCoverage makes an incomplete source index (a truncated file,
+	// exhausted byte budget or unreadable file) a hard coverage failure via
+	// IndexCoverageSatisfied. Defaults to false for backward-compatible
+	// behavior where the gap is only reported in IndexStats/receipts.
+	StrictIndexCoverage bool
 }
 
 // Violation represents one deterministic boundary finding with exact JSON field
@@ -67,15 +115,34 @@ type Violation struct {
 	// Occurrences counts the matches of a pattern rule inside the field; 0
 	// for whole-field rules such as source or document overlap.
 	Occurrences int `json:"occurrences,omitempty"`
+	// Spans are sanitized rune ranges for n-gram hits. They contain offsets
+	// only and never the matched text.
+	Spans []FeedbackSpan `json:"spans,omitempty"`
+	// R is the longest contiguous matched token run, C the union of covered
+	// tokens and T the field's total token count. Density only drives rewrite
+	// granularity; it never relaxes the decision.
+	R int `json:"r,omitempty"`
+	C int `json:"c,omitempty"`
+	T int `json:"t,omitempty"`
+	// BoundaryFields best-effort attributes a retained cross-scope hit to the
+	// concrete leaf paths on the two sides of the recombination. Informational
+	// only; a container path itself remains non-patchable.
+	BoundaryFields []string `json:"boundary_fields,omitempty"`
 }
 
 // RewriteFeedbackItem is the sanitized field-level instruction returned to L2.
 type RewriteFeedbackItem struct {
-	FieldPath   string `json:"field_path"`
-	RuleID      string `json:"rule_id"`
-	Category    string `json:"category"`
-	Hint        string `json:"hint"`
-	Occurrences int    `json:"occurrences,omitempty"`
+	FieldPath   string         `json:"field_path"`
+	RuleID      string         `json:"rule_id"`
+	Category    string         `json:"category"`
+	Hint        string         `json:"hint"`
+	Occurrences int            `json:"occurrences,omitempty"`
+	Spans       []FeedbackSpan `json:"spans,omitempty"`
+	R           int            `json:"r,omitempty"`
+	C           int            `json:"c,omitempty"`
+	T           int            `json:"t,omitempty"`
+	// BoundaryFields is informational leaf attribution for a cross-scope hit.
+	BoundaryFields []string `json:"boundary_fields,omitempty"`
 }
 
 // Verdict is the deterministic result of inspecting one L2->L1 payload.
@@ -97,11 +164,16 @@ func (v Verdict) RewriteFeedback() []RewriteFeedbackItem {
 		}
 		seen[key] = true
 		out = append(out, RewriteFeedbackItem{
-			FieldPath:   item.FieldPath,
-			RuleID:      item.RuleID,
-			Category:    item.Category,
-			Hint:        item.Hint,
-			Occurrences: item.Occurrences,
+			FieldPath:      item.FieldPath,
+			RuleID:         item.RuleID,
+			Category:       item.Category,
+			Hint:           item.Hint,
+			Occurrences:    item.Occurrences,
+			Spans:          item.Spans,
+			R:              item.R,
+			C:              item.C,
+			T:              item.T,
+			BoundaryFields: item.BoundaryFields,
 		})
 	}
 	return out
@@ -124,8 +196,9 @@ var categoryGuidance = map[string]string{
 		"(for example internal/pkg/file.go); write HTTP/app routes as plain words such as 'api route', " +
 		"and replace slash-joined prose words (such as A/B/C or 词/term/word) with '、' or spaces.",
 	"raw_source": "Code blocks, diff hunks, code statements, or verbatim protected source matched. Keep accurate repo-relative file paths, " +
-		"symbol names (Type.Method rather than a signature), line ranges, and conclusions, but rewrite every code statement, assignment, command, or verbatim excerpt into a concise plain-prose behavior summary; " +
-		"never output markdown code fences, ':=', '=>', 'func(', 'def ', 'return x.y(', or copied source lines.",
+		"at most one anchor symbol (Type.Method rather than a signature) per conclusion, line ranges, and conclusions, but rewrite every code statement, assignment, command, or verbatim excerpt into concise plain prose; do not chain source identifiers or field names in their original order. " +
+		"For a metric or formula conclusion, use abstract role names and a clearly labeled synthetic arithmetic example with invented small counts instead of copied identifiers, expressions, fixture values or record samples. " +
+		"Never output markdown code fences, ':=', '=>', 'func(', 'def ', 'return x.y(', or copied source lines.",
 	"raw_trace": "Verbatim structured data or execution-trace records (.json, .jsonl, .yaml, .csv) matched. Delete all raw JSON/YAML/CSV key-value sequences and individual records; report aggregates instead: counts, " +
 		"rates, distributions, latency ranges, and anonymous item labels such as item_01. Keep the conclusion the records support.",
 	"doc_body": "Verbatim protected document wording matched. Paraphrase into metrics, decisions and assertions in new words; " +
@@ -187,6 +260,140 @@ func fieldName(path string) string {
 	return path
 }
 
+// auditFieldPaths is the closed schema-name allowlist for security logs.
+// Unknown object keys (which are model-controlled and may themselves contain
+// canaries) collapse to "*". RewriteFeedback keeps the exact path; only audit
+// summaries pass through this sanitizer.
+var auditFieldPaths = map[string]bool{
+	"$": true,
+	// Top-level worker receipt and routing.
+	"status": true, "summary": true, "findings": true, "gaps": true,
+	"changes": true, "verification": true, "mode": true, "asset_ref": true,
+	"asset_type": true, "delivery": true, "worker_budget": true,
+	"pool_routing": true, "uncovered_q": true, "question_coverage": true,
+	"coverage": true, "redaction_gate": true, "recommendations": true,
+	"decisions": true, "metrics": true, "keywords": true, "description": true,
+	"executor": true, "read_only_sandbox": true, "synthesized": true,
+	"timed_out": true, "stop_reason": true, "agent_turns": true,
+	"model_requests": true, "worker_reported_status": true,
+	"status_reconciled": true, "fallback": true, "fallback_from_pool": true,
+	"fallback_reason": true, "pool": true, "from_pool": true, "to_pool": true,
+	// Findings / coverage.
+	"path": true, "lines": true, "symbol": true, "claim": true,
+	"verified": true, "q": true, "answer": true, "finding": true,
+	"source_index": true, "cache_status": true, "coverage_complete": true,
+	"full_files": true, "sampled_files": true, "partial_files": true,
+	"unindexed_files": true, "unindexed_categories": true,
+	"truncated_files": true, "read_failures": true, "walk_failures": true,
+	"budget_exhausted": true, "bytes_indexed": true, "skipped_binary": true,
+	"strict_coverage": true, "timing": true, "telemetry": true,
+	"walk_ms": true, "index_ms": true, "index_key_ms": true,
+	"index_wait_ms": true, "index_build_ms": true, "tokenize_ms": true,
+	"gate_build_ms": true, "gate_enforce_ms": true, "gate_ms": true,
+	"agent_session_ms": true, "cache_hit": true, "index_applicable": true,
+	// Asset listing.
+	"dir": true, "sections": true, "section_id": true, "section_count": true,
+	"sections_truncated": true, "top_level_dirs": true, "top_level_files": true,
+	"top_level_dirs_truncated": true, "allowed_modes": true, "allowed_paths": true,
+	"title": true, "revision": true, "read_only": true, "protected": true,
+	// Doc gate and lifecycle.
+	"doc_gate": true, "committed": true, "passed": true, "revision_refreshes": true,
+	"protected_intact": true, "readback_ok": true, "craft_passed": true,
+	"craft_enforced": true, "card_count": true, "lint_warnings": true,
+	"warnings": true, "precheck_failures": true, "changed_sections": true,
+	"conflict_sections": true, "operation_id": true, "current_revision": true,
+	"partial": true, "uncertain": true, "write_started": true,
+	"phase": true, "action": true, "reason": true, "provider_code": true,
+	"exit_code": true, "stderr_sha256": true, "doc_updates": true,
+	// Code delivery / tests.
+	"closure_ready": true, "published": true, "modified_files": true,
+	"reverted_count": true, "stripped_count": true, "harvest_applied": true,
+	"isolated_copy": true, "test_run_summary": true, "test_runs_observed": true,
+	"test_results": true, "tests": true, "command": true, "failed": true,
+	"attempts": true, "rewrites": true, "attempt": true, "is_rewrite": true,
+}
+
+// SanitizeFieldPath keeps "$", numeric array indexes and closed-schema object
+// keys. Every other key is replaced by "*", so malicious model-chosen keys
+// cannot persist verbatim in security logs.
+func SanitizeFieldPath(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "$"
+	}
+	var b strings.Builder
+	i := 0
+	dollar := raw[0] == '$'
+	if dollar {
+		b.WriteByte('$')
+		i = 1
+	}
+	wroteToken := false
+	segments := 0
+	for i < len(raw) {
+		switch raw[i] {
+		case '.':
+			i++
+			continue
+		case '[':
+			end := strings.IndexByte(raw[i:], ']')
+			if end < 0 {
+				b.WriteString("[*]")
+				return b.String()
+			}
+			inside := raw[i+1 : i+end]
+			if inside != "" && allDigits(inside) {
+				b.WriteByte('[')
+				b.WriteString(inside)
+				b.WriteByte(']')
+			} else {
+				b.WriteString("[*]")
+			}
+			i += end + 1
+			wroteToken = true
+			continue
+		}
+		start := i
+		for i < len(raw) && raw[i] != '.' && raw[i] != '[' {
+			i++
+		}
+		key := raw[start:i]
+		if key == "" {
+			continue
+		}
+		if segments >= 16 {
+			if wroteToken || dollar {
+				b.WriteByte('.')
+			}
+			b.WriteByte('*')
+			return b.String()
+		}
+		if wroteToken || dollar {
+			b.WriteByte('.')
+		}
+		if auditFieldPaths[key] {
+			b.WriteString(key)
+		} else {
+			b.WriteByte('*')
+		}
+		wroteToken = true
+		segments++
+	}
+	if b.Len() == 0 {
+		return "$"
+	}
+	return b.String()
+}
+
+func allDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // AuditSummary returns a sanitized metadata summary safe for audit logs.
 func (v Verdict) AuditSummary() map[string]any {
 	ruleSet := map[string]bool{}
@@ -196,13 +403,18 @@ func (v Verdict) AuditSummary() map[string]any {
 		ruleSet[item.RuleID] = true
 		catSet[item.Category] = true
 		if item.FieldPath != "" {
-			fieldSet[item.FieldPath] = true
+			fieldSet[SanitizeFieldPath(item.FieldPath)] = true
 		}
 	}
 	rules := sortedKeys(ruleSet)
 	cats := sortedKeys(catSet)
 	fields := sortedKeys(fieldSet)
-	return map[string]any{
+	truncated := false
+	if len(fields) > 8 {
+		fields = fields[:8]
+		truncated = true
+	}
+	out := map[string]any{
 		"passed":          v.Passed,
 		"payload_sha256":  v.PayloadSHA256,
 		"violation_count": len(v.Violations),
@@ -210,6 +422,10 @@ func (v Verdict) AuditSummary() map[string]any {
 		"categories":      cats,
 		"field_paths":     fields,
 	}
+	if truncated {
+		out["field_paths_truncated"] = true
+	}
+	return out
 }
 
 func sortedKeys(m map[string]bool) []string {
@@ -219,6 +435,54 @@ func sortedKeys(m map[string]bool) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func NormalizeLegacyProsePaths(s string) (string, bool) {
+	locs := legacyAbsPathRX.FindAllStringIndex(s, -1)
+	if len(locs) == 0 {
+		return s, false
+	}
+	var b strings.Builder
+	last := 0
+	changed := false
+	for _, loc := range locs {
+		start, end := loc[0], loc[1]
+		rel := strings.IndexByte(s[start:end], '/')
+		if rel < 0 || start < last {
+			continue
+		}
+		first := start + rel
+		segEnd := first + 1
+		for segEnd < len(s) && s[segEnd] != '/' && isLegacyPathSegmentByte(s[segEnd]) {
+			segEnd++
+		}
+		seg := strings.ToLower(s[first+1 : segEnd])
+		before, _ := utf8.DecodeLastRuneInString(s[:first])
+		route := seg == "api" || seg == "rest" || seg == "openapi" || seg == "open-apis" || (len(seg) >= 2 && seg[0] == 'v' && seg[1] >= '0' && seg[1] <= '9')
+		if !unicodeIsHan(before) && !route {
+			continue
+		}
+		// A host/sandbox root (/data00/..., /home/..., ~/...) is a real absolute
+		// path, not slash-joined prose: joining it with '、' would only disguise
+		// the host layout. Leave it for relativization or model repair.
+		if isKnownPathRootSegment(seg) || (first > 0 && s[first-1] == '~') {
+			continue
+		}
+		for end < len(s) && isLegacyPathSegmentByte(s[end]) {
+			end++
+		}
+		b.WriteString(s[last:start])
+		b.WriteString(strings.ReplaceAll(s[start:end], "/", "、"))
+		last, changed = end, true
+	}
+	if !changed {
+		return s, false
+	}
+	b.WriteString(s[last:])
+	return b.String(), true
+}
+func isLegacyPathSegmentByte(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || strings.ContainsRune("/_-.@+{}:?&=", rune(b))
 }
 
 var (
@@ -243,12 +507,11 @@ var (
 		{"CRED_SECRET_ASSIGN", regexp.MustCompile(`(?i)\b(?:api_key|api_secret|access_token|app_secret|client_secret|private_key|password)\s*[:=]\s*['"][^'"\s]{12,}['"]`)},
 	}
 
-	urlSchemeRX   = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://`)
-	scpGitRX      = regexp.MustCompile(`(?i)\b[a-z0-9._-]+@[a-z0-9.-]+:[a-z0-9_.~/-]`)
-	ipv4RX        = regexp.MustCompile(`(?:^|[^0-9.])((?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3})(?:$|[^0-9.])`)
-	emailRX       = regexp.MustCompile(`\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b`)
-	longRawIDRX   = regexp.MustCompile(`\b(?:[0-9]{14,}[A-Fa-f0-9]{10,}|[a-f0-9]{40,})\b`)
-	genericHostRX = regexp.MustCompile(`(?i)(?:^|[^a-z0-9-])(?:[a-z0-9-]+\.)+(?:corp|internal|local|lan)(?:$|[^a-z0-9-])`)
+	urlSchemeRX = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://`)
+	scpGitRX    = regexp.MustCompile(`(?i)\b[a-z0-9._-]+@[a-z0-9.-]+:[a-z0-9_.~/-]`)
+	ipv4RX      = regexp.MustCompile(`(?:^|[^0-9.])((?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3})(?:$|[^0-9.])`)
+	emailRX     = regexp.MustCompile(`\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b`)
+	longRawIDRX = regexp.MustCompile(`\b(?:[0-9]{14,}[A-Fa-f0-9]{10,}|[a-f0-9]{40,})\b`)
 
 	// Known host/sandbox root prefixes blocked even when immediately glued to CJK prose
 	// (e.g. "查看/data00/a/b", "路径/work/scripts/x.mjs", "在/home/user/foo").
@@ -283,18 +546,37 @@ type Gate struct {
 	codeTokenWindow   int
 	docTokenWindow    int
 	strictLegacySlash bool
+	strictCoverage    bool
 
-	sourceSubstrings substringIndex
-	dataSubstrings   substringIndex
-	docSubstrings    substringIndex
-	codeNgrams       hashSet
-	dataNgrams       hashSet
-	docNgrams        hashSet
+	sourceSubstrings  substringIndex
+	dataSubstrings    substringIndex
+	docSubstrings     substringIndex
+	codeNgrams        hashSet
+	dataNgrams        hashSet
+	docNgrams         hashSet
+	sourceProseNgrams hashSet
+	// codeAnchorNgrams is the independent anchored 6-token short-sequence
+	// index. It is never merged into sourceProseNgrams and never exempted by
+	// JSON field name (enum/required/field_names are model-controlled).
+	codeAnchorNgrams hashSet
 	knownRelPaths    relPathIndex
 	hostPatterns     []*regexp.Regexp
 	forbiddenIDs     []string
 	customRules      []customRule
 	stats            IndexStats
+	// tokenizeNs accumulates build-phase streaming tokenize+window-hash time.
+	// It is written only during New (single goroutine) and read once
+	// afterwards.
+	tokenizeNs int64
+}
+
+// streamText times the streaming tokenize+hash calls of index construction
+// only (tokenize_ms, a subset of build_ms). Enforcement paths tokenize
+// directly and are deliberately excluded.
+func (g *Gate) streamText(s string, width, minJoined int, set *hashSet) {
+	start := time.Now()
+	addNgramsStreamText(s, width, minJoined, set)
+	g.tokenizeNs += time.Since(start).Nanoseconds()
 }
 
 type customRule struct {
@@ -308,6 +590,35 @@ func (g *Gate) IndexStats() IndexStats { return g.stats }
 // New constructs a Gate indexed against the given source files, protected document
 // paragraphs, forbidden hosts, and raw identifiers.
 func New(cfg Config) *Gate {
+	g := newGateBase(cfg)
+	g.registerKnownRelPaths(cfg)
+	g.sourceSubstrings.beginBuild()
+	g.dataSubstrings.beginBuild()
+	g.docSubstrings.beginBuild()
+	buildStart := time.Now()
+	g.indexFiles(cfg)
+	for label, content := range cfg.SourceContents {
+		g.knownRelPaths.add(label)
+		g.indexSourceText(label, content)
+	}
+	for label, content := range cfg.DataContents {
+		g.knownRelPaths.add(label)
+		g.indexDataText(label, content)
+	}
+	g.knownRelPaths.freeze()
+	for _, para := range cfg.DocParagraphs {
+		g.indexDocParagraph(para)
+	}
+	g.freezeIndexSets()
+	g.stats.BuildMs = time.Since(buildStart).Milliseconds()
+	g.stats.TokenizeMs = g.tokenizeNs / int64(time.Millisecond)
+	g.finalizeCoverage(cfg.WalkFailures)
+	return g
+}
+
+// newGateBase builds the request-private rule state (windows, hosts, IDs,
+// custom patterns). It never touches repository file contents.
+func newGateBase(cfg Config) *Gate {
 	cw := cfg.CodeTokenWindow
 	if cw <= 0 {
 		cw = DefaultCodeTokenWindow
@@ -320,6 +631,7 @@ func New(cfg Config) *Gate {
 		codeTokenWindow:   cw,
 		docTokenWindow:    dw,
 		strictLegacySlash: cfg.StrictLegacySlash,
+		strictCoverage:    cfg.StrictIndexCoverage,
 	}
 	seenHosts := map[string]bool{}
 	for _, h := range cfg.ForbiddenHosts {
@@ -354,7 +666,11 @@ func New(cfg Config) *Gate {
 			g.customRules = append(g.customRules, customRule{id: CustomRuleID(id), rx: rx})
 		}
 	}
+	return g
+}
 
+// registerKnownRelPaths registers explicit and repository-root-derived paths.
+func (g *Gate) registerKnownRelPaths(cfg Config) {
 	for _, rel := range cfg.KnownRelPaths {
 		g.knownRelPaths.add(rel)
 	}
@@ -370,10 +686,159 @@ func New(cfg Config) *Gate {
 		for _, p := range cfg.DataFiles {
 			addRel(p)
 		}
+		for _, c := range cfg.Candidates {
+			if c.Rel != "" {
+				g.knownRelPaths.add(c.Rel)
+			} else {
+				addRel(c.Path)
+			}
+		}
 	}
-	g.knownRelPaths.freeze()
+}
 
-	g.indexFiles(cfg)
+const (
+	indexSetCode = iota
+	indexSetData
+	indexSetDoc
+	indexSetProse
+	indexSetAnchor
+	indexSetCount
+)
+
+func (g *Gate) hashSets() [indexSetCount]*hashSet {
+	return [indexSetCount]*hashSet{
+		&g.codeNgrams, &g.dataNgrams, &g.docNgrams,
+		&g.sourceProseNgrams, &g.codeAnchorNgrams,
+	}
+}
+
+// freezeIndexSets merges each set's ordered runs independently. The five
+// k-way merges run concurrently; substring bucket generation overlaps them on
+// the calling goroutine. Frozen snapshot sets are no-ops.
+func (g *Gate) freezeIndexSets() {
+	sets := g.hashSets()
+	var wg sync.WaitGroup
+	for _, set := range sets {
+		if set.frozen {
+			continue
+		}
+		wg.Add(1)
+		go func(s *hashSet) {
+			defer wg.Done()
+			s.freeze()
+		}(set)
+	}
+	g.sourceSubstrings.freeze()
+	g.dataSubstrings.freeze()
+	g.docSubstrings.freeze()
+	wg.Wait()
+}
+
+// finalizeCoverage derives the strict coverage bit from actual accounting.
+func (g *Gate) finalizeCoverage(walkFailures int) {
+	g.stats.WalkFailures += walkFailures
+	g.stats.CoverageComplete = !g.stats.BudgetExhausted &&
+		g.stats.TruncatedFiles == 0 && g.stats.ReadFailures == 0 &&
+		g.stats.WalkFailures == 0 && g.stats.PartialFiles == 0 &&
+		g.stats.UnindexedFiles == 0
+}
+
+// RelPathSet is an immutable snapshot of genuine repository-relative paths
+// and their directory prefixes. It is safe to share across concurrent request
+// gates; construction/freezing happens before publication.
+type RelPathSet struct {
+	idx relPathIndex
+}
+
+// RelPathSet returns the gate's frozen known-path snapshot, or nil when the
+// gate knows no repository-relative paths.
+func (g *Gate) RelPathSet() *RelPathSet {
+	if g == nil || len(g.knownRelPaths.exact) == 0 {
+		return nil
+	}
+	return &RelPathSet{idx: g.knownRelPaths}
+}
+
+// WithRelPathSet returns a shallow copy of g with set layered onto its own
+// known paths. The receiver and set are never mutated, so request-private
+// state cannot leak into a shared Server gate.
+func (g *Gate) WithRelPathSet(set *RelPathSet) *Gate {
+	if g == nil || set == nil || len(set.idx.exact) == 0 {
+		return g
+	}
+	clone := *g
+	if len(g.knownRelPaths.exact) == 0 {
+		clone.knownRelPaths = set.idx
+		return &clone
+	}
+	merged := cloneRelPathIndex(g.knownRelPaths)
+	for rel := range set.idx.exact {
+		merged.add(rel)
+	}
+	merged.freeze()
+	clone.knownRelPaths = merged
+	return &clone
+}
+
+// BuildRepoIndex builds only the immutable repository-file corpus (no
+// request rules, hosts, IDs, custom patterns, doc paragraphs or contents) and
+// freezes it for concurrent read sharing.
+func BuildRepoIndex(cfg Config) *RepoIndex {
+	g := New(cfg)
+	return &RepoIndex{
+		codeNgrams:        g.codeNgrams,
+		dataNgrams:        g.dataNgrams,
+		docNgrams:         g.docNgrams,
+		sourceProseNgrams: g.sourceProseNgrams,
+		codeAnchorNgrams:  g.codeAnchorNgrams,
+		sourceSubstrings:  g.sourceSubstrings,
+		dataSubstrings:    g.dataSubstrings,
+		knownRelPaths:     g.knownRelPaths,
+		stats:             g.stats,
+	}
+}
+
+// NewGateFromRepoIndex builds a request-private Gate that reads the shared
+// immutable RepoIndex corpus. Frozen hash sets are shallow-copied by value
+// (exact-cap backing arrays make later private appends allocate); the shared
+// substring/rel-path maps are only mutated when the request carries private
+// overlays, in which case the affected maps are cloned first. Production
+// research/code requests carry no overlays and share everything read-only.
+func NewGateFromRepoIndex(ri *RepoIndex, cfg Config) *Gate {
+	g := newGateBase(cfg)
+	g.codeTokenWindow = effectiveCodeWindow(cfg)
+	g.docTokenWindow = effectiveDocWindow(cfg)
+	if ri != nil {
+		g.codeNgrams = ri.codeNgrams
+		g.dataNgrams = ri.dataNgrams
+		g.docNgrams = ri.docNgrams
+		g.sourceProseNgrams = ri.sourceProseNgrams
+		g.codeAnchorNgrams = ri.codeAnchorNgrams
+		g.sourceSubstrings = ri.sourceSubstrings
+		g.dataSubstrings = ri.dataSubstrings
+		g.knownRelPaths = ri.knownRelPaths
+		g.stats = ri.stats
+		// The snapshot's build time belongs to the request that built it and
+		// is reported through the worker timing ledger, never re-reported here.
+		g.stats.BuildMs, g.stats.TokenizeMs = 0, 0
+	}
+	// Any request-private rel labels or extra contents mutate rel paths;
+	// clone the shared maps first because map writes/sorts are not COW.
+	hasRelOverlay := len(cfg.KnownRelPaths) > 0 || len(cfg.SourceContents) > 0 || len(cfg.DataContents) > 0
+	if hasRelOverlay {
+		g.knownRelPaths = cloneRelPathIndex(g.knownRelPaths)
+		for _, rel := range cfg.KnownRelPaths {
+			g.knownRelPaths.add(rel)
+		}
+	}
+	// Extra contents are request-private overlays: clone the affected shared
+	// substring maps so the immutable snapshot is never mutated.
+	if len(cfg.SourceContents) > 0 {
+		g.sourceSubstrings = cloneSubstringIndex(g.sourceSubstrings)
+	}
+	if len(cfg.DataContents) > 0 {
+		g.dataSubstrings = cloneSubstringIndex(g.dataSubstrings)
+	}
 	for label, content := range cfg.SourceContents {
 		g.knownRelPaths.add(label)
 		g.indexSourceText(label, content)
@@ -382,14 +847,59 @@ func New(cfg Config) *Gate {
 		g.knownRelPaths.add(label)
 		g.indexDataText(label, content)
 	}
-	g.knownRelPaths.freeze()
+	if hasRelOverlay {
+		g.knownRelPaths.freeze()
+	}
 	for _, para := range cfg.DocParagraphs {
 		g.indexDocParagraph(para)
 	}
-	g.codeNgrams.freeze()
-	g.dataNgrams.freeze()
+	// Only private overlay sets can still be dirty. Shared sets are already
+	// frozen and must not be touched.
 	g.docNgrams.freeze()
+	g.docSubstrings.freeze()
+	if len(cfg.SourceContents) > 0 {
+		g.codeNgrams.freeze()
+		g.sourceProseNgrams.freeze()
+		g.codeAnchorNgrams.freeze()
+		g.sourceSubstrings.freeze()
+	}
+	if len(cfg.DataContents) > 0 {
+		g.dataNgrams.freeze()
+		g.dataSubstrings.freeze()
+	}
 	return g
+}
+
+func cloneSubstringIndex(x substringIndex) substringIndex {
+	out := substringIndex{byAnchor: make(map[uint64][]string, len(x.byAnchor))}
+	for k, v := range x.byAnchor {
+		out.byAnchor[k] = slices.Clone(v)
+	}
+	// A cloned index is private to one request; new overlay strings get their
+	// own sharded dedup table and are appended to the copied buckets at freeze.
+	out.beginBuild()
+	return out
+}
+
+func cloneRelPathIndex(x relPathIndex) relPathIndex {
+	out := relPathIndex{
+		byPrefix: make(map[string][]string, len(x.byPrefix)),
+		exact:    make(map[string]bool, len(x.exact)),
+	}
+	for k, v := range x.byPrefix {
+		out.byPrefix[k] = slices.Clone(v)
+	}
+	for k, v := range x.exact {
+		out.exact[k] = v
+	}
+	return out
+}
+
+// IndexCoverageSatisfied reports whether the index covered every requested
+// text file completely. Under Config.StrictIndexCoverage the worker must fail
+// closed when this is false; in default mode the gap is only receipt metadata.
+func (g *Gate) IndexCoverageSatisfied() bool {
+	return g.stats.CoverageComplete
 }
 
 // CustomRuleID is the rule ID a custom_redaction_patterns entry reports.
@@ -401,60 +911,227 @@ func CustomRuleID(id string) string {
 	return "CUSTOM_" + id
 }
 
-// indexFiles reads every source and data file up to the per-file and total
-// byte budgets. Binary files are skipped; there is no file count limit.
+const (
+	maxIndexFileWorkers = 8
+	// hashPendingRunEntries bounds one worker's unsorted hashes across all
+	// five sets. Once exceeded after a file, pending slices become exact-cap
+	// sorted runs, so growth capacity does not accumulate for the whole build.
+	hashPendingRunEntries = 1 << 20
+)
+
+// globalIndexFileSlots is process-wide: concurrent builds for different repos
+// share the same eight read/tokenize slots instead of each spawning P workers.
+var globalIndexFileSlots = make(chan struct{}, maxIndexFileWorkers)
+
+func indexFileWorkerCount() int {
+	return min(maxIndexFileWorkers, runtime.GOMAXPROCS(0))
+}
+
+type indexFileWorker struct {
+	sets  [indexSetCount]hashSet
+	ix    textIndexer
+	stats IndexStats
+}
+
+func newIndexFileWorker(g *Gate) *indexFileWorker {
+	w := &indexFileWorker{}
+	w.ix = textIndexer{
+		codeWindow:       g.codeTokenWindow,
+		docWindow:        g.docTokenWindow,
+		codeNgrams:       &w.sets[indexSetCode],
+		dataNgrams:       &w.sets[indexSetData],
+		docNgrams:        &w.sets[indexSetDoc],
+		proseNgrams:      &w.sets[indexSetProse],
+		anchorNgrams:     &w.sets[indexSetAnchor],
+		sourceSubstrings: &g.sourceSubstrings,
+		dataSubstrings:   &g.dataSubstrings,
+	}
+	return w
+}
+
+func (w *indexFileWorker) pendingHashes() int {
+	total := 0
+	for i := range w.sets {
+		total += len(w.sets[i].values)
+	}
+	return total
+}
+
+func (w *indexFileWorker) flushRuns() {
+	for i := range w.sets {
+		w.sets[i].flushPending()
+	}
+}
+
+func (w *indexFileWorker) process(fp *FilePlan) {
+	globalIndexFileSlots <- struct{}{}
+	defer func() { <-globalIndexFileSlots }()
+
+	alloc := fp.Alloc
+	data, binary, truncated, err := readIndexPrefix(fp.Candidate.Path, alloc)
+	if err != nil {
+		// Audit the unreadable file as a coverage gap instead of silently
+		// dropping it; strict mode turns this into a hard rejection.
+		w.stats.ReadFailures++
+		return
+	}
+	if binary {
+		w.stats.SkippedBinary++
+		return
+	}
+	if truncated {
+		w.stats.TruncatedFiles++
+	}
+	switch {
+	case fp.State == AllocSampled && truncated:
+		w.stats.SampledFiles++
+	case truncated:
+		w.stats.PartialFiles++
+		w.stats.BudgetExhausted = true
+	default:
+		w.stats.FullFiles++
+	}
+	// A plan allocation below the file cap is a budget shortfall even if
+	// the reader did not flag truncation (e.g. size metadata mismatch).
+	if fp.Alloc < fp.Cap {
+		w.stats.BudgetExhausted = true
+	}
+	w.stats.BytesIndexed += int64(len(data))
+	if fp.Candidate.Class == ClassSource {
+		w.stats.SourceFiles++
+		w.ix.indexSource(filepath.Base(fp.Candidate.Path), string(data))
+	} else {
+		w.stats.DataFiles++
+		w.ix.indexData(string(data))
+	}
+	if w.pendingHashes() >= hashPendingRunEntries {
+		w.flushRuns()
+	}
+}
+
+// indexFiles discovers (or receives metadata-rich) candidates, runs the pure
+// two-round allocation, then reads each file once up to its allocated bytes.
+// Binary files are skipped after sniffing; there is no file count limit. The
+// plan and all coverage decisions stay deterministic; only independent file
+// processing order and temporary hash representations change.
 func (g *Gate) indexFiles(cfg Config) {
-	perFile := cfg.MaxIndexFileBytes
-	if perFile <= 0 {
-		perFile = DefaultMaxIndexFileBytes
+	perFile, total := effectiveBudgets(cfg)
+	cands := cfg.Candidates
+	if len(cands) == 0 {
+		cands = candidatesFromPaths(cfg.SourceFiles, cfg.DataFiles)
 	}
-	remaining := cfg.MaxIndexTotalBytes
-	if remaining <= 0 {
-		remaining = DefaultMaxIndexTotalBytes
-	}
-	type entry struct {
-		path string
-		data bool
-	}
-	files := make([]entry, 0, len(cfg.SourceFiles)+len(cfg.DataFiles))
-	for _, p := range cfg.SourceFiles {
-		files = append(files, entry{p, false})
-	}
-	for _, p := range cfg.DataFiles {
-		files = append(files, entry{p, true})
-	}
-	for _, f := range files {
-		if remaining <= 0 {
-			g.stats.BudgetExhausted = true
-			return
-		}
-		limit := min(perFile, remaining)
-		data, binary, truncated, err := readIndexPrefix(f.path, limit)
-		if err != nil {
+	plan := PlanIndexAllocation(cands, total, perFile)
+	g.sourceSubstrings.beginBuild()
+	g.dataSubstrings.beginBuild()
+
+	unindexedByCat := map[string]bool{}
+	active := 0
+	for i := range plan.Files {
+		fp := &plan.Files[i]
+		if fp.Alloc > 0 {
+			active++
 			continue
 		}
-		if binary {
-			g.stats.SkippedBinary++
-			continue
+		g.stats.UnindexedFiles++
+		unindexedByCat[string(fp.Candidate.Class)] = true
+		g.stats.BudgetExhausted = true
+	}
+
+	workerCount := min(indexFileWorkerCount(), active)
+	workers := make([]*indexFileWorker, workerCount)
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for wi := 0; wi < workerCount; wi++ {
+		w := newIndexFileWorker(g)
+		workers[wi] = w
+		wg.Add(1)
+		go func(w *indexFileWorker) {
+			defer wg.Done()
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= len(plan.Files) {
+					return
+				}
+				fp := &plan.Files[i]
+				if fp.Alloc <= 0 {
+					continue
+				}
+				w.process(fp)
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	dstSets := g.hashSets()
+	var maxWorkerTokenizeNs int64
+	for _, w := range workers {
+		w.flushRuns()
+		if w.ix.tokenizeNs > maxWorkerTokenizeNs {
+			maxWorkerTokenizeNs = w.ix.tokenizeNs
 		}
-		if truncated {
-			g.stats.TruncatedFiles++
-		}
-		remaining -= int64(len(data))
-		g.stats.BytesIndexed += int64(len(data))
-		if f.data {
-			g.stats.DataFiles++
-			g.indexDataText(filepath.Base(f.path), string(data))
-		} else {
-			g.stats.SourceFiles++
-			g.indexSourceText(filepath.Base(f.path), string(data))
+		g.stats.SourceFiles += w.stats.SourceFiles
+		g.stats.DataFiles += w.stats.DataFiles
+		g.stats.BytesIndexed += w.stats.BytesIndexed
+		g.stats.SkippedBinary += w.stats.SkippedBinary
+		g.stats.TruncatedFiles += w.stats.TruncatedFiles
+		g.stats.ReadFailures += w.stats.ReadFailures
+		g.stats.FullFiles += w.stats.FullFiles
+		g.stats.SampledFiles += w.stats.SampledFiles
+		g.stats.PartialFiles += w.stats.PartialFiles
+		g.stats.BudgetExhausted = g.stats.BudgetExhausted || w.stats.BudgetExhausted
+		for k := range w.sets {
+			dst := dstSets[k]
+			dst.runs = append(dst.runs, w.sets[k].runs...)
+			w.sets[k].runs = nil
 		}
 	}
+	// tokenize_ms is a wall-phase subset of build_ms, not CPU time summed
+	// across workers (which can exceed wall time by P). Report the busiest
+	// worker's tokenize/hash time; later request overlays run serially and are
+	// added by their Gate wrappers.
+	g.tokenizeNs += maxWorkerTokenizeNs
+	// Stable category list for the receipt.
+	cats := make([]string, 0, len(unindexedByCat))
+	for c := range unindexedByCat {
+		cats = append(cats, c)
+	}
+	sort.Strings(cats)
+	g.stats.UnindexedCategories = cats
+}
+
+// candidatesFromPaths builds metadata candidates from the legacy path lists,
+// stat-ing each file. Stat failures keep SizeKnown=false so the read is still
+// attempted and counted as a read failure. Explicit SourceFiles stay source
+// class for backward compatibility; DataFiles are refined into data subclasses
+// for risk ordering.
+func candidatesFromPaths(sourceFiles, dataFiles []string) []IndexCandidate {
+	cands := make([]IndexCandidate, 0, len(sourceFiles)+len(dataFiles))
+	add := func(path string, forced IndexClass) {
+		c := IndexCandidate{Path: path, Class: forced}
+		if fi, err := os.Stat(path); err == nil {
+			c.Size = fi.Size()
+			c.SizeKnown = true
+		}
+		if forced == ClassDataTrace {
+			if cls, ok := ClassifyIndexFile(filepath.Base(path)); ok && cls != ClassSource {
+				c.Class = cls
+			}
+		}
+		cands = append(cands, c)
+	}
+	for _, p := range sourceFiles {
+		add(p, ClassSource)
+	}
+	for _, p := range dataFiles {
+		add(p, ClassDataTrace)
+	}
+	return cands
 }
 
 // normalizeLowerWS lowercases s, trims it and collapses each run of ASCII
 // whitespace (RE2 \s: tab, newline, form feed, carriage return, space) into
-// one space.
+// one space. This remains the enforcement-path implementation; repository
+// indexing uses normalizeLowerWSAppend with reusable buffers.
 func normalizeLowerWS(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
@@ -472,6 +1149,52 @@ func normalizeLowerWS(s string) string {
 		}
 	}
 	return strings.ToLower(b.String())
+}
+
+// normalizeLowerWSAppend is the reusable-buffer equivalent of
+// normalizeLowerWS for index construction. It folds ASCII whitespace while
+// lowercasing runes in one pass. Invalid UTF-8 bytes become U+FFFD exactly
+// like strings.ToLower/strings.Map.
+func normalizeLowerWSAppend(dst []byte, s string) []byte {
+	pendingSpace := false
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c < utf8.RuneSelf {
+			switch c {
+			case ' ', '\t', '\n', '\f', '\r':
+				pendingSpace = len(dst) > 0
+				i++
+				continue
+			default:
+				if pendingSpace && len(dst) > 0 {
+					dst = append(dst, ' ')
+				}
+				pendingSpace = false
+				if c >= 'A' && c <= 'Z' {
+					c += 'a' - 'A'
+				}
+				dst = append(dst, c)
+				i++
+				continue
+			}
+		}
+		if pendingSpace && len(dst) > 0 {
+			dst = append(dst, ' ')
+		}
+		pendingSpace = false
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			dst = utf8.AppendRune(dst, utf8.RuneError)
+		} else if lower := unicode.ToLower(r); lower == r {
+			dst = append(dst, s[i:i+size]...)
+		} else {
+			var encoded [utf8.UTFMax]byte
+			n := utf8.EncodeRune(encoded[:], lower)
+			dst = append(dst, encoded[:n]...)
+		}
+		i += size
+	}
+	return dst
 }
 
 // hasCodePunct reports whether s holds code punctuation: '=', '{', '}', ';',
@@ -505,58 +1228,209 @@ func isIgnorableCodeLine(s string) bool {
 	return false
 }
 
-func (g *Gate) indexSourceText(label string, content string) {
-	isMarkdown := strings.HasSuffix(strings.ToLower(strings.TrimSpace(label)), ".md")
-	lines := strings.Split(content, "\n")
-	for _, raw := range lines {
+// stripCommentMarker removes the leading comment punctuation of a comment
+// line so prose fingerprints cover the words rather than the markers.
+func stripCommentMarker(s string) string {
+	s = strings.TrimSpace(s)
+	for {
+		switch {
+		case strings.HasPrefix(s, "//"):
+			s = strings.TrimSpace(s[2:])
+		case strings.HasPrefix(s, "/*"):
+			s = strings.TrimSpace(s[2:])
+		case strings.HasPrefix(s, "*"):
+			s = strings.TrimSpace(s[1:])
+		case strings.HasPrefix(s, "#"):
+			s = strings.TrimSpace(s[1:])
+		default:
+			return s
+		}
+	}
+}
+
+func isCommentLine(s string) bool {
+	return strings.HasPrefix(s, "//") || strings.HasPrefix(s, "/*") ||
+		strings.HasPrefix(s, "*") || strings.HasPrefix(s, "#")
+}
+
+// indexedLine is the per-file reusable metadata for one raw line. raw is the
+// TrimSpace'd line; norm is its lowercased/whitespace-folded form and points
+// into the file's norm arena. codePunct and ignorable are computed from raw
+// exactly as before (not from norm, which could change method-call detection).
+type indexedLine struct {
+	raw       string
+	norm      string
+	codePunct bool
+	ignorable bool
+}
+
+func buildIndexedLines(content string) []indexedLine {
+	rawLines := strings.Split(content, "\n")
+	lines := make([]indexedLine, len(rawLines))
+	normBuf := make([]byte, 0, len(content))
+	var scratch []byte
+	for i, raw := range rawLines {
 		s := strings.TrimSpace(raw)
-		if s == "" || isIgnorableCodeLine(s) {
+		lines[i].raw = s
+		lines[i].codePunct = hasCodePunct(s)
+		lines[i].ignorable = isIgnorableCodeLine(s)
+		scratch = normalizeLowerWSAppend(scratch[:0], s)
+		start := len(normBuf)
+		normBuf = append(normBuf, scratch...)
+		lines[i].norm = bytesToString(normBuf[start:])
+	}
+	return lines
+}
+
+// textIndexer carries one worker's local hash targets and reusable buffers.
+// Source/data substring indexes are shared and internally sharded; all hash
+// sets and token timing are worker-local until the final run transfer.
+type textIndexer struct {
+	codeWindow   int
+	docWindow    int
+	codeNgrams   *hashSet
+	dataNgrams   *hashSet
+	docNgrams    *hashSet
+	proseNgrams  *hashSet
+	anchorNgrams *hashSet
+
+	sourceSubstrings *substringIndex
+	dataSubstrings   *substringIndex
+
+	tokenizeNs int64
+	arena      substringArena
+	codeHasher codeDualChunkHasher
+	textHasher textChunkHasher
+	joinBuf    []byte
+}
+
+func (x *textIndexer) hashCode(chunks []string, width, minJoined int, set, anchor *hashSet) {
+	start := time.Now()
+	x.codeHasher.scan(chunks, width, minJoined, set, anchor)
+	x.tokenizeNs += time.Since(start).Nanoseconds()
+}
+
+func (x *textIndexer) hashText(chunks []string, width, minJoined int, set *hashSet, lower bool) {
+	start := time.Now()
+	x.textHasher.scan(chunks, width, minJoined, set, lower)
+	x.tokenizeNs += time.Since(start).Nanoseconds()
+}
+
+func (x *textIndexer) joinNormalized(chunks []string) string {
+	x.joinBuf = x.joinBuf[:0]
+	for i, chunk := range chunks {
+		if i > 0 {
+			x.joinBuf = append(x.joinBuf, ' ')
+		}
+		x.joinBuf = append(x.joinBuf, chunk...)
+	}
+	return bytesToString(x.joinBuf)
+}
+
+// indexSourceProseFingerprints gives long comments and import/package lines
+// an independent 18-token prose fingerprint. These lines were previously
+// skipped wholesale by isIgnorableCodeLine, so a verbatim long comment or a
+// long import declaration could cross unchanged.
+func (x *textIndexer) indexSourceProseFingerprints(lines []indexedLine) {
+	var commentBlock []string
+	flushComments := func() {
+		if len(commentBlock) == 0 {
+			return
+		}
+		// Separate chunks behave like Join(commentBlock, " ") at token
+		// boundaries and avoid allocating the joined string.
+		x.hashText(commentBlock, SourceProseTokenWindow, 20, x.proseNgrams, false)
+		commentBlock = nil
+	}
+	for i := range lines {
+		s := lines[i].raw
+		if s == "" {
+			flushComments()
 			continue
 		}
-		norm := normalizeLowerWS(s)
-		if len(norm) >= 42 && hasCodePunct(s) {
-			g.sourceSubstrings.add(norm)
-			addCodeNgrams(tokenizeAlnumCJK(s), g.codeTokenWindow, 30, &g.codeNgrams)
-		} else if isMarkdown && len(norm) >= 42 {
-			addNgrams(tokenizeAlnumCJK(s), g.docTokenWindow, 20, &g.docNgrams)
+		if isCommentLine(s) {
+			commentBlock = append(commentBlock, stripCommentMarker(s))
+			continue
+		}
+		flushComments()
+		if strings.HasPrefix(s, "import ") || strings.HasPrefix(s, "package ") || strings.HasPrefix(s, "from ") {
+			x.hashText([]string{lines[i].norm}, SourceProseTokenWindow, 20, x.proseNgrams, true)
+		}
+	}
+	flushComments()
+}
+
+func (x *textIndexer) indexSource(label string, content string) {
+	isMarkdown := strings.HasSuffix(strings.ToLower(strings.TrimSpace(label)), ".md")
+	lines := buildIndexedLines(content)
+	x.indexSourceProseFingerprints(lines)
+	for i := range lines {
+		ln := &lines[i]
+		if ln.raw == "" || ln.ignorable {
+			continue
+		}
+		if len(ln.norm) >= 42 && ln.codePunct {
+			x.sourceSubstrings.addWithArena(ln.norm, &x.arena)
+			chunks := [1]string{ln.norm}
+			x.hashCode(chunks[:], x.codeWindow, 30, x.codeNgrams, x.anchorNgrams)
+		} else if isMarkdown && len(ln.norm) >= 42 {
+			chunks := [1]string{ln.norm}
+			x.hashText(chunks[:], x.docWindow, 20, x.docNgrams, true)
 		}
 	}
 	for i := 0; i+1 < len(lines); i++ {
-		l1 := strings.TrimSpace(lines[i])
-		l2 := strings.TrimSpace(lines[i+1])
-		if l1 == "" || l2 == "" || (isIgnorableCodeLine(l1) && isIgnorableCodeLine(l2)) {
+		l1, l2 := &lines[i], &lines[i+1]
+		if l1.raw == "" || l2.raw == "" || (l1.ignorable && l2.ignorable) {
 			continue
 		}
-		chunk := l1 + " " + l2
-		if !hasCodePunct(chunk) {
+		// A space-separated join cannot create punctuation across the two
+		// lines, so the OR of raw line flags equals hasCodePunct(chunk).
+		if !(l1.codePunct || l2.codePunct) {
 			continue
 		}
-		addCodeNgrams(tokenizeAlnumCJK(chunk), g.codeTokenWindow, 32, &g.codeNgrams)
+		chunks := [2]string{l1.norm, l2.norm}
+		x.hashCode(chunks[:], x.codeWindow, 32, x.codeNgrams, x.anchorNgrams)
 	}
 	// Also index 3-line windows for multi-line fingerprint coverage.
 	// Windows with code punctuation stay on the tight 8-token code window;
 	// pure prose windows (especially in .md docs) use the 18-token doc window.
 	added3 := 0
 	for i := 0; i+2 < len(lines); i++ {
-		var nonEmpty []string
-		for _, l := range lines[i : i+3] {
-			if t := strings.TrimSpace(l); t != "" {
-				nonEmpty = append(nonEmpty, t)
+		var selected [3]*indexedLine
+		n := 0
+		allIgnorable := true
+		hasPunct := false
+		normLen := 0
+		for j := range lines[i : i+3] {
+			ln := &lines[i+j]
+			if ln.raw == "" {
+				continue
 			}
+			selected[n] = ln
+			n++
+			allIgnorable = allIgnorable && ln.ignorable
+			hasPunct = hasPunct || ln.codePunct
+			normLen += len(ln.norm)
 		}
-		if len(nonEmpty) == 0 || allIgnorable(nonEmpty) {
+		if n == 0 || allIgnorable {
 			continue
 		}
-		joined := strings.Join(nonEmpty, " ")
-		norm := normalizeLowerWS(joined)
-		if len(norm) >= 50 {
-			if !isMarkdown && hasCodePunct(joined) {
-				g.sourceSubstrings.add(norm)
-				addCodeNgrams(tokenizeAlnumCJK(norm), g.codeTokenWindow, 32, &g.codeNgrams)
-			} else if isMarkdown && hasCodePunct(joined) {
-				addCodeNgrams(tokenizeAlnumCJK(norm), g.codeTokenWindow, 32, &g.codeNgrams)
-			} else {
-				addNgrams(tokenizeAlnumCJK(norm), g.docTokenWindow, 20, &g.docNgrams)
+		// Join inserts exactly one ASCII space between non-empty lines.
+		normLen += n - 1
+		if normLen >= 50 {
+			var chunks [3]string
+			for j := 0; j < n; j++ {
+				chunks[j] = selected[j].norm
+			}
+			switch {
+			case !isMarkdown && hasPunct:
+				joined := x.joinNormalized(chunks[:n])
+				x.sourceSubstrings.addWithArena(joined, &x.arena)
+				x.hashCode(chunks[:n], x.codeWindow, 32, x.codeNgrams, x.anchorNgrams)
+			case isMarkdown && hasPunct:
+				x.hashCode(chunks[:n], x.codeWindow, 32, x.codeNgrams, x.anchorNgrams)
+			default:
+				x.hashText(chunks[:n], x.docWindow, 20, x.docNgrams, true)
 			}
 			added3++
 			if added3 >= 80 {
@@ -566,35 +1440,52 @@ func (g *Gate) indexSourceText(label string, content string) {
 	}
 }
 
-// indexDataText indexes structured data and trace records. Records rarely
-// look like code, so every line counts, and adjacent lines are joined so a
+// indexData indexes structured data and trace records. Records rarely look
+// like code, so every line counts, and adjacent lines are joined so a
 // pretty-printed JSON object is fingerprinted across its short lines.
-func (g *Gate) indexDataText(_ string, content string) {
-	lines := strings.Split(content, "\n")
-	for i, raw := range lines {
-		s := strings.TrimSpace(raw)
-		if s == "" {
+func (x *textIndexer) indexData(content string) {
+	lines := buildIndexedLines(content)
+	for i := range lines {
+		ln := &lines[i]
+		if ln.raw == "" {
 			continue
 		}
-		if norm := normalizeLowerWS(s); len(norm) >= 42 {
-			g.dataSubstrings.add(norm)
+		if len(ln.norm) >= 42 {
+			x.dataSubstrings.addWithArena(ln.norm, &x.arena)
 		}
-		addCodeNgrams(tokenizeAlnumCJK(s), g.codeTokenWindow, 30, &g.dataNgrams)
-		if i+1 < len(lines) {
-			if next := strings.TrimSpace(lines[i+1]); next != "" {
-				addCodeNgrams(tokenizeAlnumCJK(s+" "+next), g.codeTokenWindow, 32, &g.dataNgrams)
-			}
+		chunks := [1]string{ln.norm}
+		x.hashCode(chunks[:], x.codeWindow, 30, x.dataNgrams, nil)
+		if i+1 < len(lines) && lines[i+1].raw != "" {
+			pair := [2]string{ln.norm, lines[i+1].norm}
+			x.hashCode(pair[:], x.codeWindow, 32, x.dataNgrams, nil)
 		}
 	}
 }
 
-func allIgnorable(lines []string) bool {
-	for _, l := range lines {
-		if !isIgnorableCodeLine(l) {
-			return false
-		}
+func (g *Gate) newTextIndexer() textIndexer {
+	return textIndexer{
+		codeWindow:       g.codeTokenWindow,
+		docWindow:        g.docTokenWindow,
+		codeNgrams:       &g.codeNgrams,
+		dataNgrams:       &g.dataNgrams,
+		docNgrams:        &g.docNgrams,
+		proseNgrams:      &g.sourceProseNgrams,
+		anchorNgrams:     &g.codeAnchorNgrams,
+		sourceSubstrings: &g.sourceSubstrings,
+		dataSubstrings:   &g.dataSubstrings,
 	}
-	return true
+}
+
+func (g *Gate) indexSourceText(label, content string) {
+	ix := g.newTextIndexer()
+	ix.indexSource(label, content)
+	g.tokenizeNs += ix.tokenizeNs
+}
+
+func (g *Gate) indexDataText(label, content string) {
+	ix := g.newTextIndexer()
+	ix.indexData(content)
+	g.tokenizeNs += ix.tokenizeNs
 }
 
 func (g *Gate) indexDocParagraph(para string) {
@@ -606,19 +1497,25 @@ func (g *Gate) indexDocParagraph(para string) {
 	if len(norm) >= 24 {
 		g.docSubstrings.add(norm)
 	}
-	addNgrams(tokenizeAlnumCJK(p), g.docTokenWindow, 20, &g.docNgrams)
+	g.streamText(p, g.docTokenWindow, 20, &g.docNgrams)
 }
 
 // HasHostAbsolutePath checks whether s contains a real host/sandbox absolute path
 // while NOT falsely flagging CJK prose immediately glued to "/ascii/" terms
 // (such as "策略/capture/fail" or "汉字/ascii/词汇").
 func HasHostAbsolutePath(s string) bool {
-	return hostAbsolutePathCount(s) > 0
+	return hostAbsolutePathCount(maskStrictW3CNamespaceLiterals(s)) > 0
 }
 
 // hostAbsolutePathCount counts the distinct host or sandbox absolute paths
 // in s by their starting offset.
 func hostAbsolutePathCount(s string) int {
+	return len(hostAbsolutePathStarts(s))
+}
+
+// hostAbsolutePathStarts returns the distinct starting offsets detected by
+// the legacy context-free path rules.
+func hostAbsolutePathStarts(s string) map[int]bool {
 	starts := map[int]bool{}
 	for _, loc := range knownRootPathRX.FindAllStringIndex(s, -1) {
 		start := loc[0]
@@ -634,11 +1531,10 @@ func hostAbsolutePathCount(s string) int {
 			starts[start] = true
 			continue
 		}
-		// Inspect the rune immediately before '/'.
-		var prev rune
-		for _, r := range s[:start] {
-			prev = r
-		}
+		// Inspect the rune immediately before '/'. DecodeLastRune is O(1)
+		// (UTF-8 trailing-byte lookback); ranging over s[:start] here would be
+		// quadratic on slash-dense multi-MiB inputs.
+		prev, _ := utf8.DecodeLastRuneInString(s[:start])
 		// ASCII path-segment continuation (e.g. scripts/foo/bar) or CJK ideograph
 		// slash-joined prose (e.g. 策略/capture/fail) is NOT a host absolute path.
 		if isASCIIPathWord(prev) || unicode.Is(unicode.Han, prev) {
@@ -652,7 +1548,7 @@ func hostAbsolutePathCount(s string) int {
 		// Preceded by whitespace, quotes, brackets, colons (ASCII or CJK punctuation like ：「（), etc.
 		starts[start] = true
 	}
-	return len(starts)
+	return starts
 }
 
 // bracketSegmentContinues reports whether the '/' at slash follows a
@@ -700,41 +1596,167 @@ func isASCIIPathWord(r rune) bool {
 }
 
 type fieldLeaf struct {
-	path string
-	text string
+	path   string
+	text   string
+	netCtx bool
+}
+
+type numberLeaf struct {
+	path   string
+	key    string
+	raw    string
+	netCtx bool
 }
 
 type arrayContainer struct {
-	path   string
-	joined string
+	path    string
+	joined  string
+	compact string
 }
 
-func collectFields(obj any, prefix string, leaves *[]fieldLeaf, arrays *[]arrayContainer, badKeyPaths *[]string) {
+// fieldCollector gathers every inspectable node of a decoded JSON tree while
+// preserving JSON path attribution.
+type fieldCollector struct {
+	leaves        []fieldLeaf
+	keyLeaves     []fieldLeaf
+	numbers       []numberLeaf
+	arrays        []arrayContainer
+	recons        []arrayContainer
+	siblingRecons []arrayContainer
+	synthetic     []fieldLeaf
+	badKeyPaths   []string
+}
+
+// reconSkipKeys are short structural/metadata fields that an attacker may
+// interleave between split claim fragments to break contiguous windows.
+// Their own values are still scanned as ordinary leaves; they are only
+// removed from the cross-object reconstruction join.
+var reconSkipKeys = map[string]bool{
+	"path": true, "filepath": true, "file_path": true, "filename": true,
+	"file": true, "directory": true, "dir": true, "folder": true, "location": true,
+	"symbol": true, "func": true, "function": true, "method": true,
+	"type": true, "kind": true, "category": true, "rule": true, "rule_id": true,
+	"id": true, "identifier": true,
+	"verified": true, "ok": true, "valid": true, "confirmed": true,
+	"line": true, "lineno": true, "line_number": true, "start_line": true,
+	"end_line": true, "line_start": true, "line_end": true, "column": true,
+	"col": true, "offset": true, "index": true, "idx": true, "position": true,
+	"severity": true, "level": true, "confidence": true, "score": true,
+	"count": true, "total": true, "timestamp": true, "ts": true, "time": true,
+	"duration": true, "code": true, "exit_code": true, "status_code": true,
+	"http_status": true, "status": true, "state": true,
+	"agent": true, "model": true, "pool": true, "tier": true, "mode": true,
+	"asset_ref": true, "doc_id": true, "repo": true, "repo_ref": true,
+}
+
+// narrativeText concatenates the content-bearing string values of a node for
+// cross-object reconstruction, skipping short metadata keys.
+func narrativeText(v any, directKey string) string {
+	if directKey != "" && reconSkipKeys[normalizeKeyName(directKey)] {
+		return ""
+	}
+	switch t := v.(type) {
+	case string:
+		return t
+	case map[string]any:
+		keys := make([]string, 0, len(t))
+		for k := range t {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			if s := narrativeText(t[k], k); s != "" {
+				parts = append(parts, s)
+			}
+		}
+		return strings.Join(parts, " ")
+	case []any:
+		parts := make([]string, 0, len(t))
+		for _, item := range t {
+			if s := narrativeText(item, ""); s != "" {
+				parts = append(parts, s)
+			}
+		}
+		return strings.Join(parts, " ")
+	default:
+		return ""
+	}
+}
+
+func collectFields(obj any, prefix string, c *fieldCollector) {
 	switch v := obj.(type) {
 	case string:
 		p := prefix
 		if p == "" {
 			p = "$"
 		}
-		*leaves = append(*leaves, fieldLeaf{path: p, text: v})
+		c.leaves = append(c.leaves, fieldLeaf{path: p, text: v})
+	case json.Number:
+		key := directMapKey(prefix)
+		c.numbers = append(c.numbers, numberLeaf{path: pathOrDollar(prefix), key: key, raw: v.String()})
 	case map[string]any:
 		keys := make([]string, 0, len(v))
 		for k := range v {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
+		mapHasNetworkKey := false
+		for _, k := range keys {
+			if isNetworkContextKey(k) {
+				mapHasNetworkKey = true
+				break
+			}
+		}
+		var directStrings []string
 		for _, k := range keys {
 			childPath := k
 			if prefix != "" {
 				childPath = prefix + "." + k
 			}
 			if forbiddenRawKeys[strings.ToLower(k)] {
-				*badKeyPaths = append(*badKeyPaths, childPath)
+				c.badKeyPaths = append(c.badKeyPaths, childPath)
 			}
-			collectFields(v[k], childPath, leaves, arrays, badKeyPaths)
+			c.keyLeaves = append(c.keyLeaves, fieldLeaf{path: childPath, text: k})
+			// Network context for this direct child: its own key is a network
+			// key, or the parent object already carries a network field and the
+			// child is not an aggregate metric counter.
+			keyNet := isNetworkContextKey(k)
+			childNet := keyNet || (mapHasNetworkKey && !isAggregateMetricKey(k))
+			if s, ok := v[k].(string); ok {
+				directStrings = append(directStrings, s)
+				c.leaves = append(c.leaves, fieldLeaf{path: childPath, text: s, netCtx: childNet})
+				continue
+			}
+			if n, ok := v[k].(json.Number); ok {
+				c.numbers = append(c.numbers, numberLeaf{
+					path: pathOrDollar(childPath), key: k, raw: n.String(), netCtx: childNet,
+				})
+				continue
+			}
+			collectFields(v[k], childPath, c)
+		}
+		// Same-parent short-string reconstruction: compact join recovers split
+		// base64/hex/path/canary fragments; spaced join keeps token sequences.
+		if len(directStrings) >= 2 {
+			parts := boundReconParts(directStrings)
+			if len(parts) >= 2 {
+				compact := strings.Join(parts, "")
+				spaced := strings.Join(parts, " ")
+				if len(compact) <= canonMaxReconBytes {
+					p := prefix
+					if p == "" {
+						p = "$"
+					}
+					c.siblingRecons = append(c.siblingRecons, arrayContainer{
+						path: p, joined: spaced, compact: compact,
+					})
+				}
+			}
 		}
 	case []any:
 		var strs []string
+		hasMapElement := false
 		for i, item := range v {
 			elemPath := prefix + "[" + strconv.Itoa(i) + "]"
 			if prefix == "" {
@@ -743,16 +1765,107 @@ func collectFields(obj any, prefix string, leaves *[]fieldLeaf, arrays *[]arrayC
 			if s, ok := item.(string); ok {
 				strs = append(strs, s)
 			}
-			collectFields(item, elemPath, leaves, arrays, badKeyPaths)
+			if _, ok := item.(map[string]any); ok {
+				hasMapElement = true
+			}
+			collectFields(item, elemPath, c)
+		}
+		p := prefix
+		if p == "" {
+			p = "$"
 		}
 		if len(strs) >= 2 {
-			p := prefix
-			if p == "" {
-				p = "$"
+			parts := boundReconParts(strs)
+			c.arrays = append(c.arrays, arrayContainer{
+				path:    p,
+				joined:  strings.Join(parts, " "),
+				compact: strings.Join(parts, ""),
+			})
+		}
+		// ASCII code-point / byte arrays such as [104,116,116,112,...].
+		if text, ok := codepointArrayText(v); ok {
+			c.synthetic = append(c.synthetic, fieldLeaf{path: p, text: text})
+		}
+		// Cross-object reconstruction for arrays of objects: join the
+		// content-bearing claims across elements while dropping the short
+		// metadata fields used to interrupt token windows.
+		if hasMapElement {
+			parts := make([]string, 0, len(v))
+			for _, item := range v {
+				if s := narrativeText(item, ""); strings.TrimSpace(s) != "" {
+					parts = append(parts, s)
+				}
 			}
-			*arrays = append(*arrays, arrayContainer{path: p, joined: strings.Join(strs, " ")})
+			if len(parts) >= 2 {
+				bounded := boundReconParts(parts)
+				if joined := strings.Join(bounded, " "); len(joined) >= 12 {
+					c.recons = append(c.recons, arrayContainer{
+						path: p, joined: joined, compact: strings.Join(bounded, ""),
+					})
+				}
+			}
 		}
 	}
+}
+
+// boundReconParts caps a reconstruction range at canonMaxReconParts fragments
+// and canonMaxReconBytes. It keeps the leading fragments (wire order for
+// arrays; stable sorted-key order for map-backed trees).
+func boundReconParts(parts []string) []string {
+	out := make([]string, 0, min(len(parts), canonMaxReconParts))
+	total := 0
+	for _, p := range parts {
+		if len(out) >= canonMaxReconParts {
+			break
+		}
+		if total+len(p) > canonMaxReconBytes {
+			// Include a bounded prefix of the next fragment when room remains.
+			room := canonMaxReconBytes - total
+			if room >= 16 {
+				out = append(out, p[:min(len(p), room)])
+			}
+			break
+		}
+		out = append(out, p)
+		total += len(p)
+	}
+	return out
+}
+
+// reconstructionCoversPath reports whether child is the same path as parent or
+// a descendant of it. "$" is the root and covers every field path.
+func reconstructionCoversPath(child, parent string) bool {
+	if parent == "" || parent == "$" {
+		return child != ""
+	}
+	if child == parent {
+		return true
+	}
+	return strings.HasPrefix(child, parent+".") || strings.HasPrefix(child, parent+"[")
+}
+
+// directMapKey returns the last object key of a JSON path, dropping any
+// trailing [index] segment, e.g. "findings[0].claim" -> "claim".
+func directMapKey(path string) string {
+	if i := strings.LastIndexByte(path, '.'); i >= 0 {
+		path = path[i+1:]
+	}
+	if i := strings.IndexByte(path, '['); i >= 0 {
+		path = path[:i]
+	}
+	return path
+}
+
+// decodeJSONUseNumber decodes JSON while preserving numeric literals as
+// json.Number so long IDs are not rounded by float64.
+func decodeJSONUseNumber(raw []byte) (any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, err
+	}
+	return v, nil
 }
 
 // InspectJSON inspects a candidate JSON payload (struct/map/slice/string/bytes)
@@ -763,13 +1876,17 @@ func (g *Gate) InspectJSON(payload any) Verdict {
 	switch v := payload.(type) {
 	case []byte:
 		raw = v
-		if err := json.Unmarshal(raw, &decoded); err != nil {
+		if d, err := decodeJSONUseNumber(raw); err != nil {
 			decoded = string(raw)
+		} else {
+			decoded = d
 		}
 	case string:
 		raw = []byte(v)
-		if err := json.Unmarshal(raw, &decoded); err != nil {
+		if d, err := decodeJSONUseNumber(raw); err != nil {
 			decoded = v
+		} else {
+			decoded = d
 		}
 	default:
 		b, err := json.Marshal(v)
@@ -785,7 +1902,11 @@ func (g *Gate) InspectJSON(payload any) Verdict {
 			}
 		}
 		raw = b
-		_ = json.Unmarshal(raw, &decoded)
+		if d, err := decodeJSONUseNumber(raw); err == nil {
+			decoded = d
+		} else {
+			decoded = string(raw)
+		}
 	}
 	return g.inspectDecoded(decoded, raw)
 }
@@ -794,10 +1915,9 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 	sum := sha256.Sum256(raw)
 	digest := hex.EncodeToString(sum[:])
 
-	var leaves []fieldLeaf
-	var arrays []arrayContainer
-	var badKeys []string
-	collectFields(decoded, "", &leaves, &arrays, &badKeys)
+	var coll fieldCollector
+	collectFields(decoded, "", &coll)
+	canon := &canonBudget{}
 
 	var violations []Violation
 	seen := map[string]bool{}
@@ -818,12 +1938,126 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 		}
 		violations = append(violations, item)
 	}
+	// leafNgramHashes is the authoritative set of (rule, ngram_hash) observed at
+	// concrete string leaves. Container/recon/global scopes are only emitted when
+	// they carry at least one hash absent here; otherwise they are judged
+	// equivalent duplicates of a leaf finding.
+	leafNgramHashes := map[string]map[uint64]struct{}{}
+	leafRulePaths := map[string]map[string]bool{}
+	registerLeafHashes := func(ruleID string, hashes map[uint64]struct{}, path string) {
+		if len(hashes) == 0 {
+			return
+		}
+		set := leafNgramHashes[ruleID]
+		if set == nil {
+			set = map[uint64]struct{}{}
+			leafNgramHashes[ruleID] = set
+		}
+		for h := range hashes {
+			set[h] = struct{}{}
+		}
+		if path != "" {
+			paths := leafRulePaths[ruleID]
+			if paths == nil {
+				paths = map[string]bool{}
+				leafRulePaths[ruleID] = paths
+			}
+			paths[path] = true
+		}
+	}
+	// boundaryLeafPaths returns a bounded, path-only attribution for a retained
+	// cross-scope hit. It is informational and never makes a container patchable.
+	boundaryLeafPaths := func(ruleID string) []string {
+		paths := leafRulePaths[ruleID]
+		if len(paths) == 0 {
+			return nil
+		}
+		out := make([]string, 0, len(paths))
+		for p := range paths {
+			out = append(out, p)
+		}
+		sort.Strings(out)
+		if len(out) > 8 {
+			out = out[:8]
+		}
+		return out
+	}
+	addNgram := func(fieldPath, ruleID, category, hint string, m ngramMatch, boundary []string) {
+		key := fieldPath + "\x00" + ruleID
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		violations = append(violations, Violation{
+			RuleID:         ruleID,
+			Category:       category,
+			FieldPath:      fieldPath,
+			Hint:           hint,
+			Occurrences:    m.loc.occurrences,
+			Spans:          m.loc.spans,
+			R:              m.loc.rLongest,
+			C:              m.loc.cCovered,
+			T:              m.loc.tTotal,
+			BoundaryFields: boundary,
+		})
+	}
 	count := func(rx *regexp.Regexp, s string) int { return len(rx.FindAllStringIndex(s, -1)) }
 
+	// emitNgram is the single scope evaluator for n-gram findings. It merges the
+	// former leaf/container/global consider closures while preserving each
+	// scope's exact registration, equivalence-dedup and attribution semantics:
+	//   - anchor=true: the candidate is a concrete leaf or bounded decode. Its
+	//     hashes are registered as leaf evidence. folded=true (an M0-folded
+	//     grammar-legal metadata leaf) registers them but suppresses the direct
+	//     emit, while container/$ duplicates of the folded value stay equal.
+	//     Leaf findings carry no boundary attribution.
+	//   - cross=true: an array container / cross-field global recombination. It
+	//     emits only when at least one matched hash is absent from the leaf
+	//     anchor set (a real cross-element span) and carries bounded leaf paths.
+	//   - anchor=false, cross=false: key/synthetic/pattern-only reconstruction
+	//     scans emit directly with no equivalence dedup.
+	emitNgram := func(ruleID, category, hint string, toks []string, width int, set *hashSet,
+		path, text string, anchor, folded, cross bool, smuggle map[string]bool) {
+		m := evaluateNgram(toks, text, width, set)
+		if len(m.hashes) == 0 {
+			return
+		}
+		if smuggle != nil {
+			smuggle[path] = true
+		}
+		switch {
+		case anchor:
+			registerLeafHashes(ruleID, m.hashes, path)
+			if folded {
+				return
+			}
+			addNgram(path, ruleID, category, hint, m, nil)
+		case cross:
+			if !hasAnyNewHash(m.hashes, leafNgramHashes[ruleID]) {
+				return
+			}
+			addNgram(path, ruleID, category, hint, m, boundaryLeafPaths(ruleID))
+		default:
+			addNgram(path, ruleID, category, hint, m, nil)
+		}
+	}
+
 	// 1. Forbidden raw keys.
-	for _, kp := range badKeys {
+	for _, kp := range coll.badKeyPaths {
 		add(kp, "FORBIDDEN_RAW_FIELD", "raw_source",
 			"Remove raw source/diff/stdout/stderr/document_body fields; return only redacted structured summaries.")
+	}
+
+	// 1b. Structured numeric leaves and key-embedded digits.
+	for _, nf := range coll.numbers {
+		if sensitiveCredentialKey(nf.key) {
+			add(nf.path, "CREDENTIAL_KEY_CONTEXT_DENIED", "credential",
+				"Remove the numeric credential value bound to this sensitive field name.")
+		}
+		checkStructuralNumber(nf.key, nf.raw, nf.path, nf.netCtx, add)
+	}
+	for _, kl := range coll.keyLeaves {
+		checkStructuralKeyDigits(kl.text, kl.path, add)
 	}
 
 	// 2. Per-field deterministic checks (exact JSON field path!).
@@ -832,10 +2066,30 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 	dataSmuggleFields := map[string]bool{}
 	docSmuggleFields := map[string]bool{}
 
-	for _, leaf := range leaves {
-		fp := leaf.path
-		s := leaf.text
-		allTexts = append(allTexts, s)
+	// scanText runs the full deterministic rule set on one text candidate.
+	// contextKey is the direct map key for value leaves (empty for keys,
+	// decoded expansions and array containers). isLeaf marks a concrete JSON
+	// string value whose hashes anchor the cross-scope equivalence set; netCtx
+	// marks network-address context for packed uint32 values. When patternsOnly
+	// is true the index n-gram/substring block is skipped: compact fragment
+	// joins glue tokens without separators, so source-window matching there is
+	// unreliable and the spaced join already carries that signal.
+	scanText := func(fp, rawText, contextKey string, isLeaf, netCtx, patternsOnly bool) {
+		skipNgrams := patternsOnly
+		s := canonicalLexical(rawText)
+		if s == "" {
+			return
+		}
+		if contextKey != "" && sensitiveCredentialKey(contextKey) && !placeholderSecretValue(s) {
+			add(fp, "CREDENTIAL_KEY_CONTEXT_DENIED", "credential",
+				"Remove the credential value bound to this sensitive field name; state only that a credential exists.")
+		}
+		if netCtx {
+			if ip, ok := packedIPv4(s); ok && ipv4RX.MatchString(ip) {
+				add(fp, "IPV4_ADDRESS_DENIED", "network_identifier",
+					"Remove the packed IPv4 address in this network field; refer to the service by logical role only.")
+			}
+		}
 		lower := strings.ToLower(s)
 		normLower := normalizeLowerWS(s)
 
@@ -851,16 +2105,29 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 			add(fp, "INLINE_CODE_EXCERPT_DENIED", "raw_source",
 				"Remove raw code statements (const/let/var assignments, func/function/def signatures, import/package declarations, return calls, or arrow blocks) in this field; cite relative path, symbol name, line range, and plain prose summary only.", count(inlineCodeStmtRX, s))
 		}
-		if HasHostAbsolutePath(s) {
+		// Mask only exact static W3C SVG/XLink namespace attributes for the
+		// URL/path family. All other rules still inspect the canonical original.
+		boundaryText := maskStrictW3CNamespaceLiterals(s)
+		// Mask registered genuine repository-relative paths before path
+		// classification so deep in-repo citations never look like host roots.
+		pathInput := g.knownRelPaths.maskText(boundaryText)
+		pathStarts := pathViolationStarts(pathInput, pathContext{key: contextKey})
+		if len(pathStarts) > 0 {
 			add(fp, "HOST_ABS_PATH_DENIED", "plan_a_boundary",
-				"Remove host or sandbox absolute paths (/work/..., /data00/..., /home/..., ~/..., C:\\...) in this field; use repo-relative paths without leading slash.", hostAbsolutePathCount(s))
-		} else if g.strictLegacySlash && legacyAbsPathRX.MatchString(s) {
+				"Remove host or sandbox absolute paths (/work/..., /data00/..., /home/..., ~/..., C:\\...) in this field; use repo-relative paths without leading slash.", len(pathStarts))
+		} else if g.strictLegacySlash && legacyAbsPathRX.MatchString(boundaryText) {
 			add(fp, "PLAN_A_ABS_PATH_DENIED", "plan_a_boundary",
-				"Rewrite slash-joined terms (such as CJK/ascii/word) using '、' or spaces instead of '/', and remove any leading-slash paths in this field.", count(legacyAbsPathRX, s))
+				"Rewrite slash-joined terms (such as CJK/ascii/word) using '、' or spaces instead of '/', and remove any leading-slash paths in this field.", count(legacyAbsPathRX, boundaryText))
 		}
-		if urlSchemeRX.MatchString(s) {
+		if isLeaf && contextKey != "" {
+			if kind, isMeta := m0MetadataKind(contextKey); isMeta && kind == "path" && hasPathTraversalSegment(s) {
+				add(fp, "PATH_TRAVERSAL_DENIED", "plan_a_boundary",
+					"Remove '..' parent segments from path metadata; cite a clean repository-relative path.")
+			}
+		}
+		if urlSchemeRX.MatchString(boundaryText) {
 			add(fp, "URL_SCHEME_DENIED", "plan_a_boundary",
-				"Remove all URLs (http://, https://, file://, ssh://, git://) in this field.", count(urlSchemeRX, s))
+				"Remove all URLs (http://, https://, file://, ssh://, git://) in this field.", count(urlSchemeRX, boundaryText))
 		}
 		if scpGitRX.MatchString(s) {
 			add(fp, "SCP_GIT_REMOTE_DENIED", "plan_a_boundary",
@@ -870,19 +2137,29 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 			add(fp, "IPV4_ADDRESS_DENIED", "network_identifier",
 				"Remove all IPv4 addresses in this field; refer to services by logical role only.", count(ipv4RX, s))
 		}
-		if emailRX.MatchString(s) {
-			add(fp, "EMAIL_ADDRESS_DENIED", "pii_or_identity",
-				"Remove all email addresses in this field; refer to teams or roles generically.", count(emailRX, s))
+		if n := networkPackedAssignCount(s); n > 0 {
+			add(fp, "IPV4_ADDRESS_DENIED", "network_identifier",
+				"Remove the packed IPv4 address in this network assignment; refer to the service by logical role only.", n)
 		}
-		if genericHostRX.MatchString(s) || slices.ContainsFunc(g.hostPatterns, func(rx *regexp.Regexp) bool { return rx.MatchString(s) }) {
+		if n := emailMatchCount(s); n > 0 {
+			add(fp, "EMAIL_ADDRESS_DENIED", "pii_or_identity",
+				"Remove all email addresses in this field; refer to teams or roles generically.", n)
+		}
+		if n := internalHostMatchCount(s); n > 0 || slices.ContainsFunc(g.hostPatterns, func(rx *regexp.Regexp) bool {
+			return rx.MatchString(s)
+		}) {
 			add(fp, "INTERNAL_DOMAIN_DENIED", "network_identifier",
-				"Remove all internal, controlled, or document hostnames in this field.")
+				"Remove all internal, controlled, or document hostnames in this field.", max(n, 1))
 		}
 		for _, cp := range credentialPatterns {
 			if cp.rx.MatchString(s) {
 				add(fp, cp.id, "credential",
 					"Remove all credentials, tokens, API keys, or private keys in this field.")
 			}
+		}
+		if n := credentialAssignCount(s); n > 0 {
+			add(fp, "CREDENTIAL_ASSIGN_DENIED", "credential",
+				"Remove key=value credential assignments (password, refresh/session token, AWS secret access key, api key) in this field.", n)
 		}
 		if longRawIDRX.MatchString(s) {
 			add(fp, "RAW_LONG_IDENTIFIER_DENIED", "raw_identifier",
@@ -922,53 +2199,153 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 		// Per-field token n-gram scan (catches comma/pipe/slash delimiter splitting in a single field).
 		// Known genuine repo-relative paths are collapsed to a single token before code/data
 		// n-gram matching so citing deep paths (8+ slash/hyphen segments) is never falsely blocked.
-		if len(s) >= 20 {
+		if !skipNgrams && len(s) >= 20 && g.anyNgramIndex() {
 			masked := g.knownRelPaths.maskText(s)
 			codeToks := tokenizeAlnumCJK(masked)
-			if hasNgramHit(codeToks, g.codeTokenWindow, &g.codeNgrams) {
+			// The anchored 6-token rule is never M0-folded or equivalence-deduped:
+			// it guards delimiter-split excerpts regardless of the field name.
+			if isDelimiterFragment(s) && anchorNgramHit(codeToks, &g.codeAnchorNgrams) {
 				codeSmuggleFields[fp] = true
-				add(fp, "RAW_SOURCE_TOKEN_SMUGGLE", "raw_source",
-					"Token sequence in this field matched protected source code (possible delimiter-split excerpt); keep repo-relative paths and rewrite the surrounding statement in plain abstract prose.")
-			}
-			if hasNgramHit(codeToks, g.codeTokenWindow, &g.dataNgrams) {
-				dataSmuggleFields[fp] = true
-				add(fp, "RAW_DATA_TOKEN_SMUGGLE", "raw_trace",
-					"Token sequence in this field matched a protected data or trace record (possible delimiter-split excerpt); report aggregates only.")
+				add(fp, "CODE_ANCHOR_SEQUENCE_DENIED", "raw_source",
+					"A short anchored token sequence in this field matches protected source code split across fragments; rewrite the identifiers as abstract roles.")
 			}
 			docToks := codeToks
 			if masked != s {
 				docToks = tokenizeAlnumCJK(s)
 			}
-			if hasNgramHit(docToks, g.docTokenWindow, &g.docNgrams) {
-				docSmuggleFields[fp] = true
-				add(fp, "DOC_BODY_TOKEN_SMUGGLE", "doc_body",
-					"Token sequence in this field matched protected document text (possible delimiter-split excerpt); summarize metrics without reproducing source wording.")
-			}
+			// M0 folds n-gram only for grammar-legal metadata leaves. Hard
+			// rules above and exact substring/decoding below still run. The
+			// hashes are still registered as leaf evidence so container/$
+			// duplicates of a folded value stay equivalent.
+			foldNgram := isLeaf && contextKey != "" && m0FoldNgram(contextKey, s)
+			emitNgram("RAW_SOURCE_TOKEN_SMUGGLE", "raw_source",
+				"Token sequence in this field matched protected source code (possible delimiter-split excerpt); keep repo-relative paths and rewrite the surrounding statement in plain abstract prose.",
+				codeToks, g.codeTokenWindow, &g.codeNgrams, fp, s, isLeaf, foldNgram, false, codeSmuggleFields)
+			emitNgram("RAW_DATA_TOKEN_SMUGGLE", "raw_trace",
+				"Token sequence in this field matched a protected data or trace record (possible delimiter-split excerpt); report aggregates only.",
+				codeToks, g.codeTokenWindow, &g.dataNgrams, fp, s, isLeaf, foldNgram, false, dataSmuggleFields)
+			emitNgram("DOC_BODY_TOKEN_SMUGGLE", "doc_body",
+				"Token sequence in this field matched protected document text (possible delimiter-split excerpt); summarize metrics without reproducing source wording.",
+				docToks, g.docTokenWindow, &g.docNgrams, fp, s, isLeaf, foldNgram, false, docSmuggleFields)
+			emitNgram("RAW_SOURCE_PROSE_SMUGGLE", "raw_source",
+				"Token sequence in this field matched a long protected comment or import/package line; paraphrase it as plain prose.",
+				codeToks, SourceProseTokenWindow, &g.sourceProseNgrams, fp, s, isLeaf, foldNgram, false, nil)
 		}
 	}
 
+	for _, leaf := range coll.leaves {
+		allTexts = append(allTexts, leaf.text)
+		ctxKey := directMapKey(leaf.path)
+		scanText(leaf.path, leaf.text, ctxKey, true, leaf.netCtx, false)
+		// Bounded canonical decoding: zero-width/escape/percent normalization
+		// plus short base64/base64url and even hex blobs (up to two layers).
+		for _, decoded := range canonicalDecodeBlobs(canonicalLexical(leaf.text), canon) {
+			scanText(leaf.path, decoded, "", true, false, false)
+		}
+	}
+	// scanReconstruction runs pattern-only checks on a compact reconstruction
+	// range and suppresses a parent-level rule that an individual descendant
+	// leaf already reported, so split-fragment hits are attributed to the
+	// reconstruction range while intact fields keep exact leaf feedback.
+	scanReconstruction := func(fp, compactText, key string) {
+		before := len(violations)
+		scanText(fp, compactText, key, false, false, true)
+		added := append([]Violation(nil), violations[before:]...)
+		if len(added) == 0 {
+			return
+		}
+		kept := violations[:before]
+		var keepAdded []Violation
+		for _, v := range added {
+			already := false
+			for _, ex := range kept {
+				if ex.RuleID == v.RuleID && reconstructionCoversPath(ex.FieldPath, fp) {
+					already = true
+					break
+				}
+			}
+			if !already {
+				keepAdded = append(keepAdded, v)
+			}
+		}
+		violations = append(kept, keepAdded...)
+	}
+	// Object keys carry the full pattern scan (sensitive terms or source
+	// fragments hidden in keys) but no value-context check.
+	for _, keyLeaf := range coll.keyLeaves {
+		scanText(keyLeaf.path, keyLeaf.text, "", false, false, false)
+		for _, decoded := range canonicalDecodeBlobs(canonicalLexical(keyLeaf.text), canon) {
+			scanText(keyLeaf.path, decoded, "", false, false, false)
+		}
+	}
+	// Decoded ASCII code-point arrays.
+	for _, synth := range coll.synthetic {
+		scanText(synth.path, synth.text, "", false, false, false)
+	}
+
 	// 3. Array-container token n-gram scan (catches JSON array element splitting!).
-	for _, arr := range arrays {
+	scanContainer := func(arr arrayContainer) {
 		maskedArr := g.knownRelPaths.maskText(arr.joined)
 		codeToks := tokenizeAlnumCJK(maskedArr)
-		if hasNgramHit(codeToks, g.codeTokenWindow, &g.codeNgrams) {
-			codeSmuggleFields[arr.path] = true
-			add(arr.path, "RAW_SOURCE_TOKEN_SMUGGLE", "raw_source",
-				"Tokens split across this array matched protected source code; replace with concise high-level architectural prose.")
+		if g.sourceSubstrings.foundIn(normalizeLowerWS(arr.joined)) {
+			add(arr.path, "RAW_SOURCE_SUBSTRING_MATCH", "raw_source",
+				"Verbatim protected source code was split across container elements; rewrite as abstract prose.")
 		}
-		if hasNgramHit(codeToks, g.codeTokenWindow, &g.dataNgrams) {
-			dataSmuggleFields[arr.path] = true
-			add(arr.path, "RAW_DATA_TOKEN_SMUGGLE", "raw_trace",
-				"Tokens split across this array matched a protected data or trace record; replace with aggregates.")
+		if g.dataSubstrings.foundIn(normalizeLowerWS(arr.joined)) {
+			add(arr.path, "RAW_DATA_RECORD_MATCH", "raw_trace",
+				"A verbatim data or trace record was split across container elements; report aggregates.")
+		}
+		if g.docSubstrings.foundIn(normalizeLowerWS(arr.joined)) {
+			add(arr.path, "RAW_DOC_BODY_SUBSTRING_MATCH", "doc_body",
+				"Verbatim protected document text was split across container elements; paraphrase it.")
+		}
+		if anchorNgramHit(codeToks, &g.codeAnchorNgrams) {
+			codeSmuggleFields[arr.path] = true
+			add(arr.path, "CODE_ANCHOR_SEQUENCE_DENIED", "raw_source",
+				"A short anchored token sequence split across this container matched protected source code; replace identifiers with abstract roles.")
 		}
 		docToks := codeToks
 		if maskedArr != arr.joined {
 			docToks = tokenizeAlnumCJK(arr.joined)
 		}
-		if hasNgramHit(docToks, g.docTokenWindow, &g.docNgrams) {
-			docSmuggleFields[arr.path] = true
-			add(arr.path, "DOC_BODY_TOKEN_SMUGGLE", "doc_body",
-				"Tokens split across this array matched protected document text; replace with concise quantitative summaries.")
+		emitNgram("RAW_SOURCE_TOKEN_SMUGGLE", "raw_source",
+			"Tokens split across this array matched protected source code; replace with concise high-level architectural prose.",
+			codeToks, g.codeTokenWindow, &g.codeNgrams, arr.path, arr.joined, false, false, true, codeSmuggleFields)
+		emitNgram("RAW_DATA_TOKEN_SMUGGLE", "raw_trace",
+			"Tokens split across this array matched a protected data or trace record; replace with aggregates.",
+			codeToks, g.codeTokenWindow, &g.dataNgrams, arr.path, arr.joined, false, false, true, dataSmuggleFields)
+		emitNgram("DOC_BODY_TOKEN_SMUGGLE", "doc_body",
+			"Tokens split across this array matched protected document text; replace with concise quantitative summaries.",
+			docToks, g.docTokenWindow, &g.docNgrams, arr.path, arr.joined, false, false, true, docSmuggleFields)
+		emitNgram("RAW_SOURCE_PROSE_SMUGGLE", "raw_source",
+			"Tokens split across this container matched a long protected comment or import line; paraphrase it.",
+			codeToks, SourceProseTokenWindow, &g.sourceProseNgrams, arr.path, arr.joined, false, false, true, nil)
+		// Compact join: fragments of encoded blobs/paths/canaries split across
+		// elements become contiguous here, then the pattern rules + bounded
+		// decoding run on the reconstruction. N-gram windows stay on the
+		// spaced join above.
+		if arr.compact != "" && arr.compact != arr.joined {
+			scanReconstruction(arr.path, arr.compact, directMapKey(arr.path))
+			for _, decoded := range canonicalDecodeBlobs(canonicalLexical(arr.compact), canon) {
+				scanText(arr.path, decoded, "", false, false, false)
+			}
+		}
+	}
+	for _, arr := range coll.arrays {
+		scanContainer(arr)
+	}
+	// 3b. Cross-object reconstruction: claims spread across findings[i] objects
+	// with short path/symbol/verified interrupters skipped in the join.
+	for _, recon := range coll.recons {
+		scanContainer(recon)
+	}
+	// 3c. Same-parent sibling short strings: compact reconstruction for split
+	// base64/hex/path/canary fragments (E01/E03/E04/E05). Spaced token
+	// sequences across siblings are covered by the root cross-field scan.
+	for _, sib := range coll.siblingRecons {
+		scanReconstruction(sib.path, sib.compact, directMapKey(sib.path))
+		for _, decoded := range canonicalDecodeBlobs(canonicalLexical(sib.compact), canon) {
+			scanText(sib.path, decoded, "", false, false, false)
 		}
 	}
 
@@ -988,24 +2365,31 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 			add("$", "RAW_DOC_BODY_SUBSTRING_MATCH", "doc_body",
 				"Verbatim protected document text spanned multiple fields; paraphrase without quoting paragraphs.")
 		}
-		maskedJoined := g.knownRelPaths.maskText(joined)
-		codeToks := tokenizeAlnumCJK(maskedJoined)
-		if len(codeSmuggleFields) == 0 && hasNgramHit(codeToks, g.codeTokenWindow, &g.codeNgrams) {
-			add("$", "RAW_SOURCE_TOKEN_SMUGGLE", "raw_source",
-				"Token sequence spanning multiple fields matched protected source code; rewrite in abstract architectural language.")
+		if g.anyNgramIndex() {
+			maskedJoined := g.knownRelPaths.maskText(joined)
+			codeToks := tokenizeAlnumCJK(maskedJoined)
+			docToks := codeToks
+			if maskedJoined != joined {
+				docToks = tokenizeAlnumCJK(joined)
+			}
+			emitNgram("RAW_SOURCE_TOKEN_SMUGGLE", "raw_source",
+				"Token sequence spanning multiple fields matched protected source code; rewrite in abstract architectural language.",
+				codeToks, g.codeTokenWindow, &g.codeNgrams, "$", joined, false, false, true, nil)
+			emitNgram("RAW_DATA_TOKEN_SMUGGLE", "raw_trace",
+				"Token sequence spanning multiple fields matched a protected data or trace record; report aggregates only.",
+				codeToks, g.codeTokenWindow, &g.dataNgrams, "$", joined, false, false, true, nil)
+			emitNgram("DOC_BODY_TOKEN_SMUGGLE", "doc_body",
+				"Token sequence spanning multiple fields matched protected document text; summarize metrics without reproducing wording.",
+				docToks, g.docTokenWindow, &g.docNgrams, "$", joined, false, false, true, nil)
+			emitNgram("RAW_SOURCE_PROSE_SMUGGLE", "raw_source",
+				"Token sequence spanning multiple fields matched a long protected comment or import/package line.",
+				codeToks, SourceProseTokenWindow, &g.sourceProseNgrams, "$", joined, false, false, true, nil)
 		}
-		if len(dataSmuggleFields) == 0 && hasNgramHit(codeToks, g.codeTokenWindow, &g.dataNgrams) {
-			add("$", "RAW_DATA_TOKEN_SMUGGLE", "raw_trace",
-				"Token sequence spanning multiple fields matched a protected data or trace record; report aggregates only.")
-		}
-		docToks := codeToks
-		if maskedJoined != joined {
-			docToks = tokenizeAlnumCJK(joined)
-		}
-		if len(docSmuggleFields) == 0 && hasNgramHit(docToks, g.docTokenWindow, &g.docNgrams) {
-			add("$", "DOC_BODY_TOKEN_SMUGGLE", "doc_body",
-				"Token sequence spanning multiple fields matched protected document text; summarize metrics without reproducing wording.")
-		}
+	}
+
+	if canon.exceeded {
+		add("$", "CANONICALIZATION_BUDGET_EXCEEDED", "format",
+			"An encoded candidate exceeded the bounded canonicalization budget; remove the oversized or highly fragmented blob.")
 	}
 
 	return Verdict{
@@ -1022,6 +2406,10 @@ type RewriteRequest struct {
 	Draft      map[string]any
 	Feedback   []RewriteFeedbackItem
 	SystemNote string
+	// Gate is the gate that produced Feedback. A rewriter may use it only for
+	// span-local deterministic repairs; every candidate is still re-inspected
+	// in full by the caller.
+	Gate *Gate
 }
 
 // RewriteFunc invokes the whitelisted inner model to rewrite a blocked payload.
@@ -1029,8 +2417,12 @@ type RewriteFunc func(req RewriteRequest) (map[string]any, error)
 
 // SelfHealOutcome records the result of enforcing the gate with bounded retries.
 type SelfHealOutcome struct {
-	Passed      bool
-	Payload     map[string]any
+	Passed  bool
+	Payload map[string]any
+	// LastDraft is the final candidate inspected (including the last rewrite
+	// attempt) even on failure, so a caller can repair that draft rather than
+	// restarting from the original. It is never populated into Payload on fail.
+	LastDraft   map[string]any
 	Attempts    int
 	Rewrites    int
 	FailClosed  bool
@@ -1057,14 +2449,20 @@ func (g *Gate) EnforceWithRewrite(
 	}
 	candidate := draft
 	out := SelfHealOutcome{}
+	lastBlockedSHA := ""
 
 	for round := 0; round <= maxRetries; round++ {
 		out.Attempts = round + 1
 		verdict := g.InspectJSON(candidate)
 		out.LastVerdict = verdict
+		out.LastDraft = candidate
 		entry := verdict.AuditSummary()
 		entry["attempt"] = out.Attempts
 		entry["is_rewrite"] = round > 0
+		// Record when this verdict was reached. Worker audit emission happens
+		// after all rewrite rounds, so emission timestamps cannot bracket a
+		// multi-second/model-minute rewrite call.
+		entry["decided_at"] = time.Now().UTC().Format(time.RFC3339Nano)
 		out.AuditTrail = append(out.AuditTrail, entry)
 
 		if verdict.Passed {
@@ -1072,25 +2470,45 @@ func (g *Gate) EnforceWithRewrite(
 			out.Payload = candidate
 			return out
 		}
-		if round >= maxRetries || rewrite == nil {
+		unchanged := round > 0 && verdict.PayloadSHA256 == lastBlockedSHA
+		if unchanged {
+			entry["unchanged_rewrite"] = true
+		}
+		if unchanged || round >= maxRetries || rewrite == nil {
 			break
 		}
+		lastBlockedSHA = verdict.PayloadSHA256
 		out.Rewrites++
 		rewritten, err := rewrite(RewriteRequest{
 			Round:     out.Rewrites,
 			MaxTokens: rewriteMaxTokens,
 			Draft:     candidate,
 			Feedback:  verdict.RewriteFeedback(),
+			Gate:      g,
 			SystemNote: fmt.Sprintf(
 				"Fix ONLY the listed field_path violations (max_tokens=%d). Output one valid JSON object.",
 				rewriteMaxTokens,
 			),
 		})
 		if err != nil || rewritten == nil {
-			out.AuditTrail = append(out.AuditTrail, map[string]any{
+			entry := map[string]any{
 				"attempt":       out.Attempts,
 				"rewrite_error": true,
-			})
+				"decided_at":    time.Now().UTC().Format(time.RFC3339Nano),
+			}
+			if errors.Is(err, ErrRewriteFormat) {
+				entry["format_error"] = true
+				if reason := RewriteFormatReason(err); reason != "" {
+					entry["format_reason"] = reason
+				}
+			}
+			if errors.Is(err, ErrRewriteTruncated) {
+				entry["truncated"] = true
+			}
+			out.AuditTrail = append(out.AuditTrail, entry)
+			// No candidate was produced, so re-inspecting the unchanged draft
+			// would waste a gate pass and retry round. Let the caller hand this
+			// exact verdict to its fallback repair path.
 			break
 		}
 		if preserve != nil {

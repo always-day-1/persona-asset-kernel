@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -27,6 +28,28 @@ func TestHTTPFormatFeedbackLimited(t *testing.T) {
 	// single repair was too few to recover the malformed bodies seen in use.
 	if err == nil || calls.Load() != 3 || resp.FailedAttempts != 3 || resp.Content != "" {
 		t.Fatalf("%+v %v", resp, err)
+	}
+}
+
+func TestOutputTokenCapSkipsSameBudgetFormatRepair(t *testing.T) {
+	var calls, feedbackCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+		calls.Add(1)
+		writer.Write([]byte(`{"choices":[{"message":{"content":"{\"broken\":"},"finish_reason":"length"}]}`))
+	}))
+	defer server.Close()
+	router := NewRouter(config.InnerLLMConfig{DefaultPool: "worker", Pools: map[string]config.LLMPoolConfig{
+		"worker": {Kind: "openai_compatible", Model: "test", Endpoint: server.URL},
+	}})
+	resp, err := router.Complete(context.Background(), CompletionRequest{
+		FormatFeedback: func(string) string { feedbackCalls.Add(1); return "invalid JSON" },
+	})
+	if !errors.Is(err, ErrOutputTruncated) {
+		t.Fatalf("want ErrOutputTruncated, got %v", err)
+	}
+	if calls.Load() != 1 || feedbackCalls.Load() != 0 || resp.Attempts != 1 {
+		t.Fatalf("truncation must not replay format repair: calls=%d feedback=%d attempts=%d",
+			calls.Load(), feedbackCalls.Load(), resp.Attempts)
 	}
 }
 

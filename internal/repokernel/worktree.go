@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -26,8 +27,11 @@ const (
 )
 
 var (
-	errBaseChanged = errors.New("REPO_BASE_CHANGED")
-	errUncertain   = errors.New("REPO_STATE_UNCERTAIN")
+	errBaseChanged      = errors.New("REPO_BASE_CHANGED")
+	errUncertain        = errors.New("REPO_STATE_UNCERTAIN")
+	errHeadChanged      = errors.New("REPO_HEAD_CHANGED")
+	errBranchSwitched   = errors.New("REPO_BRANCH_SWITCHED")
+	errPreexistingDirty = errors.New("REPO_PREEXISTING_DIRTY")
 )
 
 type fileState struct {
@@ -48,6 +52,11 @@ type wtSnapshot struct {
 	// links records tracked symbolic links by target. They are never
 	// followed or edited; a link inside a packet scope is refused.
 	links map[string]string
+	// headSHA and headRef pin the git identity the snapshot was taken at.
+	// headRef is the symbolic ref (empty for a detached HEAD); comparing both
+	// rejects branch switches even when two branches point at the same commit.
+	headSHA string
+	headRef string
 }
 
 // Root returns the canonical repository root captured by this snapshot.
@@ -89,7 +98,7 @@ func (k *Kernel) snapshotPaths(ctx context.Context, root string, targets []strin
 		requested[rel] = true
 		args = append(args, rel)
 	}
-	out, err := k.gitCommand(ctx, root, args...).Output()
+	out, err := k.gitOutputCapped(ctx, root, maxGitNameOutput, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -129,30 +138,92 @@ func (k *Kernel) snapshotPaths(ctx context.Context, root string, targets []strin
 		remaining -= int64(len(state.data))
 		snap.files[rel] = state
 	}
+	if sha, ref, headErr := k.headState(ctx, root); headErr == nil {
+		snap.headSHA, snap.headRef = sha, ref
+	}
 	return snap, nil
 }
 
-func (snap *wtSnapshot) edit() *wtSnapshot {
-	return &wtSnapshot{kernel: snap.kernel, root: snap.root, info: snap.info, files: maps.Clone(snap.files), links: maps.Clone(snap.links)}
-}
-
-func (snap *wtSnapshot) matches(ctx context.Context) bool {
-	current, err := snap.kernel.takeSnapshot(ctx, snap.root)
-	return err == nil && os.SameFile(snap.info, current.info) && maps.EqualFunc(snap.files, current.files, fileState.equal) &&
-		maps.Equal(snap.links, current.links)
-}
-
-// linkInScope reports whether a tracked link lies in, or contains, an allowed
-// path. Such a packet is refused: its edits could not be published safely.
-func (snap *wtSnapshot) linkInScope(allowed []string) bool {
-	for link := range snap.links {
-		for _, a := range allowed {
-			if pathAllowed(link, []string{a}) || pathAllowed(a, []string{link}) {
-				return true
-			}
+// headState returns the current HEAD commit and the symbolic ref name
+// (empty when detached or on an unborn branch).
+func (k *Kernel) headState(ctx context.Context, root string) (string, string, error) {
+	shaOut, err := k.gitCommand(ctx, root, "rev-parse", "--verify", "HEAD").Output()
+	sha := ""
+	if err == nil {
+		sha = strings.TrimSpace(string(shaOut))
+	} else {
+		// Unborn branch (no commits yet): HEAD exists as a symbolic ref only.
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			return "", "", err
 		}
 	}
-	return false
+	refOut, _ := k.gitCommand(ctx, root, "symbolic-ref", "--quiet", "HEAD").Output()
+	return sha, strings.TrimSpace(string(refOut)), nil
+}
+
+func (snap *wtSnapshot) edit() *wtSnapshot {
+	return &wtSnapshot{
+		kernel: snap.kernel, root: snap.root, info: snap.info,
+		files: maps.Clone(snap.files), links: maps.Clone(snap.links),
+		headSHA: snap.headSHA, headRef: snap.headRef,
+	}
+}
+
+// verifyHead rejects any HEAD commit or branch identity drift since the
+// snapshot was taken. A missing head identity (manually constructed snapshot
+// in unit tests) skips the check rather than failing closed on absent metadata.
+func (snap *wtSnapshot) verifyHead(ctx context.Context) error {
+	if snap == nil || snap.kernel == nil || (snap.headSHA == "" && snap.headRef == "") {
+		return nil
+	}
+	sha, ref, err := snap.kernel.headState(ctx, snap.root)
+	if err != nil {
+		return err
+	}
+	if ref != snap.headRef {
+		return errBranchSwitched
+	}
+	if sha != snap.headSHA {
+		return errHeadChanged
+	}
+	return nil
+}
+
+// verifyPathCAS is the narrow compare-and-swap gate: HEAD identity must be
+// unchanged and every path the change set actually touches must still hold
+// exactly the snapshot's before-state. Unrelated dirty files are never scanned,
+// so disjoint concurrent tasks can publish. Any inability to inspect a target
+// (symlink ancestor, non-regular object, traversal) fails closed.
+func (view repoSnapshotView) verifyPathCAS(ctx context.Context, changes []fileChange) error {
+	if err := view.before.verifyHead(ctx); err != nil {
+		return WrapHarvestError("path_cas_head", "", err)
+	}
+	for _, change := range changes {
+		current, err := readState(view.before.root, change.Path)
+		if err != nil {
+			return WrapHarvestError("path_cas_read", change.Path, errScope)
+		}
+		if !current.equal(view.before.files[change.Path]) {
+			return WrapHarvestError("path_cas_compare", change.Path, errBaseChanged)
+		}
+	}
+	return nil
+}
+
+// verifyPublishedPaths re-reads every touched path after the write phase and
+// confirms it now matches the intended after-state.
+func (view repoSnapshotView) verifyPublishedPaths(changes []fileChange) error {
+	for _, change := range changes {
+		current, err := readState(view.before.root, change.Path)
+		if err != nil {
+			return WrapHarvestError("publish_verify_read", change.Path, err)
+		}
+		if !current.equal(view.after.files[change.Path]) {
+			return WrapHarvestError("publish_verify_compare", change.Path, errBaseChanged)
+		}
+	}
+	return nil
 }
 
 // inTreeLink reports whether a relative link target stays inside the tree.
@@ -177,9 +248,6 @@ func (view repoSnapshotView) Units() []string {
 	sort.Strings(units)
 	return units
 }
-
-func (view repoSnapshotView) Before(unit string) string { return string(view.before.files[unit].data) }
-func (view repoSnapshotView) After(unit string) string  { return string(view.after.files[unit].data) }
 
 func (view repoSnapshotView) changes() []fileChange {
 	var changes []fileChange
@@ -330,8 +398,11 @@ func restorePaths(before, after *wtSnapshot, paths []string, created []createdDi
 }
 
 func (view repoSnapshotView) publish(ctx context.Context, changes []fileChange, seal func() error) error {
-	if !view.before.matches(ctx) {
-		return errBaseChanged
+	// Path-scoped CAS before the first mutation: HEAD identity plus the exact
+	// before-state of touched paths and their pinned parents. Unrelated dirty
+	// files are intentionally not compared.
+	if err := view.verifyPathCAS(ctx, changes); err != nil {
+		return err
 	}
 	var written []string
 	var created []createdDir
@@ -347,12 +418,17 @@ func (view repoSnapshotView) publish(ctx context.Context, changes []fileChange, 
 			return rollback(err)
 		}
 		if err := replaceObject(view.before, rel, view.before.files[rel], view.after.files[rel], &created); err != nil {
-			return rollback(err)
+			return rollback(WrapHarvestError("publish_write", rel, err))
 		}
 		written = append(written, rel)
 	}
-	if !view.after.matches(ctx) {
-		return rollback(errBaseChanged)
+	// Post-write verification is limited to the touched paths plus HEAD; a
+	// concurrent unrelated edit must not undo an otherwise valid publish.
+	if err := view.verifyPublishedPaths(changes); err != nil {
+		return rollback(err)
+	}
+	if err := view.before.verifyHead(ctx); err != nil {
+		return rollback(WrapHarvestError("publish_head", "", err))
 	}
 	if err := seal(); err != nil {
 		return rollback(err)

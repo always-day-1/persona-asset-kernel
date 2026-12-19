@@ -40,6 +40,14 @@ type SectionCommitStatus struct {
 	CharCount int    `json:"char_count"`
 }
 
+// DocLintWarning is a non-blocking doc-craft advisory. It carries only a code,
+// the registered section id and a generic message: never body text.
+type DocLintWarning struct {
+	Code      string `json:"code"`
+	SectionID string `json:"section_id,omitempty"`
+	Message   string `json:"message"`
+}
+
 // WorkspaceCommitResult summarizes a revision-checked, readback-verified
 // commit into the configured DocProvider (e.g. LocalSandboxDocStore).
 type WorkspaceCommitResult struct {
@@ -58,6 +66,18 @@ type WorkspaceCommitResult struct {
 	WriteUnknown      bool   `json:"write_unknown,omitempty"`
 	FailureStage      string `json:"failure_stage,omitempty"`
 	RevisionRefreshes int    `json:"revision_refreshes,omitempty"`
+	// CommitCode mirrors a reconciliation receipt as DOC_PARTIAL_COMMIT (some
+	// sections acknowledged) or DOC_WRITE_UNCERTAIN (a write may have landed).
+	CommitCode string `json:"commit_code,omitempty"`
+	// Warnings are non-blocking doc-craft/lint advisories scoped to changed
+	// sections.
+	Warnings []DocLintWarning `json:"warnings,omitempty"`
+	// CraftEnforced reports whether aesthetic lint was a hard gate for this run.
+	CraftEnforced bool `json:"craft_enforced"`
+	// ProviderReadCalls counts provider section reads issued for this commit.
+	ProviderReadCalls int64 `json:"provider_read_calls,omitempty"`
+	// OperationID is the idempotency key of the last patch attempt.
+	OperationID string `json:"operation_id,omitempty"`
 }
 
 func sha256Hex(s string) string {
@@ -69,6 +89,37 @@ func sha256Hex(s string) string {
 // configured DocProvider so an isolated L2 doc worker can inspect protected
 // sections read-only and edit non-protected sections safely.
 func (k *Kernel) ExportWorkspace(ctx context.Context, docID string) (WorkspaceSnapshot, error) {
+	return k.exportWorkspace(ctx, docID, k.readConcurrency())
+}
+
+// readPinned returns section bodies at revision in ids order: one optional
+// doc_read_snapshot batch call, otherwise at most concurrency pinned reads.
+func (k *Kernel) readPinned(ctx context.Context, docID, revision string, ids []string, concurrency int) ([]string, error) {
+	if all, err := k.snapshotAll(ctx, docID, revision); err == nil && all != nil {
+		bodies := make([]string, len(ids))
+		complete := true
+		for i, id := range ids {
+			snap, ok := all[id]
+			if !ok {
+				complete = false
+				break
+			}
+			bodies[i] = snap.Content
+		}
+		if complete {
+			k.addProviderRead(1)
+			return bodies, nil
+		}
+	}
+	return readOrdered(ctx, ids, concurrency, nil, func(ctx context.Context, id string) (string, error) {
+		snap, err := k.snapshot(ctx, docID, id, revision)
+		return snap.Content, err
+	})
+}
+
+// exportWorkspace brackets the section reads with two revision checks.
+// Post-commit verification passes concurrency 1 so reads stay ordered.
+func (k *Kernel) exportWorkspace(ctx context.Context, docID string, concurrency int) (WorkspaceSnapshot, error) {
 	if strings.TrimSpace(docID) == "" {
 		return WorkspaceSnapshot{}, errors.New("doc_id is required")
 	}
@@ -86,18 +137,22 @@ func (k *Kernel) ExportWorkspace(ctx context.Context, docID string) (WorkspaceSn
 	if err != nil {
 		return WorkspaceSnapshot{}, fmt.Errorf("DOC_OUTLINE_FAILED: %w", err)
 	}
-	sections := make([]WorkspaceSection, 0, len(outline))
+	ids := make([]string, 0, len(outline))
 	seen := make(map[string]bool, len(outline))
 	for _, node := range outline {
 		if node.SectionID == "" || seen[node.SectionID] {
 			return WorkspaceSnapshot{}, errIdentity
 		}
 		seen[node.SectionID] = true
-		snap, readErr := k.snapshot(ctx, docID, node.SectionID, meta.Revision)
-		content := snap.Content
-		if readErr != nil {
-			return WorkspaceSnapshot{}, fmt.Errorf("DOC_SECTION_READ_FAILED: %w", readErr)
-		}
+		ids = append(ids, node.SectionID)
+	}
+	bodies, err := k.readPinned(ctx, docID, meta.Revision, ids, concurrency)
+	if err != nil {
+		return WorkspaceSnapshot{}, fmt.Errorf("DOC_SECTION_READ_FAILED: %w", err)
+	}
+	sections := make([]WorkspaceSection, 0, len(outline))
+	for i, node := range outline {
+		content := bodies[i]
 		sections = append(sections, WorkspaceSection{
 			SectionID: node.SectionID,
 			Heading:   node.Heading,
@@ -173,6 +228,11 @@ func validateUpdates(before WorkspaceSnapshot, updates map[string]string) (map[s
 	return sectionByID, changed, nil
 }
 
+// craftEnforced reports whether aesthetic lint is a hard gate for this kernel.
+func (k *Kernel) craftEnforced() bool {
+	return k.cfg != nil && k.cfg.Sidecar.DocCraftEnforce
+}
+
 // PreviewWorkspaceUpdates runs the doc_gate checks of CommitWorkspaceUpdates
 // on before with updates applied, entirely in memory. Nothing is written, so
 // a caller can refuse a write that would fail the gate or the outbound
@@ -193,8 +253,15 @@ func (k *Kernel) PreviewWorkspaceUpdates(ctx context.Context, before WorkspaceSn
 	if err != nil {
 		return WorkspaceCommitResult{}, err
 	}
-	res := gateResult(nodes, summary, changed, true, false, before.Revision, minCards)
-	res.Passed = len(changed) > 0 && res.CraftPassed && res.CardCount >= minCards
+	stagedBodies := make(map[string]string, len(changed))
+	for _, sid := range changed {
+		stagedBodies[sid] = updates[sid]
+	}
+	enforce := k.craftEnforced()
+	res := gateResult(nodes, summary, changed, true, false, before.Revision, minCards, enforce, craftWarningsForChanges(changed, stagedBodies, minCards))
+	// No readback yet: the preview verdict is the in-memory precondition plus
+	// the craft gate when doc_craft_enforce is set. Readback is judged on commit.
+	res.Passed = len(changed) > 0 && (!enforce || res.CraftPassed && res.CardCount >= minCards)
 	return res, nil
 }
 
@@ -217,10 +284,6 @@ func (d stagedDoc) Meta(_ context.Context, docID string) (DocMeta, error) {
 	return DocMeta{DocID: docID, Title: d.snap.Title, Revision: d.snap.Revision}, nil
 }
 
-func (d stagedDoc) Move(context.Context, string, string) (MoveResult, error) {
-	return MoveResult{}, errors.New("DOC_PREVIEW_READ_ONLY")
-}
-
 func (d stagedDoc) Patch(context.Context, PatchRequest) (PatchResult, error) {
 	return PatchResult{}, errors.New("DOC_PREVIEW_READ_ONLY")
 }
@@ -235,7 +298,9 @@ func (d stagedDoc) ReadSection(_ context.Context, _ string, sectionID string) (s
 }
 
 // gateResult assembles the doc_gate verdict shared by preview and commit.
-func gateResult(nodes []SkeletonNode, summary *DocSummary, changed []string, protectedIntact, readbackOK bool, revision string, minCards int) WorkspaceCommitResult {
+// Integrity (a changed target, protected sections intact, readback OK) always
+// gates Passed; craft and cards gate only when enforce is set.
+func gateResult(nodes []SkeletonNode, summary *DocSummary, changed []string, protectedIntact, readbackOK bool, revision string, minCards int, enforce bool, warnings []DocLintWarning) WorkspaceCommitResult {
 	changedSet := make(map[string]bool, len(changed))
 	for _, sid := range changed {
 		changedSet[sid] = true
@@ -259,8 +324,12 @@ func gateResult(nodes []SkeletonNode, summary *DocSummary, changed []string, pro
 	if summary != nil {
 		cardCount = summary.TotalCards
 	}
+	if warnings == nil {
+		warnings = []DocLintWarning{}
+	}
+	integrity := len(changed) > 0 && protectedIntact && readbackOK
 	return WorkspaceCommitResult{
-		Passed:          len(changed) > 0 && protectedIntact && readbackOK && craftPassed && cardCount >= minCards,
+		Passed:          integrity && (!enforce || craftPassed && cardCount >= minCards),
 		Revision:        revision,
 		ChangedSections: changed,
 		ProtectedIntact: protectedIntact,
@@ -269,6 +338,8 @@ func gateResult(nodes []SkeletonNode, summary *DocSummary, changed []string, pro
 		CardCount:       cardCount,
 		Summary:         summary,
 		Sections:        statuses,
+		Warnings:        warnings,
+		CraftEnforced:   enforce,
 	}
 }
 
@@ -345,6 +416,22 @@ func (k *Kernel) CommitWorkspaceUpdates(
 	if err != nil {
 		return WorkspaceCommitResult{}, err
 	}
+	enforce := k.craftEnforced()
+	if len(targets) == 0 {
+		return WorkspaceCommitResult{CommitCode: CodeNoChangedSections, Revision: before.Revision,
+			ChangedSections: []string{}, Warnings: []DocLintWarning{}, CraftEnforced: enforce}, nil
+	}
+	unlock, lockErr := k.lockDocCommit(ctx, docID)
+	if lockErr != nil {
+		return WorkspaceCommitResult{}, commitContextError(lockErr, "doc_commit", "commit_lock")
+	}
+	defer unlock()
+	// Never interleave with an in-flight single-section patch on this document.
+	if _, busy := k.inFlight.LoadOrStore(docID, struct{}{}); busy {
+		return WorkspaceCommitResult{}, &DocCommitError{Code: CodeWriteBusy, Phase: "doc_commit", Action: "commit_lock", Revision: before.Revision}
+	}
+	defer k.inFlight.Delete(docID)
+	readBaseline := k.ProviderReadCalls()
 	// expected holds the content each relevant section must have before the
 	// next write: protected sections and targets start at the snapshot.
 	expected := make(map[string]string)
@@ -364,16 +451,45 @@ func (k *Kernel) CommitWorkspaceUpdates(
 	refreshes := 0
 	// Record acknowledged writes before readback. A transport error can
 	// hide a successful write even on the first request.
-	progress := WorkspaceCommitResult{}
+	progress := WorkspaceCommitResult{CraftEnforced: enforce}
+	opID := ""
 	fail := func(stage string, unknown bool, cause error) (WorkspaceCommitResult, error) {
+		abortCode, abortReason, aborted := classifyAbort(ctx.Err())
 		if !unknown && len(progress.ChangedSections) == 0 {
-			return WorkspaceCommitResult{FailureStage: stage, RevisionRefreshes: refreshes}, cause
+			zero := WorkspaceCommitResult{FailureStage: stage, RevisionRefreshes: refreshes, CraftEnforced: enforce,
+				ProviderReadCalls: k.ProviderReadCalls() - readBaseline}
+			if aborted {
+				return zero, commitContextError(ctx.Err(), "doc_commit", "doc_patch")
+			}
+			if stage == "conflict" && errors.Is(cause, errBaseChanged) {
+				// Nothing was written: hand L1 the moved revision and sections.
+				current, conflicts := k.currentConflicts(ctx, docID, revision, expected)
+				return zero, &DocCommitError{Code: CodeBaseChanged, Phase: "doc_commit", Action: "doc_refresh",
+					CurrentRevision: current, ConflictSections: conflicts, ChangedSections: []string{}, Revision: revision, Cause: cause}
+			}
+			return zero, cause
 		}
 		progress.ReconcileRequired = true
 		progress.FailureStage = stage
 		progress.WriteUnknown = unknown
 		progress.RevisionRefreshes = refreshes
-		return progress, errors.New("DOC_RECONCILIATION_REQUIRED")
+		progress.OperationID = opID
+		progress.ProviderReadCalls = k.ProviderReadCalls() - readBaseline
+		progress.CommitCode = CodePartialCommit
+		if unknown {
+			progress.CommitCode = CodeWriteUncertain
+		}
+		dce := &DocCommitError{Code: progress.CommitCode, Phase: "doc_commit", Action: "doc_" + stage,
+			WriteStarted: true, Partial: len(progress.ChangedSections) > 0, Uncertain: unknown,
+			ChangedSections: sortedUniqueSections(progress.ChangedSections), Revision: progress.Revision,
+			CurrentRevision: revision, OperationID: opID, Cause: cause}
+		if aborted {
+			dce.Code, dce.Reason, dce.Uncertain, dce.Cause = abortCode, abortReason, true, ctx.Err()
+		}
+		if dce.Cause == nil {
+			dce.Cause = errors.New("DOC_RECONCILIATION_REQUIRED")
+		}
+		return progress, dce
 	}
 	for _, sid := range targets {
 		newContent := updates[sid]
@@ -399,8 +515,12 @@ func (k *Kernel) CommitWorkspaceUpdates(
 			if conflict {
 				return fail("conflict", false, errBaseChanged)
 			}
+			if ctx.Err() != nil {
+				return fail("patch", false, ctx.Err())
+			}
 			// Bind the key to the exact request, including its optimistic lock.
-			opID := "sidecar_" + sha256Hex(fmt.Sprintf("%q", []string{docID, sid, revision, "replace", newContent}))
+			// The <32hex>-<seq> shape is the kernel operation-id format L1 receipts accept.
+			opID = sha256Hex(fmt.Sprintf("%q", []string{docID, sid, revision, "replace", newContent}))[:32] + "-1"
 			patch, patchErr := k.provider.Patch(ctx, PatchRequest{
 				DocID: docID, SectionID: sid, ExpectedRevision: revision, OperationID: opID, Mode: "replace", Content: newContent,
 			})
@@ -440,7 +560,7 @@ func (k *Kernel) CommitWorkspaceUpdates(
 
 	// Compare all targets again, including earlier writes. Compute quality
 	// from these same bytes, with revision checks bracketing provider reads.
-	after, err := k.ExportWorkspace(ctx, docID)
+	after, err := k.exportWorkspace(ctx, docID, 1)
 	if err != nil || after.Revision != revision {
 		return fail("snapshot", false, errBaseChanged)
 	}
@@ -467,11 +587,83 @@ func (k *Kernel) CommitWorkspaceUpdates(
 	if err != nil || checkRevision(end, docID, revision) != nil {
 		return fail("snapshot", false, errBaseChanged)
 	}
-	res := gateResult(nodes, summary, progress.ChangedSections, true, true, revision, minCards)
+	changedBodies := make(map[string]string, len(progress.ChangedSections))
+	for _, sid := range progress.ChangedSections {
+		changedBodies[sid] = updates[sid]
+	}
+	warnings := craftWarningsForChanges(progress.ChangedSections, changedBodies, minCards)
+	res := gateResult(nodes, summary, progress.ChangedSections, true, true, revision, minCards, enforce, warnings)
 	res.RevisionRefreshes = refreshes
+	res.ProviderReadCalls = k.ProviderReadCalls() - readBaseline
 	if !res.Passed && len(res.ChangedSections) > 0 {
 		res.ReconcileRequired = true
 		res.FailureStage = "quality"
 	}
 	return res, nil
+}
+
+// lockDocCommit serializes all workspace commits for one document within this
+// process. Cross-process exclusion is the provider's conditional write. The
+// wait is cancellable: a cancelled or timed-out caller stops before any
+// provider call. The stored value is a capacity-1 channel used as a semaphore.
+func (k *Kernel) lockDocCommit(ctx context.Context, docID string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	actual, _ := k.commitLocks.LoadOrStore(docID, make(chan struct{}, 1))
+	slot := actual.(chan struct{})
+	select {
+	case slot <- struct{}{}:
+		return func() { <-slot }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// commitContextError classifies a context/provider interruption at a commit
+// boundary into the structured DocCommitError. Provider-only metadata (exit
+// code, code, stderr hash) is copied; raw stderr is never attached.
+func commitContextError(cause error, phase, action string) *DocCommitError {
+	dce := &DocCommitError{Phase: phase, Action: action, Cause: cause}
+	if code, reason, ok := classifyAbort(cause); ok {
+		dce.Code = code
+		dce.Reason = reason
+	} else {
+		dce.Code = CodeMetaFailed
+		dce.Reason = "provider_error"
+	}
+	var pce *ProviderCallError
+	if errors.As(cause, &pce) {
+		dce.ProviderCode = pce.ProviderCode
+		dce.ExitCode = pce.ExitCode
+		dce.StderrSHA256 = pce.StderrSHA256
+		if dce.Reason == "provider_error" && pce.Kind != "" {
+			dce.Reason = pce.Kind
+		}
+	}
+	return dce
+}
+
+// currentConflicts reports the provider's current revision and, in sorted
+// order, the expected sections whose content moved or could not be read. It
+// runs only after a conflict with zero acknowledged writes.
+func (k *Kernel) currentConflicts(ctx context.Context, docID, revision string, expected map[string]string) (string, []string) {
+	current := revision
+	if meta, err := k.provider.Meta(ctx, docID); err == nil && strings.TrimSpace(meta.Revision) != "" {
+		current = meta.Revision
+	}
+	ids := make([]string, 0, len(expected))
+	for id := range expected {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	conflicts := []string{}
+	for _, id := range ids {
+		got, err := k.provider.ReadSection(ctx, docID, id)
+		k.addProviderRead(1)
+		if err != nil || got != expected[id] {
+			conflicts = append(conflicts, id)
+		}
+	}
+	return current, conflicts
 }

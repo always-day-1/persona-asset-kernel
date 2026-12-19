@@ -69,25 +69,10 @@ type InputWitness struct {
 	Blobs   map[string][]byte
 }
 
-// AddBlob registers data under its SHA-256 and returns the digest.
-func (w *InputWitness) AddBlob(data []byte) string {
-	sum := SHA256Hex(data)
-	if w.Blobs == nil {
-		w.Blobs = map[string][]byte{}
-	}
-	if _, ok := w.Blobs[sum]; !ok {
-		w.Blobs[sum] = append([]byte(nil), data...)
-	}
-	return sum
-}
-
 // WitnessDir returns the configured in-domain witness directory ("" = off).
 func WitnessDir() string {
 	return strings.TrimSpace(os.Getenv(WitnessDirEnv))
 }
-
-// WitnessEnabled reports whether per-attempt input witnesses are persisted.
-func WitnessEnabled() bool { return WitnessDir() != "" }
 
 var truncationReasonPattern = regexp.MustCompile(`^[a-z_]+(,[a-z_]+)*$`)
 
@@ -418,87 +403,4 @@ func checkWitnessInputs(audit TraceAudit) error {
 		return errors.New("AUDIT_WITNESS_INPUT_MISSING")
 	}
 	return nil
-}
-
-var attemptIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
-
-func verifyAttempt(rec map[string]any, expected attemptProof, exact bool) bool {
-	id, _ := rec["attempt_id"].(string)
-	tag, _ := rec["trace_tag"].(string)
-	attempt, _ := rec["attempt"].(float64)
-	witness, _ := rec["witness_sha256"].(string)
-	success := rec["attempt_status"] == AttemptStatusOK
-	if !attemptIDPattern.MatchString(id) || rec["audit_required"] != true || !WitnessEnabled() ||
-		attempt < 1 || attempt > 3 || float64(int(attempt)) != attempt || !ValidSHA256Hex(witness) ||
-		(!success && rec["attempt_status"] != AttemptStatusError) || success != (rec["error"] == nil) {
-		return false
-	}
-	if exact && (expected.tag != tag || expected.attempt != int(attempt) || expected.success != success ||
-		expected.witness != witness || expected.request != rec["request_sha256"] || expected.response != rec["response_sha256"]) {
-		return false
-	}
-	dir := WitnessDir()
-	raw, err := readPrivate(attemptWitnessPath(dir, tag, int(attempt), id))
-	if err != nil || SHA256Hex(raw) != witness {
-		return false
-	}
-	var stored attemptWitness
-	if json.Unmarshal(raw, &stored) != nil || stored.Schema != WitnessSchema || stored.AttemptID != id ||
-		stored.TraceTag != tag || stored.Attempt != int(attempt) || stored.SliceManifestSHA256 != rec["slice_manifest_sha256"] ||
-		stored.RawSliceManifestSHA256 != rec["raw_slice_manifest_sha256"] ||
-		stored.EffectiveSliceManifestSHA256 != rec["effective_slice_manifest_sha256"] {
-		return false
-	}
-	digests := []string{stored.SystemPromptSHA256, stored.UserPromptSHA256}
-	for _, input := range stored.Inputs {
-		digests = append(digests, input.WorktreeFileSHA256)
-	}
-	for _, digest := range digests {
-		if !sha256HexPattern.MatchString(digest) {
-			return false
-		}
-		blob, err := readPrivate(filepath.Join(dir, "blobs", digest))
-		if err != nil || SHA256Hex(blob) != digest {
-			return false
-		}
-	}
-	return true
-}
-
-var witnessKindPattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
-
-// ErrWitnessDisabled is returned by WriteWitnessRecord when no witness
-// directory is configured.
-var ErrWitnessDisabled = errors.New("AUDIT_WITNESS_DISABLED")
-
-// WriteWitnessRecord persists an in-domain record (e.g. artifact read-back)
-// plus its blobs and returns the SHA-256 of the record bytes.
-func WriteWitnessRecord(kind, tag string, rec any, blobs map[string][]byte) (string, error) {
-	dir := WitnessDir()
-	if dir == "" {
-		return "", ErrWitnessDisabled
-	}
-	if !witnessKindPattern.MatchString(kind) {
-		return "", fmt.Errorf("AUDIT_WITNESS_WRITE_FAILED: invalid record kind %q", kind)
-	}
-	if err := writeWitnessBlobs(dir, blobs); err != nil {
-		return "", fmt.Errorf("AUDIT_WITNESS_WRITE_FAILED: %w", err)
-	}
-	raw, err := json.MarshalIndent(rec, "", "  ")
-	if err != nil {
-		return "", fmt.Errorf("AUDIT_WITNESS_WRITE_FAILED: %w", err)
-	}
-	raw = append(raw, '\n')
-	id, err := newAuditID()
-	if err != nil {
-		return "", err
-	}
-	if err := ensurePrivateDir(filepath.Join(dir, "records")); err != nil {
-		return "", fmt.Errorf("AUDIT_WITNESS_WRITE_FAILED: %w", err)
-	}
-	name := fmt.Sprintf("%s-%s.json", witnessTagDir(tag), id)
-	if err := writePrivateFileAtomic(filepath.Join(dir, "records", kind, name), raw); err != nil {
-		return "", fmt.Errorf("AUDIT_WITNESS_WRITE_FAILED: %w", err)
-	}
-	return SHA256Hex(raw), nil
 }

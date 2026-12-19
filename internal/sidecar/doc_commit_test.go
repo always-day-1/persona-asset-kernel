@@ -66,15 +66,20 @@ func TestDocBlockedRunWritesNothing(t *testing.T) {
 	}
 }
 
-// A blocked primary run followed by a fallback run writes once: 1 -> 2, not 3.
+// A blocked primary payload followed by one fallback-pool draft repair writes
+// the document exactly once: revision 1 -> 2. The repair is a tool-free
+// completion over the draft; it never re-runs the doc agent, so the harvested
+// section update is committed a single time after the same gate passes.
 func TestDocFallbackWritesOnlyTheAcceptedRun(t *testing.T) {
-	w, prov := docFixture(t, func(req mcp.SidecarWorkerRequest, _ *dockernel.WorkspaceSnapshot) (SessionOutput, error) {
-		summary, body := "已完成非保护章节撰写。", goodDocBody
-		if req.Pool == primaryPool {
-			summary, body = "leak /home/u/private/notes.md", goodDocBody+"\n\n主池草稿"
-		}
-		return SessionOutput{Payload: map[string]any{"status": "OK", "summary": summary}, DocUpdates: map[string]string{"blk_001": body}}, nil
+	w, prov := docFixture(t, func(_ mcp.SidecarWorkerRequest, _ *dockernel.WorkspaceSnapshot) (SessionOutput, error) {
+		return SessionOutput{Payload: map[string]any{"status": "OK", "summary": "leak /home/u/private/notes.md"}, DocUpdates: map[string]string{"blk_001": goodDocBody}}, nil
 	})
+	w.llm = &stubLLM{fn: func(req llm.CompletionRequest) (llm.CompletionResponse, error) {
+		if req.Pool == fallbackPool {
+			return llm.CompletionResponse{Content: `{"patches":{"summary":"已完成非保护章节撰写。"}}`}, nil
+		}
+		return llm.CompletionResponse{Content: `{"patches":{"summary":"leak /home/u/private/notes.md"}}`}, nil
+	}}
 	res, err := w.Run(context.Background(), docRequest(primaryPool))
 	if err != nil {
 		t.Fatal(err)
@@ -83,19 +88,20 @@ func TestDocFallbackWritesOnlyTheAcceptedRun(t *testing.T) {
 	if prov.revision != 2 || gate["revision"] != "2" || gate["committed"] != true || gate["passed"] != true {
 		t.Fatalf("want a single write to revision 2, provider at %d, doc_gate %+v", prov.revision, gate)
 	}
-	if strings.Contains(prov.sections[0].Content, "主池草稿") {
-		t.Fatal("the blocked primary draft reached the document")
+	if !strings.Contains(prov.sections[0].Content, "结论：建议推进下一步") {
+		t.Fatal("the accepted section body must be committed exactly once")
 	}
 	if res.Payload["pool_routing"].(map[string]any)["fallback_reason"] != redaction.CodeBlocked {
 		t.Fatalf("routing: %+v", res.Payload["pool_routing"])
 	}
 }
 
-// Updates that would fail doc_gate are never written.
-func TestDocPrecheckFailureSkipsCommit(t *testing.T) {
+// Doc-craft style failures are advisory by default: a local edit with deep
+// headings and no cards is still committed, with lint warnings recorded.
+func TestDocCraftWarningsAreAdvisoryAndStillCommit(t *testing.T) {
 	w, prov := docFixture(t, func(mcp.SidecarWorkerRequest, *dockernel.WorkspaceSnapshot) (SessionOutput, error) {
 		return SessionOutput{
-			Payload:    map[string]any{"status": "OK", "summary": "写了一半"},
+			Payload:    map[string]any{"status": "OK", "summary": "局部修改"},
 			DocUpdates: map[string]string{"blk_001": "#### 过深标题\n\n没有图卡的草稿。"},
 		}, nil
 	})
@@ -104,10 +110,44 @@ func TestDocPrecheckFailureSkipsCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	gate := docGate(t, res.Payload)
+	if prov.revision != 2 || gate["committed"] != true || gate["passed"] != true {
+		t.Fatalf("advisory craft must not block the local edit: revision %d gate %+v", prov.revision, gate)
+	}
+	if gate["craft_passed"] != false || gate["craft_enforced"] != false {
+		t.Fatalf("craft verdict stays informational: %+v", gate)
+	}
+	warnings, _ := gate["warnings"].([]map[string]any)
+	if len(warnings) == 0 {
+		t.Fatalf("expected advisory warnings in doc_gate: %+v", gate)
+	}
+	codes := map[string]bool{}
+	for _, wn := range warnings {
+		codes[wn["code"].(string)] = true
+	}
+	if !codes["LINT_HEADING_DEPTH"] {
+		t.Fatalf("deep-heading warning missing: %+v", warnings)
+	}
+}
+
+// With doc_craft_enforce=true the legacy hard gate returns: craft/card failures
+// skip the commit and list precheck_failures.
+func TestDocEnforcedCraftPrecheckSkipsCommit(t *testing.T) {
+	w, prov := docFixture(t, func(mcp.SidecarWorkerRequest, *dockernel.WorkspaceSnapshot) (SessionOutput, error) {
+		return SessionOutput{
+			Payload:    map[string]any{"status": "OK", "summary": "写了一半"},
+			DocUpdates: map[string]string{"blk_001": "#### 过深标题\n\n没有图卡的草稿。"},
+		}, nil
+	})
+	w.cfg.Sidecar.DocCraftEnforce = true
+	res, err := w.Run(context.Background(), docRequest(primaryPool))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate := docGate(t, res.Payload)
 	failures, _ := gate["precheck_failures"].([]string)
 	if prov.revision != 1 || gate["committed"] != false || gate["passed"] != false ||
 		strings.Join(failures, ",") != "doc_craft,visual_cards" {
-		t.Fatalf("precheck must refuse the write: revision %d doc_gate %+v", prov.revision, gate)
+		t.Fatalf("enforced craft must refuse the write: revision %d doc_gate %+v", prov.revision, gate)
 	}
 	if res.Payload["status"] != "PARTIAL" || res.Payload["status_reconciled"] != "doc_gate_failed" {
 		t.Fatalf("status must be downgraded: %+v", res.Payload)
@@ -396,6 +436,8 @@ func TestDocOperationIdentity(t *testing.T) {
 
 func TestDocQualityBeyondSlotLimit(t *testing.T) {
 	w, d := docFixture(t, nil)
+	// Craft lint is advisory by default; this test covers the enforced gate.
+	w.cfg.Sidecar.DocCraftEnforce = true
 	d.sections[0].Content = goodDocBody
 	for len(d.sections) <= dockernel.MaxSlotSections {
 		id := fmt.Sprint(len(d.sections))
@@ -549,8 +591,19 @@ func TestDocFinalRedactionThroughMCP(t *testing.T) {
 			}
 			resp := server.HandleMessage(context.Background(), tier.L1, []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"l2_worker_run","arguments":{"mode":"doc","asset_ref":"target_doc","task_brief":"重写文档"}}}`))
 			raw, err := json.Marshal(resp.Result)
-			want := fmt.Sprintf(`{"content":[{"text":%q,"type":"text"}],"isError":true}`, tc.want)
-			if err != nil || string(raw) != want || runs != 1 || len(d.requests) != tc.writes || base.revision != 1+tc.writes {
+			var got struct {
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+				IsError           bool           `json:"isError"`
+				StructuredContent map[string]any `json:"structuredContent"`
+			}
+			if err == nil {
+				err = json.Unmarshal(raw, &got)
+			}
+			// The v0.3.13 error envelope adds structuredContent; the code must match.
+			if err != nil || !got.IsError || len(got.Content) != 1 || got.Content[0].Text != tc.want || got.StructuredContent["code"] != tc.want ||
+				runs != 1 || len(d.requests) != tc.writes || base.revision != 1+tc.writes {
 				t.Fatalf("response=%+v runs=%d patches=%d revision=%d", resp, runs, len(d.requests), base.revision)
 			}
 		})

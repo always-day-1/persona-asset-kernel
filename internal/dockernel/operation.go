@@ -158,11 +158,46 @@ func (op *operation) save(state string) error {
 }
 
 type writeOutcome struct {
-	id       string
-	revision string
-	patched  map[string]bool
-	readback readbackResult
-	codes    []string
+	id        string
+	revision  string
+	patched   map[string]bool
+	readback  readbackResult
+	codes     []string
+	failCode  string
+	uncertain bool
+	// writeAttempted is true once the first Patch call was emitted (the write
+	// may still be unacknowledged).
+	writeAttempted bool
+	// abortCode/abortReason capture a context deadline/cancel that stopped the
+	// write loop, so the commit boundary can emit DOC_COMMIT_TIMEOUT /
+	// REQUEST_CANCELLED instead of a generic failure.
+	abortCode   string
+	abortReason string
+	abortCause  error
+}
+
+// classifyAbort maps a context/provider interruption to the stable lifecycle
+// code and reason. It returns ok=false for ordinary deterministic failures.
+func classifyAbort(err error) (code, reason string, ok bool) {
+	if err == nil {
+		return "", "", false
+	}
+	var pce *ProviderCallError
+	if errors.As(err, &pce) {
+		switch pce.Kind {
+		case "deadline_exceeded":
+			return CodeCommitTimeout, "deadline_exceeded", true
+		case "cancelled":
+			return CodeRequestCancelled, "cancelled", true
+		}
+	}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return CodeCommitTimeout, "deadline_exceeded", true
+	case errors.Is(err, context.Canceled):
+		return CodeRequestCancelled, "cancelled", true
+	}
+	return "", "", false
 }
 
 func (op *operation) saveDraft(reason string) writeOutcome {
@@ -258,6 +293,7 @@ func (k *Kernel) executeWrites(ctx context.Context, taskID, docID string, base d
 				break
 			}
 		}
+		out.writeAttempted = true
 		result, err := k.provider.Patch(ctx, step.PatchRequest)
 		if base.checked && index == 0 && err == nil && result.DraftOnly && !result.Applied && !result.Uncertain &&
 			result.DocID == docID && result.SectionID == step.SectionID && result.OperationID == step.OperationID {
@@ -272,7 +308,12 @@ func (k *Kernel) executeWrites(ctx context.Context, taskID, docID string, base d
 			base.checked && (result.OperationID != step.OperationID || result.Revision != nextRevision(out.revision)) ||
 			result.DocID != docID || result.SectionID != step.SectionID ||
 			strings.TrimSpace(result.Revision) == "" || result.Revision == out.revision {
-			out.codes = []string{"DOC_PATCH_FAILED"}
+			out.uncertain = result.Uncertain ||
+				slices.Contains([]string{"DOC_ACK_INVALID", "DOC_READBACK_MISMATCH"}, result.ErrorCode)
+			out.codes = []string{patchFailureCode(err, result)}
+			if code, reason, ok := classifyAbort(err); ok {
+				out.abortCode, out.abortReason, out.abortCause = code, reason, err
+			}
 			break
 		}
 		step.AckRevision = result.Revision
@@ -283,6 +324,17 @@ func (k *Kernel) executeWrites(ctx context.Context, taskID, docID string, base d
 			break
 		}
 		if index+1 < len(steps) {
+			if ctx.Err() != nil {
+				// Cancellation landed after this ack but before the next step:
+				// do not start another Meta/readback or Patch.
+				code, reason, _ := classifyAbort(ctx.Err())
+				if code == "" {
+					code, reason = CodeWriteUncertain, "interrupted"
+				}
+				out.abortCode, out.abortReason, out.abortCause = code, reason, ctx.Err()
+				out.codes = []string{code}
+				break
+			}
 			current, err := k.provider.Meta(ctx, docID)
 			if err != nil || base.conditional && !current.ConditionalWrite || base.checked && !current.RevisionCheckedWrite ||
 				checkRevision(current, docID, out.revision) != nil {
@@ -297,23 +349,48 @@ func (k *Kernel) executeWrites(ctx context.Context, taskID, docID string, base d
 		}
 	}
 
-	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 60*time.Second)
-	defer cancel()
-	before, beforeErr := k.provider.Meta(readCtx, docID)
-	rb := k.readBack(readCtx, docID, before.Revision, base, out.patched, units)
-	after, afterErr := k.provider.Meta(readCtx, docID)
-	if beforeErr != nil || afterErr != nil || checkRevision(before, docID, out.revision) != nil ||
-		checkRevision(after, docID, out.revision) != nil {
-		rb.codes = append(rb.codes, "DOC_READBACK_FAILED")
-	}
-	for _, step := range steps {
-		if step.AckRevision != "" && !matchesProposal(rb.committed[step.SectionID], step.ExpectedContent) {
-			rb.codes = append(rb.codes, "DOC_READBACK_MISMATCH")
-			break
+	var rb readbackResult
+	var afterRevision string
+	if ctx.Err() != nil {
+		// The write context was cancelled/timed out: do NOT start new Meta or
+		// readback reads (a patch may already be in flight). Record the abort
+		// code and persist an uncertain journal entry so the ack state is
+		// recoverable instead of being reported as a clean no-write.
+		code, reason, _ := classifyAbort(ctx.Err())
+		if code == "" {
+			code, reason = out.abortCode, out.abortReason
+		}
+		if out.abortCause == nil {
+			out.abortCause = ctx.Err()
+		}
+		if out.abortCode == "" && code != "" {
+			out.abortCode, out.abortReason = code, reason
+		}
+		if code != "" && !slices.Contains(out.codes, code) {
+			out.codes = append(out.codes, code)
+		}
+	} else {
+		// Derive the readback window from the shared write context (never
+		// WithoutCancel): external cancellation must stop post-write reads.
+		readCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
+		before, beforeErr := k.provider.Meta(readCtx, docID)
+		rb = k.readBack(readCtx, docID, before.Revision, base, out.patched, units)
+		after, afterErr := k.provider.Meta(readCtx, docID)
+		afterRevision = after.Revision
+		if beforeErr != nil || afterErr != nil || checkRevision(before, docID, out.revision) != nil ||
+			checkRevision(after, docID, out.revision) != nil {
+			rb.codes = append(rb.codes, "DOC_READBACK_FAILED")
+		}
+		for _, step := range steps {
+			if step.AckRevision != "" && !matchesProposal(rb.committed[step.SectionID], step.ExpectedContent) {
+				rb.codes = append(rb.codes, "DOC_READBACK_MISMATCH")
+				break
+			}
 		}
 	}
 	out.readback = rb
-	op.Observed, op.ObservedOutline, op.ObservedRevision = rb.observed, rb.outline, after.Revision
+	op.Observed, op.ObservedOutline, op.ObservedRevision = rb.observed, rb.outline, afterRevision
 	out.codes = append(out.codes, rb.codes...)
 	state := "verified"
 	if len(out.codes) > 0 {
@@ -332,4 +409,48 @@ func (k *Kernel) executeWrites(ctx context.Context, taskID, docID string, base d
 
 func matchesProposal(observed, proposed string) bool {
 	return observed == proposed || observed == proposed+"\n"
+}
+
+// patchFailureCode extracts the stable machine code from a provider error or
+// PatchResult, falling back to DOC_PATCH_FAILED when the failure has no code.
+func patchFailureCode(err error, result PatchResult) string {
+	if code, _, ok := classifyAbort(err); ok {
+		return code
+	}
+	if result.ErrorCode != "" {
+		code := strings.TrimSpace(result.ErrorCode)
+		if head, _, _ := strings.Cut(code, ":"); head != "" {
+			head = strings.TrimSpace(head)
+			if isKnownDocCode(head) {
+				return head
+			}
+		}
+		// Unknown provider-controlled codes fall through to the stable
+		// DOC_PATCH_FAILED envelope instead of reaching L1 verbatim.
+	}
+	if err != nil {
+		head := err.Error()
+		if h, _, ok := strings.Cut(head, ":"); ok {
+			head = h
+		}
+		if h, _, ok := strings.Cut(head, "("); ok {
+			head = h
+		}
+		head = strings.TrimSpace(head)
+		if head != "" && isKnownDocCode(head) {
+			return head
+		}
+	}
+	return "DOC_PATCH_FAILED"
+}
+
+func isKnownDocCode(code string) bool {
+	if knownL1Codes[code] {
+		return true
+	}
+	switch code {
+	case "REVISION_CONFLICT", "REVISION_MISMATCH":
+		return true
+	}
+	return false
 }

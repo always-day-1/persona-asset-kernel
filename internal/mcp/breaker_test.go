@@ -55,26 +55,162 @@ func TestRedactionBreakerCountsGateBackstop(t *testing.T) {
 	assertToolErrorCode(t, callFresh(srv), CodeRedactionCircuitOpen)
 }
 
-func TestRedactionBreakerResetsOnDeliveredResult(t *testing.T) {
+func TestRedactionBreakerRollingWindowIgnoresSuccessAndExpiry(t *testing.T) {
 	cfg := newSidecarTestConfig()
-	block := true
+	srv := NewServer(cfg, nil, nil, &stubSidecarWorker{fn: func(SidecarWorkerRequest) (SidecarWorkerResult, error) {
+		return SidecarWorkerResult{}, errors.New(redaction.CodeBlocked)
+	}})
+	now := time.Unix(1_800_000_000, 0)
+	srv.breaker.now = func() time.Time { return now }
+	n := cfg.Sidecar.RedactionBreakerThreshold
+
+	// n-1 blocks inside the window, interleaved with a delivered success:
+	// the success must NOT erase the blocks.
+	for i := 0; i < n-1; i++ {
+		assertToolErrorCode(t, callFresh(srv), redaction.CodeBlocked)
+	}
+	// A successful probe-free call is recorded but changes nothing.
+	srv.breaker.record(breakerPermit{generation: srv.breaker.generation}, breakerOutcomeSuccess)
+	// One more block still reaches the threshold and opens.
+	assertToolErrorCode(t, callFresh(srv), redaction.CodeBlocked)
+	assertToolErrorCode(t, callFresh(srv), CodeRedactionCircuitOpen)
+
+	// A fresh breaker: blocks older than the rolling window expire and do not
+	// accumulate toward opening.
+	b := newRedactionBreaker(n, time.Minute, time.Minute)
+	clock := time.Unix(1_700_000_000, 0)
+	b.now = func() time.Time { return clock }
+	p, ok := b.allow()
+	if !ok {
+		t.Fatal("closed breaker must accept")
+	}
+	for range n - 1 {
+		b.record(p, breakerOutcomeBlocked)
+	}
+	clock = clock.Add(2 * time.Minute) // beyond the 1-minute window
+	p, ok = b.allow()
+	if !ok {
+		t.Fatal("closed breaker after window must accept")
+	}
+	b.record(p, breakerOutcomeBlocked)
+	if b.state != breakerClosed {
+		t.Fatalf("expired blocks must not open the breaker, state %v", b.state)
+	}
+}
+
+func TestRedactionBreakerGenerationDropsStaleRecords(t *testing.T) {
+	b := newRedactionBreaker(2, time.Minute, time.Hour)
+	clock := time.Unix(1_800_000_000, 0)
+	b.now = func() time.Time { return clock }
+
+	p1, ok := b.allow()
+	if !ok {
+		t.Fatal("first accept")
+	}
+	b.record(p1, breakerOutcomeBlocked) // 1/2
+	p2, ok := b.allow()
+	if !ok {
+		t.Fatal("second accept")
+	}
+	b.record(p2, breakerOutcomeBlocked) // opens -> generation bumps
+	if b.state != breakerOpen {
+		t.Fatalf("want open, got %v", b.state)
+	}
+	// A late success from the old generation must not close/reset the breaker.
+	b.record(p1, breakerOutcomeSuccess)
+	if b.state != breakerOpen {
+		t.Fatalf("stale success must be ignored, state %v", b.state)
+	}
+	// A late block from the old generation must not extend openUntil.
+	openUntil := b.openUntil
+	b.record(p2, breakerOutcomeBlocked)
+	if !b.openUntil.Equal(openUntil) {
+		t.Fatal("stale record moved openUntil")
+	}
+}
+
+func TestRedactionBreakerHalfOpenSingleProbeSuccessCloses(t *testing.T) {
+	b := newRedactionBreaker(1, time.Minute, time.Hour)
+	clock := time.Unix(1_800_000_000, 0)
+	b.now = func() time.Time { return clock }
+
+	p, _ := b.allow()
+	b.record(p, breakerOutcomeBlocked) // threshold 1 -> open
+	if _, ok := b.allow(); ok {
+		t.Fatal("must stay open during cooldown")
+	}
+	clock = clock.Add(time.Minute + time.Second)
+	probe, ok := b.allow()
+	if !ok || !probe.probe {
+		t.Fatalf("cooldown end must accept exactly one probe, ok=%v probe=%v", ok, probe.probe)
+	}
+	// A second caller while the probe is in flight is denied.
+	if _, ok := b.allow(); ok {
+		t.Fatal("half-open must allow only one probe")
+	}
+	b.record(probe, breakerOutcomeSuccess)
+	if b.state != breakerClosed {
+		t.Fatalf("successful probe must close, state %v", b.state)
+	}
+	// New epoch accepts normally again.
+	if _, ok := b.allow(); !ok {
+		t.Fatal("closed after probe success must accept")
+	}
+}
+
+func TestRedactionBreakerHalfOpenProbeBlockReopens(t *testing.T) {
+	b := newRedactionBreaker(1, time.Minute, time.Hour)
+	clock := time.Unix(1_800_000_000, 0)
+	b.now = func() time.Time { return clock }
+	p, _ := b.allow()
+	b.record(p, breakerOutcomeBlocked)
+	clock = clock.Add(time.Minute + time.Second)
+	probe, _ := b.allow()
+	b.record(probe, breakerOutcomeBlocked)
+	if b.state != breakerOpen {
+		t.Fatalf("failed probe must reopen, state %v", b.state)
+	}
+	want := clock.Add(time.Minute)
+	if !b.openUntil.Equal(want) {
+		t.Fatalf("reopen openUntil %v want %v", b.openUntil, want)
+	}
+}
+
+func TestRedactionBreakerHalfOpenInconclusiveRearmsProbe(t *testing.T) {
+	b := newRedactionBreaker(1, time.Minute, time.Hour)
+	clock := time.Unix(1_800_000_000, 0)
+	b.now = func() time.Time { return clock }
+	p, _ := b.allow()
+	b.record(p, breakerOutcomeBlocked)
+	clock = clock.Add(time.Minute + time.Second)
+	probe, _ := b.allow()
+	b.record(probe, breakerOutcomeInconclusive) // 429/timeout: not a block
+	if b.state != breakerHalfOpen {
+		t.Fatalf("inconclusive probe stays half-open, state %v", b.state)
+	}
+	// The probe slot is re-armed: the next caller becomes the probe.
+	probe2, ok := b.allow()
+	if !ok || !probe2.probe {
+		t.Fatalf("next call must re-arm probe, ok=%v", ok)
+	}
+	b.record(probe2, breakerOutcomeSuccess)
+	if b.state != breakerClosed {
+		t.Fatal("a later successful probe must close")
+	}
+}
+
+func TestRedactionBreakerDoesNotCountUpstreamErrors(t *testing.T) {
+	cfg := newSidecarTestConfig()
 	worker := &stubSidecarWorker{fn: func(SidecarWorkerRequest) (SidecarWorkerResult, error) {
-		if block {
-			return SidecarWorkerResult{}, errors.New(redaction.CodeBlocked)
-		}
-		return SidecarWorkerResult{Payload: map[string]any{"status": "OK", "summary": "核实完成"}}, nil
+		return SidecarWorkerResult{}, errors.New("UPSTREAM_RATE_LIMITED: status 429")
 	}}
 	srv := NewServer(cfg, nil, nil, worker)
-	n := cfg.Sidecar.RedactionBreakerThreshold
-	for round := 0; round < 3; round++ {
-		block = true
-		for i := 0; i < n-1; i++ {
-			assertToolErrorCode(t, callFresh(srv), redaction.CodeBlocked)
-		}
-		block = false
-		if resp := callFresh(srv); resp.Result.(map[string]any)["isError"] == true {
-			t.Fatalf("round %d: delivered result refused: %+v", round, resp.Result)
-		}
+	for i := 0; i < 3*cfg.Sidecar.RedactionBreakerThreshold; i++ {
+		resp := callFresh(srv)
+		assertToolErrorCode(t, resp, "UPSTREAM_RATE_LIMITED")
+	}
+	if srv.breaker != nil && srv.breaker.state != breakerClosed {
+		t.Fatalf("429/upstream errors must not open the breaker: %v", srv.breaker.state)
 	}
 }
 

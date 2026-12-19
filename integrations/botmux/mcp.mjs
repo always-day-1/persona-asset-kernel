@@ -20,8 +20,20 @@ export const ALLOWED_WORKER_MODES = Object.freeze([
 // ASSET_KERNEL_L1_CALL_TIMEOUT_MS overrides it.
 export const DEFAULT_CALL_TIMEOUT_MS = 2_400_000;
 const HANDSHAKE_TIMEOUT_MS = 5_000;
-const RECONNECT_ATTEMPTS = 5;
 export const EXIT_KERNEL_UNAVAILABLE = 69;
+
+// Single NDJSON frame limit shared with the Go bridge and the kernel Scanner
+// (MaxJSONFrameBytes). 8 MiB: oversized frames get a recoverable error without
+// dropping the connection, so a 9-16 MiB frame cannot trigger a reconnect that
+// resets the per-instance worker budget.
+export const MAX_FRAME_BYTES = 8 * 1024 * 1024;
+export const CODE_TRANSPORT_CONNECTION_LOST = -32010;
+export const CODE_FRAME_TOO_LARGE = -32011;
+export const DEFAULT_PROGRESS_INTERVAL_MS = 60_000;
+export const RECONNECT_BASE_MS = 200;
+export const RECONNECT_MAX_DELAY_MS = 5_000;
+export const DEFAULT_RETRY_AFTER_MS = 1_000;
+
 const CLIENT_INFO = { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'botmux-l1-bridge', version: '3' } };
 
 // Kept identical to requestPath / bridgeEnterpriseHost / bridgeRawToken in internal/mcp/.
@@ -33,6 +45,16 @@ const RAW_ASSET_KEY = /^(?:worktree|doc_id|target_path|repo_path)$/i;
 
 function digest(salt, value) {
   return createHash('sha256').update(salt).update('\0').update(value).digest('hex').slice(0, 32);
+}
+
+/**
+ * SHA-256 fingerprint of the exact L1 instructions text a host injects.
+ * Preflight/eval records it so a run can be tied to the shipped prompt
+ * revision (route 9 T6); empty input has no fingerprint.
+ */
+export function instructionsFingerprint(text) {
+  if (typeof text !== 'string' || text.length === 0) return null;
+  return createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
 /**
@@ -188,6 +210,145 @@ export function preflightRegisteredRefs(args, registeredRefs, toolName = 'l2_wor
   }
 }
 
+/** Stable per-bridge-process identity used to keep the kernel budget across reconnects. */
+export function bridgeInstanceId() {
+  return randomBytes(16).toString('hex');
+}
+
+/** Injects the stable bridge identity into initialize params.clientInfo. */
+export function withBridgeInstance(params, instanceId) {
+  const base = params && typeof params === 'object' && !Array.isArray(params) ? { ...params } : {};
+  const clientInfo = base.clientInfo && typeof base.clientInfo === 'object' && !Array.isArray(base.clientInfo)
+    ? { ...base.clientInfo }
+    : {};
+  clientInfo.bridgeInstanceId = instanceId;
+  base.clientInfo = clientInfo;
+  return base;
+}
+
+export function idKey(id) {
+  return JSON.stringify(id ?? null);
+}
+
+/**
+ * Only idempotent read-only metadata calls may be auto-retried once after a
+ * reconnect. l2_worker_run is never safe to replay (writes + budget + side
+ * effects), regardless of its arguments.
+ */
+export function safeToRetryMethod(method, params) {
+  if (method === 'initialize' || method === 'tools/list') return true;
+  if (method === 'tools/call') {
+    let parsed = params;
+    if (typeof parsed === 'string') {
+      try { parsed = JSON.parse(parsed); } catch { return false; }
+    }
+    return parsed?.name === 'list_assets';
+  }
+  return false;
+}
+
+export function transportLostError(id, safeToRetry, retryAfterMs = DEFAULT_RETRY_AFTER_MS) {
+  return {
+    jsonrpc: '2.0',
+    id: id ?? null,
+    error: {
+      code: CODE_TRANSPORT_CONNECTION_LOST,
+      message: 'KERNEL_TRANSPORT_CONNECTION_LOST',
+      data: {
+        reason: 'transport_connection_lost',
+        recoverable: true,
+        retryable: true,
+        safe_to_retry: safeToRetry === true,
+        retry_after_ms: Number.isInteger(retryAfterMs) && retryAfterMs > 0 ? retryAfterMs : DEFAULT_RETRY_AFTER_MS,
+      },
+    },
+  };
+}
+
+export function frameTooLargeError(id, maxBytes = MAX_FRAME_BYTES) {
+  return {
+    jsonrpc: '2.0',
+    id: id ?? null,
+    error: {
+      code: CODE_FRAME_TOO_LARGE,
+      message: 'JSON_FRAME_TOO_LARGE',
+      data: { reason: 'frame_too_large', recoverable: true, retryable: true, max_bytes: maxBytes },
+    },
+  };
+}
+
+const RPC_ID_LITERAL = /"id"\s*:\s*("(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)/;
+
+/** Best-effort id recovery from a truncated oversized frame prefix. */
+export function extractRpcId(prefix) {
+  const text = Buffer.isBuffer(prefix) ? prefix.toString('utf8') : String(prefix ?? '');
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && Object.prototype.hasOwnProperty.call(parsed, 'id')) return parsed.id;
+  } catch { /* truncated JSON */ }
+  const match = RPC_ID_LITERAL.exec(text);
+  if (!match) return null;
+  try { return JSON.parse(match[1]); } catch { return null; }
+}
+
+/**
+ * Incremental NDJSON line reader with a hard per-line byte cap. An oversized
+ * line is drained to its newline and reported as {type:'oversized'} exactly
+ * once; the stream stays aligned so the caller never has to tear the
+ * connection down.
+ */
+export class BoundedLineReader {
+  constructor(maxBytes = MAX_FRAME_BYTES) {
+    this.maxBytes = maxBytes;
+    this.line = Buffer.alloc(0);
+    this.lineBytes = 0;
+    this.discarding = false;
+    this.oversizedPrefix = Buffer.alloc(0);
+  }
+
+  push(chunk) {
+    const events = [];
+    const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+    let pos = 0;
+    while (pos < data.length) {
+      const nl = data.indexOf(0x0a, pos);
+      const end = nl < 0 ? data.length : nl;
+      const frag = data.subarray(pos, end);
+      if (this.discarding) {
+        // Drain the remainder of the oversized line.
+      } else if (this.lineBytes + frag.length > this.maxBytes) {
+        this.discarding = true;
+        const keep = Math.max(0, this.maxBytes - this.lineBytes);
+        this.oversizedPrefix = keep > 0
+          ? Buffer.concat([this.line, frag.subarray(0, keep)])
+          : Buffer.from(this.line);
+      } else {
+        this.line = this.line.length ? Buffer.concat([this.line, frag]) : Buffer.from(frag);
+        this.lineBytes += frag.length;
+      }
+      if (nl >= 0) {
+        if (this.discarding) {
+          events.push({ type: 'oversized', prefix: this.oversizedPrefix });
+        } else if (this.line.length > 0) {
+          events.push({ type: 'line', data: this.line });
+        }
+        this.resetLine();
+        pos = nl + 1;
+      } else {
+        break;
+      }
+    }
+    return events;
+  }
+
+  resetLine() {
+    this.line = Buffer.alloc(0);
+    this.lineBytes = 0;
+    this.discarding = false;
+    this.oversizedPrefix = Buffer.alloc(0);
+  }
+}
+
 export function filterRequest(line, policy = loadPolicy(), registeredRefs = undefined) {
   const request = JSON.parse(line);
   if (request?.method === 'tools/call') {
@@ -228,11 +389,12 @@ export class KernelRpcError extends Error {
 
 /** One newline-delimited JSON-RPC connection to the kernel socket. */
 class Connection {
-  constructor(path, { onMessage, onClose, idleUnref = false } = {}) {
-    Object.assign(this, { path, onMessage, onClose, idleUnref });
+  constructor(path, { onMessage, onClose, onOversized, idleUnref = false, maxFrameBytes = MAX_FRAME_BYTES } = {}) {
+    Object.assign(this, { path, onMessage, onClose, onOversized, idleUnref, maxFrameBytes });
     this.internal = new Map();
     this.sequence = 0;
     this.closed = false;
+    this.reader = new BoundedLineReader(maxFrameBytes);
   }
 
   open() {
@@ -240,8 +402,6 @@ class Connection {
     return new Promise((resolve, reject) => {
       const socket = createConnection(this.path);
       this.socket = socket;
-      let buffer = '';
-      socket.setEncoding('utf8');
       socket.once('connect', () => {
         socket.off('error', reject);
         socket.on('error', () => {});
@@ -250,21 +410,33 @@ class Connection {
       });
       socket.once('error', reject);
       socket.on('data', chunk => {
-        buffer += chunk;
-        let newline;
-        while ((newline = buffer.indexOf('\n')) >= 0) {
-          const line = buffer.slice(0, newline).trim();
-          buffer = buffer.slice(newline + 1);
-          if (line) this.receive(line);
+        for (const event of this.reader.push(chunk)) {
+          if (event.type === 'oversized') this.handleOversized(event.prefix);
+          else this.receive(event.data.toString('utf8').trim());
         }
       });
       socket.on('close', () => {
         this.closed = true;
-        for (const waiter of this.internal.values()) waiter.reject(Error('KERNEL_CONNECTION_LOST'));
+        const lost = transportLostError(null, false).error;
+        for (const waiter of this.internal.values()) {
+          waiter.reject(new KernelRpcError(lost));
+        }
         this.internal.clear();
         this.onClose?.();
       });
     });
+  }
+
+  handleOversized(prefix) {
+    const id = extractRpcId(prefix);
+    const waiter = id !== null && id !== undefined ? this.internal.get(id) : undefined;
+    if (waiter) {
+      this.internal.delete(id);
+      this.idle();
+      waiter.reject(new KernelRpcError(frameTooLargeError(id, this.maxFrameBytes).error));
+      return;
+    }
+    this.onOversized?.(prefix);
   }
 
   receive(line) {
@@ -292,7 +464,7 @@ class Connection {
   }
 
   request(method, params, timeoutMs, signal) {
-    if (this.closed) return Promise.reject(Error('KERNEL_CONNECTION_LOST'));
+    if (this.closed) return Promise.reject(new KernelRpcError(transportLostError(null, false).error));
     const id = `asset-kernel-${++this.sequence}`;
     return new Promise((resolve, reject) => {
       const finish = callback => value => {
@@ -343,8 +515,8 @@ export function callTimeout() {
  * re-established after the kernel closes it (restart or idle timeout).
  */
 export class KernelClient {
-  constructor(path = defaultSocket(), { timeoutMs = callTimeout(), policy = loadPolicy(), idleUnref = true } = {}) {
-    Object.assign(this, { path, timeoutMs, policy, idleUnref });
+  constructor(path = defaultSocket(), { timeoutMs = callTimeout(), policy = loadPolicy(), idleUnref = true, instanceId = bridgeInstanceId() } = {}) {
+    Object.assign(this, { path, timeoutMs, policy, idleUnref, instanceId });
     this.ready = null;
     this.connections = 0;
   }
@@ -359,7 +531,7 @@ export class KernelClient {
       await connection.open();
       this.connections++;
       try {
-        this.tools = (await handshake(connection)).tools;
+        this.tools = (await handshake(connection, withBridgeInstance(CLIENT_INFO, this.instanceId))).tools;
         this.registeredRefs = extractRegisteredRefs(this.tools);
       } catch (err) {
         connection.close();
@@ -382,7 +554,17 @@ export class KernelClient {
     const connection = await this.connect();
     const badRef = preflightRegisteredRefs(args, this.registeredRefs, name);
     if (badRef) return badRef;
-    return connection.request('tools/call', { name, arguments: args }, this.timeoutMs, signal);
+    try {
+      return await connection.request('tools/call', { name, arguments: args }, this.timeoutMs, signal);
+    } catch (err) {
+      // One safe reconnect-and-retry for the read-only metadata tool only;
+      // l2_worker_run is never retried automatically.
+      if (name === 'list_assets' && err?.code === CODE_TRANSPORT_CONNECTION_LOST && !signal?.aborted) {
+        const retried = await this.connect();
+        return await retried.request('tools/call', { name, arguments: args }, this.timeoutMs, signal);
+      }
+      throw err;
+    }
   }
 
   close() {
@@ -406,11 +588,38 @@ export async function inspectKernel(path = defaultSocket(), call, options = {}) 
 /**
  * stdio <-> l1.sock bridge. Client lines are preflighted against the exact
  * 2-tool allowlist, raw identifiers, mode, and registered asset_ref handles;
- * empty lines are skipped; both directions honour backpressure; and a lost
- * kernel connection fails in-flight requests, then reconnects and replays the
- * client's initialize. When the kernel stays away the bridge exits 69.
+ * empty lines are skipped; both directions honour backpressure. In-flight
+ * calls carrying params._meta.progressToken receive notifications/progress
+ * every 60 s until their final response or cancellation. A lost kernel
+ * connection is reported as -32010 (never -32001); idempotent metadata calls
+ * are retried once after reconnect while l2_worker_run is never replayed. The
+ * first connection failure exits 69; after a successful connect the bridge
+ * retries forever with exponential backoff capped at 5 s until stdin EOF,
+ * cancellation, or an explicit long elapsed cap.
  */
-export async function runBridge({ socket = defaultSocket(), policy = loadPolicy(), input = process.stdin, output = process.stdout, exit = code => process.exit(code), log = message => process.stderr.write(message + '\n') } = {}) {
+export async function runBridge({
+  socket = defaultSocket(),
+  policy = loadPolicy(),
+  input = process.stdin,
+  output = process.stdout,
+  exit = code => process.exit(code),
+  log = message => process.stderr.write(message + '\n'),
+  instanceId = bridgeInstanceId(),
+  progressIntervalMs,
+  reconnectBaseMs,
+  reconnectMaxDelayMs,
+  reconnectMaxElapsedMs = 0,
+  maxFrameBytes = MAX_FRAME_BYTES,
+} = {}) {
+  const envPositiveInt = (name, fallback) => {
+    const value = Number(process.env[name]);
+    return Number.isInteger(value) && value > 0 ? value : fallback;
+  };
+  const progressTickMs = progressIntervalMs ?? envPositiveInt('ASSET_KERNEL_BRIDGE_PROGRESS_MS', DEFAULT_PROGRESS_INTERVAL_MS);
+  const backoffBaseMs = reconnectBaseMs ?? envPositiveInt('ASSET_KERNEL_BRIDGE_RECONNECT_BASE_MS', RECONNECT_BASE_MS);
+  const backoffMaxMs = reconnectMaxDelayMs ?? envPositiveInt('ASSET_KERNEL_BRIDGE_RECONNECT_MAX_DELAY_MS', RECONNECT_MAX_DELAY_MS);
+  const maxElapsedMs = reconnectMaxElapsedMs ?? envPositiveInt('ASSET_KERNEL_BRIDGE_RECONNECT_MAX_ELAPSED_MS', 0);
+
   const fail = message => {
     log(`asset-kernel bridge: ${message}`);
     exit(EXIT_KERNEL_UNAVAILABLE);
@@ -422,19 +631,51 @@ export async function runBridge({ socket = defaultSocket(), policy = loadPolicy(
   } catch (err) {
     return fail(`kernel unavailable (${err.message})`);
   }
+
   const reply = message => output.write(JSON.stringify(message) + '\n');
-  const pending = new Set();
+  // key -> { id, method, params, frame, retried, token }
+  const pending = new Map();
+  const progressTimers = new Map();
+  const retryQueue = [];
   const queue = [];
   let initialize;
   let upstream;
   let inputEnded = false;
   let connecting = false;
+  let endResolve;
+  const endPromise = new Promise(resolve => { endResolve = resolve; });
+
+  const stopProgress = key => {
+    const timer = progressTimers.get(key);
+    if (timer) {
+      clearInterval(timer);
+      progressTimers.delete(key);
+    }
+  };
+  const startProgress = (key, token) => {
+    if (key === null || key === undefined || token === undefined || token === null || progressTickMs <= 0) return;
+    stopProgress(key);
+    let progress = 0;
+    const timer = setInterval(() => {
+      progress += 1;
+      reply({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken: token, progress } });
+    }, progressTickMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    progressTimers.set(key, timer);
+  };
 
   const bridgeInstructions = process.env.ASSET_KERNEL_L1_INSTRUCTIONS?.trim();
+  // Diagnostic only: the JSON-RPC channel is stdout. Lets preflight/eval read
+  // back the exact injected prompt fingerprint without trusting the config.
+  if (bridgeInstructions) {
+    process.stderr.write(`asset-kernel-bridge l1_instructions sha256=${instructionsFingerprint(bridgeInstructions)} bytes=${Buffer.byteLength(bridgeInstructions, 'utf8')}\n`);
+  }
   const deliver = (line, message) => {
     let outLine = line;
     if (message && !message.method && message.id !== undefined) {
-      pending.delete(message.id);
+      const key = idKey(message.id);
+      pending.delete(key);
+      stopProgress(key);
       if (Array.isArray(message.result?.tools)) {
         const refreshed = extractRegisteredRefs(message.result.tools);
         if (refreshed) registeredRefs = refreshed;
@@ -449,6 +690,18 @@ export async function runBridge({ socket = defaultSocket(), policy = loadPolicy(
       output.once('drain', () => upstream?.socket.resume());
     }
   };
+
+  const handleUpstreamOversized = prefix => {
+    const id = extractRpcId(prefix);
+    const key = idKey(id);
+    const record = pending.get(key);
+    if (record) {
+      pending.delete(key);
+      stopProgress(key);
+    }
+    reply(frameTooLargeError(id, maxFrameBytes));
+  };
+
   const forward = line => {
     if (!upstream || connecting) return queue.push(line);
     if (!upstream.send(line)) {
@@ -456,11 +709,37 @@ export async function runBridge({ socket = defaultSocket(), policy = loadPolicy(
       upstream.socket.once('drain', () => input.resume());
     }
   };
+
+  const sleepOrEnd = ms => new Promise(resolve => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+    endPromise.then(() => { clearTimeout(timer); resolve(); });
+  });
+
   const connect = async () => {
+    if (connecting) return;
     connecting = true;
-    for (let attempt = 0; attempt < RECONNECT_ATTEMPTS; attempt++) {
-      if (attempt) await new Promise(resolve => setTimeout(resolve, 200 * 2 ** attempt));
-      const candidate = new Connection(socket, { onMessage: deliver, onClose: () => lost(candidate) });
+    const startedAt = Date.now();
+    let attempt = 0;
+    while (true) {
+      if (maxElapsedMs > 0 && Date.now() - startedAt >= maxElapsedMs) {
+        connecting = false;
+        return fail('kernel connection lost and reconnect window exceeded');
+      }
+      if (attempt > 0) {
+        const delay = Math.min(backoffMaxMs, backoffBaseMs * 2 ** attempt);
+        await sleepOrEnd(delay);
+        if (inputEnded) {
+          connecting = false;
+          return exit(0);
+        }
+      }
+      const candidate = new Connection(socket, {
+        maxFrameBytes,
+        onMessage: deliver,
+        onClose: () => lost(candidate),
+        onOversized: handleUpstreamOversized,
+      });
       try {
         await candidate.open();
         if (initialize) {
@@ -470,60 +749,99 @@ export async function runBridge({ socket = defaultSocket(), policy = loadPolicy(
         }
         upstream = candidate;
         connecting = false;
+        if (inputEnded) {
+          // stdin EOF arrived while the first/reconnect dial was in flight.
+          candidate.close();
+          return exit(0);
+        }
+        for (const record of retryQueue.splice(0)) {
+          record.retried = true;
+          pending.set(record.key, record);
+          candidate.send(record.frame);
+        }
         for (const line of queue.splice(0)) forward(line);
         return;
       } catch {
         candidate.close();
       }
+      attempt += 1;
     }
-    fail('kernel connection lost and reconnect failed');
   };
+
   const lost = connection => {
     if (connection !== upstream) return;
     upstream = undefined;
-    for (const id of pending) reply({ jsonrpc: '2.0', id, error: { code: -32001, message: 'KERNEL_CONNECTION_LOST' } });
+    const lostRecords = [...pending.values()];
     pending.clear();
+    for (const record of lostRecords) {
+      const safe = safeToRetryMethod(record.method, record.params) && !record.retried;
+      if (safe) {
+        retryQueue.push(record);
+        continue;
+      }
+      stopProgress(record.key);
+      reply(transportLostError(record.id, safeToRetryMethod(record.method, record.params), backoffMaxMs));
+    }
     if (inputEnded) return exit(0);
-    connect();
+    void connect();
   };
 
-  await connect();
-  if (!upstream) return;
-  let buffer = '';
-  input.setEncoding?.('utf8');
+  const lineReader = new BoundedLineReader(maxFrameBytes);
+  const handleClientLine = rawBuffer => {
+    const line = rawBuffer.toString('utf8').trim();
+    if (!line) return;
+    let message;
+    try {
+      message = JSON.parse(line);
+    } catch {
+      reply({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'parse error' } });
+      return;
+    }
+    if (!message || typeof message !== 'object' || Array.isArray(message)) {
+      reply({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'invalid request' } });
+      return;
+    }
+    const denied = filterRequest(line, policy, registeredRefs);
+    if (denied) {
+      reply(denied);
+      return;
+    }
+    let frame = line;
+    if (message.method === 'initialize') {
+      message.params = withBridgeInstance(message.params, instanceId);
+      initialize = message.params;
+      frame = JSON.stringify(message);
+    }
+    if (message.method === 'notifications/cancelled') {
+      const requestId = message.params?.requestId;
+      if (requestId !== undefined) stopProgress(idKey(requestId));
+    }
+    if (message.method && message.id !== undefined) {
+      const key = idKey(message.id);
+      const token = message.params?._meta?.progressToken;
+      pending.set(key, { id: message.id, key, method: message.method, params: message.params, frame, retried: false });
+      if (token !== undefined && token !== null) startProgress(key, token);
+    }
+    forward(frame);
+  };
+
   input.on('data', chunk => {
-    buffer += chunk;
-    let newline;
-    while ((newline = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, newline).trim();
-      buffer = buffer.slice(newline + 1);
-      if (!line) continue;
-      let message;
-      try {
-        message = JSON.parse(line);
-      } catch {
-        reply({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'parse error' } });
+    for (const event of lineReader.push(chunk)) {
+      if (event.type === 'oversized') {
+        reply(frameTooLargeError(extractRpcId(event.prefix), maxFrameBytes));
         continue;
       }
-      if (!message || typeof message !== 'object' || Array.isArray(message)) {
-        reply({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'invalid request' } });
-        continue;
-      }
-      const denied = filterRequest(line, policy, registeredRefs);
-      if (denied) {
-        reply(denied);
-        continue;
-      }
-      if (message.method === 'initialize') initialize = message.params;
-      if (message.method && message.id !== undefined) pending.add(message.id);
-      forward(JSON.stringify(message));
+      handleClientLine(event.data);
     }
   });
   input.on('end', () => {
     inputEnded = true;
+    endResolve?.();
     if (upstream) upstream.socket.end();
-    else exit(0);
+    else if (!connecting) exit(0);
   });
+
+  await connect();
 }
 
 /** Pi extension entry: registers the 2 L1 Sidecar tools over one persistent client. */

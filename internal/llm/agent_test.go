@@ -125,9 +125,9 @@ func TestAgentFailsClosed(t *testing.T) {
 	t.Setenv("ASSET_KERNEL_INNER_API_KEY", "fixture")
 	pool := agentPool(t, gateway.URL)
 	cases := map[string]string{
-		"no model usage": "set -- route-a\n" + callRelay + `echo '{"result":"x","modelUsage":{}}'`,
-		"no model call":  `echo '{"result":"x","modelUsage":{"route-a":{}}}'`,
-		"stdout flood":   `head -c 5000000 /dev/zero | tr '\0' a`,
+		"no model usage":  "set -- route-a\n" + callRelay + `echo '{"result":"x","modelUsage":{}}'`,
+		"no model call":   `echo '{"result":"x","modelUsage":{"route-a":{}}}'`,
+		"stdout flood":    `head -c 5000000 /dev/zero | tr '\0' a`,
 		"bad path":        `curl -s --unix-socket "$RUN/llm.sock" -d '{"model":"route-a"}' http://relay/v1/models >/dev/null; echo '{"result":"x","modelUsage":{"route-a":{}}}'`,
 		"head with query": `curl -sI --unix-socket "$RUN/llm.sock" "http://relay/?leak=1" >/dev/null; set -- route-a; ` + callRelay + `echo '{"result":"x","modelUsage":{"route-a":{}}}'`,
 	}

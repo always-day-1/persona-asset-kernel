@@ -92,7 +92,12 @@ func (k *Kernel) gitCommand(ctx context.Context, dir string, args ...string) *ex
 	return cmd
 }
 
-func safeJoin(base, rel string) (string, error) {
+func safeJoin(base, rel string) (full string, err error) {
+	defer func() {
+		if err != nil {
+			err = WrapHarvestError("safe_join", rel, err)
+		}
+	}()
 	if !filepath.IsLocal(rel) || strings.ContainsAny(rel, "\\\x00\r\n") {
 		return "", errScope
 	}
@@ -105,7 +110,7 @@ func safeJoin(base, rel string) (string, error) {
 	if err != nil || root != filepath.Clean(base) {
 		return "", errScope
 	}
-	full := filepath.Join(root, rel)
+	full = filepath.Join(root, rel)
 	for current := full; current != root; current = filepath.Dir(current) {
 		info, err := os.Lstat(current)
 		if os.IsNotExist(err) {
@@ -126,17 +131,6 @@ func safeJoin(base, rel string) (string, error) {
 func regularFile(info os.FileInfo) bool {
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	return ok && info.Mode().IsRegular() && stat.Nlink == 1
-}
-
-// linkAncestor reports whether rel or one of its parents is a symbolic link
-// inside root, so a refusal can name the cause.
-func linkAncestor(root, rel string) bool {
-	for p := filepath.Clean(rel); p != "." && filepath.IsLocal(p); p = filepath.Dir(p) {
-		if _, err := readLinkObject(root, p); err == nil {
-			return true
-		}
-	}
-	return false
 }
 
 func normalizeRelPath(p string) string {

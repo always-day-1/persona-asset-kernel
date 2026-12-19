@@ -1,8 +1,20 @@
-# Persona Asset Kernel (0.3.9) — 2-Tool Lightweight Sidecar + L2 Native Worker Configuration
+# Persona Asset Kernel — 2-Tool Lightweight Sidecar + L2 Native Worker Configuration
+# Version is defined once in internal/version/version.go and mirrored by
+# persona-extension.json; the release check keeps them in sync.
 # Copy to ~/.config/persona-asset-kernel/config.yaml or point ASSET_KERNEL_CONFIG here.
 # Keep private provider scripts and credentials outside this open-source repository.
 
 version: 1
+
+# Private structured security/operations event log (JSONL, created 0600).
+# Records one sanitized event per l2_worker_run (mode/asset_ref/pool/duration/
+# concurrency/result), each redaction verdict (rule/category counts and payload
+# digest, never source or object values), and security decisions (raw
+# identifier rejection, budget exhaustion, breaker open, final leak block,
+# pool fallback). Aggregate with `persona-asset-kernel stats --log <path>`.
+# The path can also be set with ASSET_KERNEL_SECURITY_LOG.
+audit:
+  security_log: "/var/log/persona-asset-kernel/security-events.jsonl"
 
 # Transport binding:
 #   persona-asset-kernel mcp-serve --l1-socket "$RUNTIME_DIR/l1.sock"
@@ -18,8 +30,6 @@ domains:
   controlled_paths:
     - "/srv/workspace/repos/git.internal.example.com"
     - "/srv/workspace/worktrees/managed"
-  open_hosts:
-    - "github.com"
   # Logical asset handles advertised by `list_assets` and accepted as `asset_ref`
   # in `l2_worker_run`. Host absolute paths, Git URLs, document links, and raw
   # document IDs never cross to L1.
@@ -29,6 +39,14 @@ domains:
     weekly: "example-doc"
   # Optional read-only handles (refuse mode=code while allowing mode=research).
   read_only_refs: []
+  # Optional operator-authored selection cards per registered ref. Description
+  # must be a single line <= 160 characters; keywords are short tokens (<= 40
+  # chars each, <= 12). Both pass the outbound redaction gate before reaching
+  # list_assets; the kernel never scrapes README or documents for these.
+  asset_hints:
+    managed:
+      description: "Primary managed service kernel and MCP sidecar."
+      keywords: ["mcp", "sidecar", "go"]
   # Cloud-document host suffixes whose bare mention never crosses to L1.
   document_hosts:
     - "docs.internal.example.com"
@@ -45,7 +63,6 @@ providers:
 inner_llm:
   require_audit: true
   default_pool: "kernel_worker"
-  reasoning_pool: "kernel_reasoner"
   pools:
     kernel_reasoner:
       kind: "openai_compatible"
@@ -95,6 +112,13 @@ inner_llm:
     #   # agent_settings: "/etc/persona-asset-kernel/agent-settings.json"
     #   max_tokens: 16384
     #   timeout_seconds: 600
+    #   # Deterministic per-tool_result text-block budget for bodies forwarded by
+    #   # the per-session relay. 0 (default) disables rewriting and preserves the
+    #   # exact bytes. A positive value must be >= 1024; oversized blocks are
+    #   # line-aligned head/tail-truncated with failure/stack/file:line anchors
+    #   # recovered from the omitted middle. Enable only after reviewing the
+    #   # tool_result_budget telemetry for the distribution.
+    #   agent_tool_result_max_chars: 0
 
 # Lightweight Sidecar guardrails, L2 worker pool routing, and harvestAgent scope rules.
 sidecar:
@@ -102,10 +126,28 @@ sidecar:
   max_worker_calls: 5
   # Max field-level OutboundRedactionGate rewrite rounds before fail-closed block (default 2, max 3).
   max_redaction_retries: 2
-  # Consecutive OUTBOUND_REDACTION_BLOCKED results (all L1 connections) before
-  # l2_worker_run fails closed for the cooldown; -1 disables.
+  # OUTBOUND_REDACTION_BLOCKED results inside the rolling window (all L1
+  # connections) open the breaker for the cooldown; -1 disables. After the
+  # cooldown a single half-open probe is accepted: success closes the breaker,
+  # another block reopens it. A delivered result never erases window blocks.
+  # Defaults to 5 (v0.3.12 parity); set -1 to explicitly disable the shared breaker.
   redaction_breaker_threshold: 5
   redaction_breaker_cooldown_seconds: 300
+  # Rolling window for block counting (default 600, 30..3600 seconds).
+  redaction_breaker_window_seconds: 600
+  # Daemon-wide cap on concurrent l2_worker_run executions across every
+  # connection/session (agent + synthesis + rewrites + fallback share one
+  # permit; default 32, hard max 512). Calls wait at most the queue timeout.
+  max_concurrent_workers: 32
+  worker_queue_timeout_seconds: 60
+  # Shared wall-clock budget for the whole model phase of one call (agent
+  # session + trajectory synthesis + redaction rewrites + fallback; default
+  # 2400, 60..7200). Fallback is skipped when too little remains.
+  model_phase_budget_seconds: 2400
+  # Independent bounded context for post-model cleanup (HarvestCopyResult and
+  # doc commit), so an expired model budget cannot swallow recovered work
+  # (default 300, 10..1800).
+  cleanup_timeout_seconds: 300
   # Token budget for OutboundRedactionGate compliance rewrites (default 8192).
   rewrite_max_tokens: 8192
   # Default L2 worker pool for research/code and dedicated pool for doc authoring.
@@ -171,8 +213,18 @@ sidecar:
   code_publish: true
   # Enable dual-check compatibility with unmodified legacy non-CJK-aware slash auditors.
   strict_legacy_slash: false
-  # Minimum required self-contained visual cards in doc mode (0 disables card count gate).
+  # Minimum required self-contained visual cards in doc mode. Used as an
+  # advisory lint threshold by default; only a hard gate when doc_craft_enforce
+  # is true.
   min_doc_cards: 0
+  # Treat doc-craft aesthetic checks (first-screen writing, heading depth,
+  # 12x6 tables, fluff, whiteboards, external links, card minimum) as hard
+  # commit gates. Default false: they are non-blocking warnings scoped to the
+  # sections actually changed; integrity gates always block.
+  doc_craft_enforce: false
+  # Bounded concurrency (1..8, default 4) for order-preserving section reads
+  # during doc export and skeleton slot collection.
+  doc_read_concurrency: 4
   # Optional dedicated private 0700 root for temporary L2 code copies, document
   # workspaces, and agent scratch (excluded from same-UID L1 sessions). Defaults
   # to <socketDir>/l2-tmp when serving Unix sockets, $ASSET_KERNEL_L2_TEMP_ROOT
@@ -221,19 +273,11 @@ gates:
   #   - "/opt/offline/go/pkg/mod"
   # go_toolchains:
   #   "1.23": "/opt/sdk/go1.23.12"
-  allowed_commands:
-    - "go"
-    - "cargo"
-    - "python3"
-    - "node"
-    - "tsc"
-    - "pytest"
-    - "npm"
-    - "make"
-  presets:
-    go_test: "go test ./..."
-    go_vet: "go vet ./..."
-    node_test: "node --test"
+  # The legacy gates.allowed_commands / presets / preset_dirs / python_home /
+  # pytest_packages fields are removed from the template: they only fed the
+  # old Recipe layer and never constrained the L2 agent. Old configs still
+  # parse for one compatibility release but emit a deprecation warning and
+  # the fields are ignored.
   byproduct_globs:
     - "__pycache__"
     - "*.pyc"

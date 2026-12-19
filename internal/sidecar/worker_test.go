@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
@@ -23,6 +24,7 @@ import (
 // memoryDocProvider mimics LocalSandboxDocStore with optimistic revision lock,
 // protected sections, and readback verification.
 type memoryDocProvider struct {
+	mu       sync.Mutex
 	docID    string
 	title    string
 	revision int
@@ -44,6 +46,8 @@ func (m *memoryDocProvider) Outline(_ context.Context, docID string) ([]dockerne
 }
 
 func (m *memoryDocProvider) Meta(_ context.Context, docID string) (dockernel.DocMeta, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if docID != m.docID {
 		return dockernel.DocMeta{}, errors.New("DOC_NOT_FOUND")
 	}
@@ -53,11 +57,9 @@ func (m *memoryDocProvider) Meta(_ context.Context, docID string) (dockernel.Doc
 	}, nil
 }
 
-func (m *memoryDocProvider) Move(_ context.Context, _, _ string) (dockernel.MoveResult, error) {
-	return dockernel.MoveResult{}, errors.New("UNSUPPORTED")
-}
-
 func (m *memoryDocProvider) Patch(_ context.Context, req dockernel.PatchRequest) (dockernel.PatchResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if req.ExpectedRevision != strconv.Itoa(m.revision) {
 		return dockernel.PatchResult{}, errors.New("DOC_BASE_CHANGED")
 	}
@@ -78,6 +80,8 @@ func (m *memoryDocProvider) Patch(_ context.Context, req dockernel.PatchRequest)
 }
 
 func (m *memoryDocProvider) ReadSection(_ context.Context, docID, sectionID string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if docID != m.docID {
 		return "", errors.New("DOC_NOT_FOUND")
 	}
@@ -521,7 +525,7 @@ func TestWorkerDocAgentMultiTurnSandboxAndRecovery(t *testing.T) {
 					t.Fatalf("expected doc agent MaxTurns=%d, got %d", defaultDocMaxTurns, req.Agent.MaxTurns)
 				}
 				// Verify protected section and fixtures are passed as read-only ExtraMounts.
-				if !strings.Contains(req.SystemPrompt, `Editable section files (MUST ALL be substantively written): ["sections/blk_001.md"]`) {
+				if !strings.Contains(req.SystemPrompt, `Editable section files: ["sections/blk_001.md"].`) {
 					t.Fatal("expected only the editable root in the required file list")
 				}
 				var foundProt, foundChild, foundFix bool
@@ -545,7 +549,7 @@ func TestWorkerDocAgentMultiTurnSandboxAndRecovery(t *testing.T) {
 					`<svg viewBox="0 0 600 200"><text>A</text></svg>` + "\n" +
 					`<svg viewBox="0 0 600 200"><text>B</text></svg>`
 				_ = os.WriteFile(filepath.Join(workDir, "sections", "blk_001.md"), []byte(newSec), 0o600)
-				check, err := dockernel.CheckWorkspaceDir(workDir, 0)
+				check, err := dockernel.CheckWorkspaceDir(workDir, 0, false)
 				if err != nil || !check.Passed || len(check.UnchangedSections) != 0 {
 					t.Fatalf("doc-check: %+v err=%v", check, err)
 				}
@@ -891,7 +895,23 @@ func TestWorkerSynthesizesFromToolTrajectoryWhenAssistantNotesEmpty(t *testing.T
 	if !strings.Contains(capturedCodeSynthPrompt, "pass 30, fail 0, skipped 0") {
 		t.Fatalf("code synthesis prompt missing Bash test summary: %s", capturedCodeSynthPrompt)
 	}
-	if cOut.Payload["status"] != "OK" {
-		t.Fatalf("expected OK synthesized code payload, got %+v", cOut.Payload)
+	// The trajectory synthesis still runs and feeds the tool notes, but an
+	// error_max_turns session whose "30 passed" claim exists only as free text
+	// (no structured test runs) is not a complete verification closure: the
+	// final deterministic reconcile downgrades the synthetic OK to PARTIAL.
+	if cOut.Payload["status"] != "PARTIAL" {
+		t.Fatalf("expected reconciled PARTIAL for synthesized code session, got %+v", cOut.Payload["status"])
+	}
+	if cOut.Payload["status_reconciled"] != "code_closure_blocked" {
+		t.Fatalf("expected code_closure_blocked reconciliation, got %+v", cOut.Payload["status_reconciled"])
+	}
+	ver, _ := cOut.Payload["verification"].(map[string]any)
+	blockers, _ := ver["closure_blockers"].([]closureBlocker)
+	var codes []string
+	for _, b := range blockers {
+		codes = append(codes, b.Code)
+	}
+	if !slices.Contains(codes, "session_incomplete") || !slices.Contains(codes, "test_run_missing") {
+		t.Fatalf("expected session_incomplete+test_run_missing blockers, got %v", codes)
 	}
 }

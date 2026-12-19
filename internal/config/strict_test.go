@@ -1,19 +1,23 @@
 package config
 
 import (
-	"slices"
 	"strings"
 	"testing"
 )
 
-func TestGateDefaultsOnlyAllowGo(t *testing.T) {
+// The old allowed_commands default only fed the removed Recipe execution
+// layer and never constrained the L2 agent, so it is no longer seeded.
+func TestGateDefaultsDropDeadCommandAllowlist(t *testing.T) {
 	parsed, err := ParseBytes([]byte("gates:\n  presets: {}"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, cfg := range []*Config{Default(), parsed} {
-		if !slices.Equal(cfg.Gates.AllowedCommands, []string{"go"}) {
-			t.Fatalf("unsafe gate defaults: %v", cfg.Gates.AllowedCommands)
+		if len(cfg.Gates.AllowedCommands) != 0 {
+			t.Fatalf("dead allowed_commands should not be defaulted: %v", cfg.Gates.AllowedCommands)
+		}
+		if len(cfg.Gates.ByproductGlobs) == 0 {
+			t.Fatal("live byproduct globs default must remain")
 		}
 	}
 }
@@ -24,9 +28,6 @@ func TestStrictSecurityConfig(t *testing.T) {
 		`{"domains":{"controlled_paths":["../source"]}}`,
 		`{"domains":{"controlled_docs":["*"]}}`,
 		`{"domains":{"allowed_folders":[""]}}`,
-		`{"gates":{"allowed_commands":["go","sh"]}}`,
-		`{"gates":{"presets":{"go_test":"go test -exec=other ./..."}}}`,
-		`{"gates":{"presets":{"go_test":"go vet ./..."}}}`,
 	} {
 		if _, err := ParseBytes([]byte(raw)); err == nil {
 			t.Errorf("unsafe policy accepted: %s", raw)

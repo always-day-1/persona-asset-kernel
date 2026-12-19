@@ -192,17 +192,26 @@ func TestConcurrentWorkerBudgetNeverOverIssued(t *testing.T) {
 		}
 	}
 	close(release)
-	var used []int
+	var seqs []int
 	for _, r := range sess.read(t, cfg.Sidecar.MaxWorkerCalls) {
 		budget, _ := r.Result.StructuredContent["worker_budget"].(map[string]any)
 		if r.code() != "OK" || budget == nil {
 			t.Fatalf("accepted call %s: %s", r.ID, r.code())
 		}
-		used = append(used, int(budget["used"].(float64)))
+		// At completion all five reservations exist, so the live shared
+		// snapshot reports used=5/remaining=0 on every frame; the call's own
+		// reservation number is preserved separately as reservation_seq.
+		if budget["used"].(float64) != 5 || budget["remaining"].(float64) != 0 {
+			t.Fatalf("concurrent completion budget must be the live 5/0 snapshot, got %+v", budget)
+		}
+		if budget["scope"] != "daemon_process" {
+			t.Fatalf("worker_budget scope=%v want daemon_process", budget["scope"])
+		}
+		seqs = append(seqs, int(budget["reservation_seq"].(float64)))
 	}
-	slices.Sort(used)
-	if !slices.Equal(used, []int{1, 2, 3, 4, 5}) {
-		t.Fatalf("budget slots %v, want each of 1..5 exactly once", used)
+	slices.Sort(seqs)
+	if !slices.Equal(seqs, []int{1, 2, 3, 4, 5}) {
+		t.Fatalf("reservation_seq values %v, want each of 1..5 exactly once", seqs)
 	}
 	if got := worker.started.Load(); got != int64(cfg.Sidecar.MaxWorkerCalls) {
 		t.Fatalf("worker dispatched %d times, max_worker_calls %d", got, cfg.Sidecar.MaxWorkerCalls)
@@ -245,10 +254,13 @@ func TestConcurrentRedactionBreakerAcrossAndWithinSessions(t *testing.T) {
 		}
 	}
 	srv.breaker.mu.Lock()
-	streak, open := srv.breaker.streak, !srv.breaker.openUntil.IsZero()
+	state, generation := srv.breaker.state, srv.breaker.generation
 	srv.breaker.mu.Unlock()
-	if streak != perSession*sessions || streak < threshold || !open {
-		t.Fatalf("breaker streak %d open %v after %d concurrent blocks (threshold %d)", streak, open, perSession*sessions, threshold)
+	// The first threshold blocks open the breaker and bump the generation;
+	// records from the remaining concurrent accepts carry the stale generation
+	// and are ignored by design (late results cannot extend the new epoch).
+	if state != breakerOpen || generation < 2 {
+		t.Fatalf("breaker state %v generation %d after %d concurrent blocks (threshold %d)", state, generation, perSession*sessions, threshold)
 	}
 	assertToolErrorCode(t, callFresh(srv), CodeRedactionCircuitOpen)
 	if got := worker.started.Load(); got != perSession*sessions {
@@ -347,32 +359,77 @@ func TestInflightCallsBoundedPerSession(t *testing.T) {
 }
 
 func TestCancelledNotificationStopsOnlyThatCall(t *testing.T) {
+	slowStarted := make(chan struct{})
+	var slowOnce sync.Once
 	worker := &ctxWorker{run: func(ctx context.Context, req SidecarWorkerRequest) (SidecarWorkerResult, error) {
 		if req.TaskBrief == "slow" {
+			slowOnce.Do(func() { close(slowStarted) })
 			select {
 			case <-ctx.Done():
-				return SidecarWorkerResult{}, errors.New("CANCELLED")
+				// The real agent path returns the context.Canceled sentinel
+				// (possibly wrapped); the kernel must normalize it to the
+				// unified REQUEST_CANCELLED code.
+				return SidecarWorkerResult{}, context.Canceled
 			case <-time.After(5 * time.Second):
 				return okPayload("not cancelled"), nil
 			}
 		}
 		time.Sleep(100 * time.Millisecond)
-		return okPayload("核实完成"), ctx.Err()
+		return okPayload("核实完成"), nil
 	}}
 	srv := NewServer(newSidecarTestConfig(), nil, nil, worker)
 	sess := startStdio(t, srv, nil)
 	start := time.Now()
-	sess.send(t, workerCall("slow-1", "slow"), workerCall(2, "fast"),
-		map[string]any{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": map[string]any{"requestId": "slow-1"}})
-	got := map[string]string{}
-	for _, r := range sess.read(t, 2) {
-		got[string(r.ID)] = r.code()
+	sess.send(t, workerCall("slow-1", "slow"), workerCall(2, "fast"))
+	select {
+	case <-slowStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("slow call never entered the worker")
 	}
-	if got[`"slow-1"`] != "CANCELLED" || got["2"] != "OK" {
-		t.Fatalf("cancel must reach only the named call: %v", got)
+	// Cancel only the named, already-running call.
+	sess.send(t, map[string]any{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": map[string]any{"requestId": "slow-1"}})
+	got := map[string]wireResp{}
+	for _, r := range sess.read(t, 2) {
+		got[string(r.ID)] = r
+	}
+	slow := got[`"slow-1"`]
+	if slow.code() != "REQUEST_CANCELLED" || got[`"2"`].code() != "OK" {
+		t.Fatalf("cancel must reach only the named call: %v / %v", slow.code(), got[`"2"`].code())
+	}
+	sc := slow.Result.StructuredContent
+	if sc["code"] != "REQUEST_CANCELLED" {
+		t.Fatalf("structured code=%v want REQUEST_CANCELLED: %+v", sc["code"], sc)
+	}
+	if sc["started"] != true || sc["budget_reserved"] != true {
+		t.Fatalf("executing cancel must carry started=true/budget_reserved=true: %+v", sc)
+	}
+	budget, _ := sc["worker_budget"].(map[string]any)
+	if budget == nil || budget["scope"] != "daemon_process" {
+		t.Fatalf("cancel frame must carry live daemon_process budget: %+v", sc["worker_budget"])
 	}
 	if time.Since(start) > 2*time.Second {
 		t.Fatal("cancelled call was not interrupted")
+	}
+}
+
+// TestCancelledWrappedContextCanceledMapsToUnifiedCode pins the wrapped-agent
+// error chain (fmt.Errorf("agent: %w", context.Canceled)) to the same unified
+// code as the bare sentinel.
+func TestCancelledWrappedContextCanceledMapsToUnifiedCode(t *testing.T) {
+	worker := &stubSidecarWorker{fn: func(SidecarWorkerRequest) (SidecarWorkerResult, error) {
+		return SidecarWorkerResult{}, fmt.Errorf("agent session stopped: %w", context.Canceled)
+	}}
+	srv := NewServer(newSidecarTestConfig(), nil, nil, worker)
+	ctx := withSession(context.Background())
+	resp := wpCall(t, srv, ctx, "l2_worker_run", map[string]any{
+		"mode": "research", "asset_ref": "repo_main", "task_brief": "slow",
+	})
+	code, sc, _ := wpErrorStruct(t, resp)
+	if code != "REQUEST_CANCELLED" {
+		t.Fatalf("wrapped cancel code=%s want REQUEST_CANCELLED", code)
+	}
+	if sc["started"] != true || sc["budget_reserved"] != true {
+		t.Fatalf("wrapped cancel must carry started/budget_reserved: %+v", sc)
 	}
 }
 
