@@ -335,7 +335,8 @@ func isPython3MinorBinaryName(name string) bool {
 	if !strings.HasPrefix(name, "python3.") {
 		return false
 	}
-	return extractPython3Minor(strings.TrimPrefix(name, "python")) != ""
+	minor := extractPython3Minor(strings.TrimPrefix(name, "python"))
+	return minor != "" && "python"+minor == name
 }
 
 // parsePyvenvCfg extracts `home = <dir>` and optional Python 3 minor version
@@ -424,16 +425,15 @@ func resolvePyvenvHomeBasePrefix(rawHome, minorVersion, venvDir, realPy string, 
 	if pathHasPrefixOS(realHome, venvDir) || isSystemMountedPythonDir(realHome) {
 		return "", nil
 	}
-	if prefix, perr := pythonBasePrefixFromBinDir(realHome, venvDir, roots); perr == nil {
-		return prefix, nil
-	}
-	// Support trusted shim/symlink bin directories (e.g., ~/.local/bin,
-	// /opt/homebrew/bin, versioned Homebrew opt bin dirs, CommandLineTools/usr/bin)
-	// whose python3 or python3.<minor> executable resolves to a trusted system
-	// or custom base Python prefix.
+	// Prefer resolving an explicit candidate interpreter inside realHome before
+	// falling back to directory-only prefix derivation. Dual-lib layouts such as
+	// Homebrew Python 3.14 place lib/python3.14 both directly under the Cellar
+	// version root and inside Frameworks/Python.framework/Versions/3.14; checking
+	// the candidate interpreter first verifies canonical path & file identity and
+	// derives the base prefix from the same interpreter as bin/python3.
 	var candidates []string
 	appendCandidate := func(name string) {
-		if name == "" || slices.Contains(candidates, name) {
+		if name == "" || strings.ContainsAny(name, `/\`) || name == "." || name == ".." || slices.Contains(candidates, name) {
 			return
 		}
 		candidates = append(candidates, name)
@@ -446,7 +446,14 @@ func resolvePyvenvHomeBasePrefix(rawHome, minorVersion, venvDir, realPy string, 
 	}
 	if minorVersion != "" {
 		appendCandidate("python" + minorVersion)
-	} else if pyInVenv {
+	} else {
+		if !pyInVenv {
+			if linkTarget, lerr := os.Readlink(filepath.Join(venvDir, "bin", "python3")); lerr == nil {
+				if targetBase := filepath.Base(linkTarget); isPython3MinorBinaryName(targetBase) {
+					appendCandidate(targetBase)
+				}
+			}
+		}
 		if entries, derr := os.ReadDir(filepath.Join(venvDir, "bin")); derr == nil {
 			for _, entry := range entries {
 				if isPython3MinorBinaryName(entry.Name()) {
@@ -456,11 +463,22 @@ func resolvePyvenvHomeBasePrefix(rawHome, minorVersion, venvDir, realPy string, 
 		}
 	}
 	appendCandidate("python3")
+	if !pyInVenv {
+		if base := filepath.Base(realPy); strings.EqualFold(base, "python") {
+			appendCandidate(base)
+		}
+	}
 	for _, name := range candidates {
 		candPath := filepath.Join(realHome, name)
+		if _, lstatErr := os.Lstat(candPath); lstatErr != nil {
+			if errors.Is(lstatErr, os.ErrNotExist) {
+				continue
+			}
+			return "", fmt.Errorf("gates.python_venv: pyvenv.cfg home interpreter %s: %w", name, lstatErr)
+		}
 		homePy, rerr := resolveTrustedPathComponentByComponent(candPath, roots)
 		if rerr != nil {
-			continue
+			return "", fmt.Errorf("gates.python_venv: pyvenv.cfg home interpreter %s: %w", name, rerr)
 		}
 		if isSensitiveHostPath(homePy) || overlapsAnyRoot(homePy, roots) {
 			return "", errors.New("gates.python_venv: pyvenv.cfg home interpreter is untrusted")
@@ -471,12 +489,27 @@ func resolvePyvenvHomeBasePrefix(rawHome, minorVersion, venvDir, realPy string, 
 		}
 		info, lerr := os.Lstat(homePy)
 		if lerr != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 || !trustedFileInDir(homePyDir, info) {
-			continue
+			return "", errors.New("gates.python_venv: pyvenv.cfg home interpreter is not a trusted executable")
 		}
-		if pathHasPrefixOS(homePy, venvDir) || isSystemMountedPython(homePy) {
+		if !pyInVenv && sameResolvedPath(homePy, realPy) {
+			if isSystemMountedPython(realPy) {
+				return "", nil
+			}
+			return pythonBasePrefix(realPy, venvDir, roots)
+		}
+		if pathHasPrefixOS(homePy, venvDir) {
+			return "", nil
+		}
+		if isSystemMountedPython(homePy) {
+			if !pyInVenv && !isSystemMountedPython(realPy) {
+				return "", errors.New("gates.python_venv: pyvenv.cfg home disagrees with bin/python3 base interpreter prefix")
+			}
 			return "", nil
 		}
 		return pythonBasePrefix(homePy, venvDir, roots)
+	}
+	if prefix, perr := pythonBasePrefixFromBinDir(realHome, venvDir, roots); perr == nil {
+		return prefix, nil
 	}
 	return "", errors.New("gates.python_venv: cannot establish trusted base interpreter prefix from pyvenv.cfg home")
 }

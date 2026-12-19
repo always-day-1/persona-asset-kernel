@@ -108,7 +108,7 @@ persona-asset-kernel stats --log /var/log/persona-asset-kernel/security-events.j
 persona-asset-kernel stats --log security-events.jsonl --json
 ```
 
-旧字段 `inner_llm.reasoning_pool`、`domains.open_hosts`、`gates.allowed_commands/presets/preset_dirs/python_home/pytest_packages` 已无执行路径，当前版本仍接受但输出 deprecation warning 并忽略；新配置请直接删除（离线 Python 虚拟环境请改用 `gates.python_venv`）。
+旧字段 `inner_llm.reasoning_pool`、`domains.open_hosts`、`gates.allowed_commands/presets/preset_dirs/python_home/pytest_packages` 已无执行路径，当前版本仍接受但输出 deprecation warning 并忽略；新配置请直接删除（离线 Python 虚拟环境请改用 `gates.python_venv`；macOS 支持 Homebrew、Python.org `/Library/Frameworks/Python.framework`、CommandLineTools 与非组可写自定义前缀，位于组可写 `/Applications` 下的 `Xcode.app` 内置 Python 会按目录信任规则拒绝）。
 
 ### 3. 双宿主接入
 

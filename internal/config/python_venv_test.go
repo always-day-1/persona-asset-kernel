@@ -768,4 +768,185 @@ func TestPythonRuntimeVersionedOnlyCopiesShimAndEmptyRoots(t *testing.T) {
 			t.Fatalf("BasePrefix = %q, want %q", info.BasePrefix, fwVersion)
 		}
 	})
+
+	// 5. Dual-layer lib/python3.14 layout (e.g. Homebrew Python 3.14.x): both the
+	//    outer Cellar version root AND the inner Frameworks/Python.framework/Versions/3.14
+	//    directory contain lib/python3.14, while sys.base_prefix is the inner framework.
+	//    Default symlink mode (both python3.14 and python3 entries) and --copies must
+	//    derive the inner framework prefix, while genuine home/interpreter mismatches
+	//    and poisoned home interpreters remain fail-closed.
+	cellar314 := filepath.Join(realBase, "cellar", "python-3.14", "3.14.7")
+	cellar314Bin := filepath.Join(cellar314, "bin")
+	cellar314LibexecBin := filepath.Join(cellar314, "libexec", "bin")
+	fwVersion314 := filepath.Join(cellar314, "Frameworks", "Python.framework", "Versions", "3.14")
+	fwBin314 := filepath.Join(fwVersion314, "bin")
+	fwMacOS314 := filepath.Join(fwVersion314, "Resources", "Python.app", "Contents", "MacOS")
+	for _, d := range []string{
+		cellar314Bin,
+		cellar314LibexecBin,
+		filepath.Join(cellar314, "lib", "python3.14", "site-packages"),
+		fwBin314,
+		fwMacOS314,
+		filepath.Join(fwVersion314, "lib", "python3.14"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fwPy314 := filepath.Join(fwMacOS314, "Python")
+	if err := os.WriteFile(fwPy314, []byte("#!/bin/sh\necho hb-py314\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../Resources/Python.app/Contents/MacOS/Python", filepath.Join(fwBin314, "python3.14")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../Frameworks/Python.framework/Versions/3.14/bin/python3.14", filepath.Join(cellar314Bin, "python3.14")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../Frameworks/Python.framework/Versions/3.14/bin/python3.14", filepath.Join(cellar314Bin, "python3")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../Frameworks/Python.framework/Versions/3.14/bin/python3.14", filepath.Join(cellar314LibexecBin, "python3")); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("dual_lib_default_symlink_python314", func(t *testing.T) {
+		venvDir := filepath.Join(realBase, "venv-dual-lib-link-314")
+		if err := os.MkdirAll(filepath.Join(venvDir, "bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(cellar314Bin, "python3.14"), filepath.Join(venvDir, "bin", "python3.14")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("python3.14", filepath.Join(venvDir, "bin", "python3")); err != nil {
+			t.Fatal(err)
+		}
+		cfgText := "home = " + cellar314Bin + "\ninclude-system-site-packages = false\nversion = 3.14.7\n"
+		if err := os.WriteFile(filepath.Join(venvDir, "pyvenv.cfg"), []byte(cfgText), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		info, err := (GatesConfig{PythonVenv: venvDir}).PythonRuntime(roots)
+		if err != nil {
+			t.Fatalf("dual-lib default symlink (python3.14) rejected: %v", err)
+		}
+		if info.BasePrefix != fwVersion314 || info.RealPython != fwPy314 {
+			t.Fatalf("got %+v, want BasePrefix=%q RealPython=%q", info, fwVersion314, fwPy314)
+		}
+	})
+
+	t.Run("dual_lib_default_symlink_python3_entry", func(t *testing.T) {
+		venvDir := filepath.Join(realBase, "venv-dual-lib-link-py3")
+		makeFakePythonVenv(t, venvDir, filepath.Join(cellar314LibexecBin, "python3"))
+		cfgText := "home = " + cellar314LibexecBin + "\ninclude-system-site-packages = false\nversion = 3.14.7\n"
+		if err := os.WriteFile(filepath.Join(venvDir, "pyvenv.cfg"), []byte(cfgText), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		info, err := (GatesConfig{PythonVenv: venvDir}).PythonRuntime(roots)
+		if err != nil {
+			t.Fatalf("dual-lib default symlink (libexec/bin/python3) rejected: %v", err)
+		}
+		if info.BasePrefix != fwVersion314 || info.RealPython != fwPy314 {
+			t.Fatalf("got %+v, want BasePrefix=%q RealPython=%q", info, fwVersion314, fwPy314)
+		}
+	})
+
+	t.Run("dual_lib_direct_framework_bin_symlink", func(t *testing.T) {
+		// Also cover Homebrew's direct framework launcher binary layout where
+		// Frameworks/Python.framework/Versions/3.14/bin/python3.14 is a regular
+		// executable (1 hop below Versions/3.14) while outer Cellar also has lib/python3.14.
+		directCellar := filepath.Join(realBase, "cellar", "python-direct-3.14", "3.14.7")
+		directBin := filepath.Join(directCellar, "bin")
+		directFwVer := filepath.Join(directCellar, "Frameworks", "Python.framework", "Versions", "3.14")
+		directFwBin := filepath.Join(directFwVer, "bin")
+		for _, d := range []string{
+			directBin,
+			filepath.Join(directCellar, "lib", "python3.14", "site-packages"),
+			directFwBin,
+			filepath.Join(directFwVer, "lib", "python3.14"),
+		} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		directFwPy := filepath.Join(directFwBin, "python3.14")
+		if err := os.WriteFile(directFwPy, []byte("#!/bin/sh\necho hb-direct-314\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("../Frameworks/Python.framework/Versions/3.14/bin/python3.14", filepath.Join(directBin, "python3.14")); err != nil {
+			t.Fatal(err)
+		}
+		venvDir := filepath.Join(realBase, "venv-dual-lib-direct-314")
+		makeFakePythonVenv(t, venvDir, filepath.Join(directBin, "python3.14"))
+		cfgText := "home = " + directBin + "\ninclude-system-site-packages = false\nversion = 3.14.7\n"
+		if err := os.WriteFile(filepath.Join(venvDir, "pyvenv.cfg"), []byte(cfgText), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		info, err := (GatesConfig{PythonVenv: venvDir}).PythonRuntime(roots)
+		if err != nil {
+			t.Fatalf("dual-lib direct framework bin symlink rejected: %v", err)
+		}
+		if info.BasePrefix != directFwVer || info.RealPython != directFwPy {
+			t.Fatalf("got %+v, want BasePrefix=%q RealPython=%q", info, directFwVer, directFwPy)
+		}
+	})
+
+	t.Run("dual_lib_copies_control", func(t *testing.T) {
+		venvDir := filepath.Join(realBase, "venv-dual-lib-copies")
+		makeFakePythonVenv(t, venvDir, "")
+		cfgText := "home = " + cellar314Bin + "\ninclude-system-site-packages = false\nversion = 3.14.7\n"
+		if err := os.WriteFile(filepath.Join(venvDir, "pyvenv.cfg"), []byte(cfgText), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		info, err := (GatesConfig{PythonVenv: venvDir}).PythonRuntime(roots)
+		if err != nil {
+			t.Fatalf("dual-lib --copies control rejected: %v", err)
+		}
+		if info.BasePrefix != fwVersion314 {
+			t.Fatalf("BasePrefix = %q, want %q", info.BasePrefix, fwVersion314)
+		}
+	})
+
+	t.Run("dual_lib_genuine_mismatch_still_rejected", func(t *testing.T) {
+		// bin/python3 points to 3.11 framework while pyvenv.cfg home points to 3.14 Cellar.
+		venvDir := filepath.Join(realBase, "venv-dual-lib-mismatch")
+		makeFakePythonVenv(t, venvDir, filepath.Join(cellarBin, "python3.11"))
+		cfgText := "home = " + cellar314Bin + "\ninclude-system-site-packages = false\nversion = 3.14.7\n"
+		if err := os.WriteFile(filepath.Join(venvDir, "pyvenv.cfg"), []byte(cfgText), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := (GatesConfig{PythonVenv: venvDir}).PythonRuntime(roots); err == nil {
+			t.Fatalf("genuine dual-lib home mismatch unexpectedly accepted: %+v", got)
+		} else if !strings.Contains(err.Error(), "disagrees") {
+			t.Fatalf("unexpected mismatch error: %v", err)
+		}
+
+		// Poisoned candidate interpreter inside a dual-lib home must fail closed
+		// rather than falling back to outer lib/python3.14 directory derivation.
+		poisonCellar := filepath.Join(realBase, "cellar", "poison-3.14", "3.14.7")
+		poisonBin := filepath.Join(poisonCellar, "bin")
+		if err := os.MkdirAll(poisonBin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(poisonCellar, "lib", "python3.14"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		evilPy := filepath.Join(roots[0], "evil-py")
+		if err := os.MkdirAll(roots[0], 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(evilPy, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(evilPy, filepath.Join(poisonBin, "python3.14")); err != nil {
+			t.Fatal(err)
+		}
+		poisonVenv := filepath.Join(realBase, "venv-dual-lib-poison")
+		makeFakePythonVenv(t, poisonVenv, "")
+		if err := os.WriteFile(filepath.Join(poisonVenv, "pyvenv.cfg"), []byte("home = "+poisonBin+"\nversion = 3.14.7\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := (GatesConfig{PythonVenv: poisonVenv}).PythonRuntime(roots); err == nil {
+			t.Fatalf("poisoned dual-lib home interpreter unexpectedly accepted: %+v", got)
+		}
+	})
 }
