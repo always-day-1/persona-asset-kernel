@@ -19,6 +19,9 @@ type Kernel struct {
 	wtLocks            map[string]*sync.Mutex
 	roots              map[string]os.FileInfo
 	onWorktreeLockWait func(root string)
+	// modCacheWarn, when set, receives the aggregated modcache-skip warning
+	// instead of stderr (tests only).
+	modCacheWarn modCacheWarnSink
 }
 
 func New(cfg *config.Config, llmClient llm.Client) *Kernel {

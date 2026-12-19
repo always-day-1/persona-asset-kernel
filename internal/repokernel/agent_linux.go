@@ -62,12 +62,11 @@ func (k *Kernel) agentLauncherWithMode(work, workdir string, readOnly bool) func
 			env = append(env, "GOROOT=/sdk", "GOCACHE=/tmp/gocache", "GOPATH=/tmp/gopath", "GOTOOLCHAIN=local",
 				"GOENV=off", "GOWORK=off", "GOPROXY=off", "GOSUMDB=off", "GONOSUMDB=*", "GOTELEMETRY=off",
 				"GOFLAGS=-buildvcs=false -mod=readonly")
-			for _, candidate := range k.cfg.Gates.ModCacheDir {
-				if k.runtimeDir(filepath.Join(candidate, "cache", "download")) == nil {
-					args = append(args, "--ro-bind", candidate, "/modules")
-					env = append(env, "GOMODCACHE=/modules")
-					break
-				}
+			if modCache, skipped := k.selectModCacheDir(); modCache != "" {
+				args = append(args, "--ro-bind", modCache, "/modules")
+				env = append(env, "GOMODCACHE=/modules")
+			} else if len(k.cfg.Gates.ModCacheDir) > 0 {
+				k.warnModCacheSkipped(skipped)
 			}
 		}
 		if nodeBin, err := k.cfg.Gates.ConfiguredTool("node", k.cfg.Domains.ControlledPaths); err == nil && nodeBin != "" {

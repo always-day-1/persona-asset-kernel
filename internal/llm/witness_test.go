@@ -3,7 +3,6 @@ package llm
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,62 +13,6 @@ import (
 
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
 )
-
-func TestBindTraceArtifactsStrict(t *testing.T) {
-	art := hexSHA([]byte("artifact"))
-	other := hexSHA([]byte("earlier run"))
-
-	t.Setenv("ASSET_KERNEL_LLM_TRACE_FILE", "")
-	if err := BindTraceArtifacts([]string{"t/turn-1"}, art); !errors.Is(err, ErrTraceDisabled) {
-		t.Fatalf("disabled trace must be reported, got %v", err)
-	}
-
-	dir := t.TempDir()
-	tracePath := filepath.Join(dir, "trace.jsonl")
-	t.Setenv("ASSET_KERNEL_LLM_TRACE_FILE", tracePath)
-	if err := BindTraceArtifacts([]string{"t/turn-1"}, art); err == nil || !strings.Contains(err.Error(), "TRACE_BIND_READ_FAILED") {
-		t.Fatalf("missing trace file must fail, got %v", err)
-	}
-	if err := BindTraceArtifacts(nil, art); err == nil {
-		t.Fatal("empty tag list must fail")
-	}
-
-	lines := []string{
-		`{"trace_tag":"t/turn-1","attempt":1,"attempt_status":"error","error":"status 502","artifact_sha256":""}`,
-		`{"trace_tag":"old/turn-1","attempt":1,"artifact_sha256":""}`,
-		`{"trace_tag":"reused/turn-1","attempt":1,"attempt_status":"ok","artifact_sha256":"` + other + `"}`,
-	}
-	write := func(ls []string) {
-		if err := os.WriteFile(tracePath, []byte(strings.Join(ls, "\n")+"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	write(lines)
-	// Only an error attempt matches: nothing successful to bind.
-	if err := BindTraceArtifacts([]string{"t/turn-1"}, art); err == nil || !strings.Contains(err.Error(), "TRACE_BIND_NO_MATCH") {
-		t.Fatalf("error-only attempts must not count, got %v", err)
-	}
-	// A line bound by an earlier run is never rewritten.
-	if err := BindTraceArtifacts([]string{"reused/turn-1"}, art); err == nil {
-		t.Fatal("rebinding a line bound to another digest must fail")
-	}
-	// Legacy lines without attempt_status count when they have no error.
-	if n, err := BindTraceArtifactsCount([]string{"old/turn-1"}, art); err != nil || n != 1 {
-		t.Fatalf("legacy success line must bind, n=%d err=%v", n, err)
-	}
-	// Idempotent rebinding of the same digest still counts.
-	if n, err := BindTraceArtifactsCount([]string{"old/turn-1"}, art); err != nil || n != 1 {
-		t.Fatalf("idempotent bind must count, n=%d err=%v", n, err)
-	}
-	recs := readTraceLines(t, tracePath)
-	if recs[0]["artifact_sha256"] != "" || recs[1]["artifact_sha256"] != art || recs[2]["artifact_sha256"] != other {
-		t.Fatalf("unexpected bound state: %v", recs)
-	}
-	write(append(lines, `{not json`))
-	if err := BindTraceArtifacts([]string{"old/turn-1"}, art); err == nil || !strings.Contains(err.Error(), "TRACE_BIND_CORRUPT_LINE") {
-		t.Fatalf("corrupt trace must fail, got %v", err)
-	}
-}
 
 // Every HTTP attempt (including a retried 502) gets its own witness written
 // before the request, and the trace line carries its digest and status.
@@ -94,8 +37,8 @@ func TestWitnessPerRetryAttempt(t *testing.T) {
 		"p": {Kind: "openai_compatible", Endpoint: srv.URL, Model: "m", MaxTokens: 32, TimeoutSeconds: 10},
 	}})
 	src := []byte("package a\n\nfunc A() {}\n")
-	wit := &InputWitness{}
-	sum := wit.AddBlob(src)
+	sum := SHA256Hex(src)
+	wit := &InputWitness{Blobs: map[string][]byte{sum: append([]byte(nil), src...)}}
 	wit.Entries = []InputWitnessEntry{{
 		Path: "a.go", Mode: "full", WorktreeFileSHA256: sum, SourceBytes: len(src), SourceLines: 3,
 		RawSliceSHA256: sum, RawBytes: len(src), EffectiveStartLine: 1, EffectiveEndLine: 3,
@@ -103,7 +46,7 @@ func TestWitnessPerRetryAttempt(t *testing.T) {
 	}}
 	audit := BuildSliceAudit([]SliceAuditEntry{{Path: "a.go", Mode: "full", StartLine: 1, EndLine: 3, SliceSHA256: sum}}, false)
 	audit.Witness = wit
-	resp, err := router.Complete(WithTraceAudit(context.Background(), audit), CompletionRequest{SystemPrompt: "s", UserPrompt: string(src), TraceTag: "pkt/turn-1"})
+	resp, err := router.Complete(context.WithValue(context.Background(), traceAuditKey{}, NormalizeTraceAudit(audit)), CompletionRequest{SystemPrompt: "s", UserPrompt: string(src), TraceTag: "pkt/turn-1"})
 	if err != nil || resp.Attempts != 2 || resp.FailedAttempts != 1 {
 		t.Fatalf("expected 2 attempts with 1 failure, got %+v err=%v", resp, err)
 	}
@@ -173,15 +116,5 @@ func TestWitnessWriteFailureFailsClosed(t *testing.T) {
 	recs := readTraceLines(t, tracePath)
 	if len(recs) != 1 || recs[0]["attempt_status"] != AttemptStatusError || recs[0]["witness_sha256"] != "" {
 		t.Fatalf("failed witness attempt must be traced as error: %v", recs)
-	}
-}
-
-func TestAttemptTallyCountsUnreportedClients(t *testing.T) {
-	var tl AttemptTally
-	tl.Add(CompletionResponse{}, nil)
-	tl.Add(CompletionResponse{}, errors.New("boom"))
-	tl.Add(CompletionResponse{Attempts: 3, FailedAttempts: 2}, nil)
-	if tl.Total != 5 || tl.Failed != 3 {
-		t.Fatalf("unexpected tally %+v", tl)
 	}
 }

@@ -128,7 +128,7 @@ func TestBridgePreflightMatchesSharedCasesAndCredentials(t *testing.T) {
 
 	for _, safe := range cases.Allow {
 		raw, _ := json.Marshal(map[string]any{"mode": "research", "asset_ref": "main", "task_brief": safe})
-		if PreflightL1Args(raw, policy) {
+		if PreflightL1ArgsField(raw, policy) != "" {
 			t.Fatalf("false positive preflight block on %q", safe)
 		}
 	}
@@ -141,12 +141,12 @@ func TestBridgePreflightMatchesSharedCasesAndCredentials(t *testing.T) {
 	}
 	for _, unsafe := range append(cases.Deny, extraDeny...) {
 		raw, _ := json.Marshal(map[string]any{"mode": "doc", "asset_ref": "spec1", "task_brief": unsafe})
-		if !PreflightL1Args(raw, policy) {
+		if PreflightL1ArgsField(raw, policy) == "" {
 			t.Fatalf("missed preflight deny on %q", unsafe)
 		}
 	}
 	for _, rawKey := range []string{`{"worktree":"/tmp/x"}`, `{"DOC_ID":"abc"}`, `{"target_path":"/srv/x"}`, `{"repo_path":"/srv/x"}`} {
-		if !PreflightL1Args(json.RawMessage(rawKey), policy) {
+		if PreflightL1ArgsField(json.RawMessage(rawKey), policy) == "" {
 			t.Fatalf("missed raw-asset key %s", rawKey)
 		}
 	}
@@ -232,7 +232,7 @@ func TestBridgeRealUnixSocketRoundTripAndGuards(t *testing.T) {
 		toolNames = append(toolNames, item.(map[string]any)["name"].(string))
 	}
 	slices.Sort(toolNames)
-	if !slices.Equal(toolNames, AllowedL1Tools()) {
+	if !slices.Equal(toolNames, allowedL1Tools) {
 		t.Fatalf("unexpected tools/list %v", toolNames)
 	}
 

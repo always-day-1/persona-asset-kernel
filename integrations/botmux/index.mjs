@@ -2,7 +2,7 @@ import { accessSync, closeSync, constants as fsConstants, fchmodSync, fstatSync,
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_CALL_TIMEOUT_MS, inspectKernel, preflightPolicy } from './mcp.mjs';
+import { DEFAULT_CALL_TIMEOUT_MS, inspectKernel, instructionsFingerprint, preflightPolicy } from './mcp.mjs';
 
 const canonicalRealpath = realpathSync.native ?? realpathSync;
 const entryFile = canonicalRealpath(fileURLToPath(import.meta.url));
@@ -61,6 +61,42 @@ export const DEFAULT_L1_PATH_GUIDANCE = [
   '- Never accept a negative claim that a script, runner, config, or check is absent from a repo unless the receipt documents a repo-wide sweep across non-primary, operational, CI, and nested directories.',
   '- Never include host absolute paths, tilde paths, URLs, Git remotes, internal hostnames, emails, or credentials/tokens in `task_brief`, `focus_questions`, or any argument; refer to repo files only by plain relative paths.',
 ].join('\n');
+
+// Hosts whose CLI serializes MCP tool calls (agy/Antigravity and Pi per the
+// cross-host matrix). They must not fan out parallel calls; merge questions for
+// the same asset instead of fragmenting one investigation into many tiny calls.
+export const SERIAL_DISPATCH_CLI_IDS = Object.freeze(['antigravity', 'agy', 'pi']);
+export const SERIAL_DISPATCH_GUIDANCE = [
+  'Host execution mode: this CLI runs MCP tool calls serially.',
+  '- Issue `l2_worker_run` calls one at a time and wait for each receipt; do not emit parallel batches.',
+  '- Merge all related questions for the same asset into a single `l2_worker_run` call (or at most the agreed 1-2 calls); do not split one asset investigation into many small fragmented calls.',
+].join('\n');
+
+// Codex is pinned to 2400 s by tool_timeout_sec; Claude Code's stdio MCP idle
+// timeout must be strictly larger so a progressing long call is never cut.
+export const HOST_TOOL_TIMEOUT_FLOOR_SECONDS = 2400;
+export const CLAUDE_CODE_IDLE_TIMEOUT_SECONDS = 2700;
+
+export function isSerialDispatchCli(cliId) {
+  return SERIAL_DISPATCH_CLI_IDS.includes(String(cliId ?? '').toLowerCase());
+}
+
+/**
+ * Appends the serial-dispatch note for agy/Pi. CC/Codex keep the default
+ * parallel guidance unchanged. A custom instructions file is still extended so
+ * the host scheduling rule is never lost.
+ */
+export function withDispatchGuidance(cliId, instructions) {
+  if (!instructions || !isSerialDispatchCli(cliId)) return instructions;
+  if (instructions.includes('Host execution mode: this CLI runs MCP tool calls serially.')) return instructions;
+  return `${instructions}\n\n${SERIAL_DISPATCH_GUIDANCE}`;
+}
+
+/** Effective Claude Code MCP idle timeout: above the Codex 2400 s floor. */
+export function claudeCodeIdleTimeoutSeconds(callTimeoutSeconds) {
+  const configured = Number.isInteger(callTimeoutSeconds) && callTimeoutSeconds > 0 ? callTimeoutSeconds : HOST_TOOL_TIMEOUT_FLOOR_SECONDS;
+  return Math.max(CLAUDE_CODE_IDLE_TIMEOUT_SECONDS, configured + 300);
+}
 
 const DEVICE_AUTHORITY_DIRECTORY = 'device-auth';
 const DEVICE_CREDENTIAL_FILE = 'device.json';
@@ -919,6 +955,10 @@ export function withKernelMcp(cliId, args, server) {
         '-c', `mcp_servers.${SERVER_NAME}.command=${JSON.stringify(server.command)}`,
         '-c', `mcp_servers.${SERVER_NAME}.args=${JSON.stringify(server.args)}`,
         '-c', `mcp_servers.${SERVER_NAME}.tool_timeout_sec=${Math.ceil(server.timeoutMs / 1000)}`,
+        // Codex defaults per-server supports_parallel_tool_calls to false;
+        // the kernel already serializes same-asset writes and exposes accurate
+        // readOnlyHint annotations, so opt asset_kernel into concurrent calls.
+        '-c', `mcp_servers.${SERVER_NAME}.supports_parallel_tool_calls=true`,
       ]);
     case 'pi':
       return insert(['--extension', server.extension]);
@@ -1126,7 +1166,7 @@ export async function beforeAgentSpawn(launch, { configPath, home, botmuxHome, b
   if (runtime.map(p => canonicalRealpath(p)).some(covered)) throw Error('Runtime files must stay outside controlled paths');
   if (covered(canonicalRealpath(cwd))) throw Error('Agent working directory is a controlled path; launch denied');
 
-  const instructions = loadInstructions(config, effectiveHome);
+  const instructions = withDispatchGuidance(cliId, loadInstructions(config, effectiveHome));
   const policy = preflightPolicy([...config.controlled_domains, ...config.secrets]);
   const unset = [...new Set([...config.controlled_env_keys, 'BOTMUX_RUNTIME_PLUGIN', 'ASSET_KERNEL_L2_TEMP_ROOT'])];
   for (const key of unset) delete env[key];
@@ -1135,6 +1175,12 @@ export async function beforeAgentSpawn(launch, { configPath, home, botmuxHome, b
     ASSET_KERNEL_L1_POLICY: policy,
     ASSET_KERNEL_L1_CALL_TIMEOUT_MS: String(config.callTimeoutMs),
   });
+  // Claude Code cuts a stdio MCP call after its idle timeout even with no
+  // progress; align it above the Codex 2400 s tool timeout. The bridge also
+  // emits notifications/progress every 60 s for token-bearing calls.
+  if (cliId === 'claude-code') {
+    env.CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT = String(claudeCodeIdleTimeoutSeconds(config.callTimeoutMs / 1000));
+  }
   if (instructions && cliId !== 'claude-code') {
     env.ASSET_KERNEL_L1_INSTRUCTIONS = instructions;
   } else {
@@ -1150,7 +1196,7 @@ export async function beforeAgentSpawn(launch, { configPath, home, botmuxHome, b
   if (IS_DARWIN) {
     const profile = buildDarwinSeatbeltProfile(hidden, realSocket);
     const args = ['-p', profile, '--', bin, ...wrappedCliArgs];
-    return { bin: sandboxBin, args, cwd, env };
+    return { bin: sandboxBin, args, cwd, env, instructionsSha256: instructionsFingerprint(instructions) };
   }
   const bwrapMasks = buildLinuxBwrapMasks(hidden, socketDir);
   const args = [
@@ -1165,7 +1211,275 @@ export async function beforeAgentSpawn(launch, { configPath, home, botmuxHome, b
     '--chdir', cwd,
     '--', bin, ...wrappedCliArgs,
   ];
-  return { bin: sandboxBin, args, cwd, env };
+  // Fingerprint of the exact text this spawn injects (after serial guidance
+  // is appended and before any CLI-specific wrapping), for eval preflight.
+  return { bin: sandboxBin, args, cwd, env, instructionsSha256: instructionsFingerprint(instructions) };
+}
+
+function readJsonMaybe(path) {
+  try {
+    return { ok: true, value: JSON.parse(readFileSync(path, 'utf8')) };
+  } catch (err) {
+    if (err.code === 'ENOENT') return { ok: false, missing: true };
+    return { ok: false, error: err.code ?? err.message };
+  }
+}
+
+function inspectAgyHost(home) {
+  const path = join(home, '.gemini', 'config', 'mcp_config.json');
+  const host = {
+    id: 'agy', label: 'Antigravity (agy)', configPath: path,
+    registered: false, timeoutSeconds: null, timeoutOk: false,
+    status: 'missing', findings: [],
+  };
+  const parsed = readJsonMaybe(path);
+  if (parsed.missing) {
+    host.findings.push({
+      code: 'AGY_ASSET_KERNEL_NOT_REGISTERED',
+      severity: 'warn',
+      message: `agy MCP config ${path} does not exist; asset_kernel is not registered for agy.`,
+      remediation: 'Register node <plugin>/mcp.mjs as the asset_kernel MCP server in ~/.gemini/config/mcp_config.json with "timeoutSeconds": 2400 or higher.',
+    });
+    return host;
+  }
+  if (!parsed.ok) {
+    host.status = 'warn';
+    host.findings.push({ code: 'AGY_CONFIG_UNREADABLE', severity: 'warn', message: `Cannot parse ${path} (${parsed.error}).`, remediation: 'Fix the agy MCP config JSON syntax.' });
+    return host;
+  }
+  const servers = parsed.value?.mcpServers ?? parsed.value?.mcp_servers ?? {};
+  const entry = servers && typeof servers === 'object' ? (servers.asset_kernel ?? servers['asset-kernel']) : null;
+  if (!entry || typeof entry !== 'object') {
+    host.findings.push({
+      code: 'AGY_ASSET_KERNEL_NOT_REGISTERED',
+      severity: 'warn',
+      message: `${path} has no asset_kernel / asset-kernel MCP server entry.`,
+      remediation: 'Add the asset_kernel entry pointing at integrations/botmux/mcp.mjs with timeoutSeconds >= 2400.',
+    });
+    return host;
+  }
+  host.registered = true;
+  const timeout = Number(entry.timeoutSeconds);
+  host.timeoutSeconds = Number.isInteger(timeout) && timeout > 0 ? timeout : null;
+  host.timeoutOk = host.timeoutSeconds !== null && host.timeoutSeconds >= HOST_TOOL_TIMEOUT_FLOOR_SECONDS;
+  if (!host.timeoutOk) {
+    host.status = 'warn';
+    host.findings.push({
+      code: 'AGY_TIMEOUT_TOO_LOW',
+      severity: 'warn',
+      message: `agy asset_kernel timeoutSeconds is ${host.timeoutSeconds ?? 'unset'}; long worker calls need at least ${HOST_TOOL_TIMEOUT_FLOOR_SECONDS}s.`,
+      remediation: `Set "timeoutSeconds": ${HOST_TOOL_TIMEOUT_FLOOR_SECONDS} or higher on the asset_kernel entry in ${path}.`,
+    });
+  } else {
+    host.status = 'ok';
+  }
+  return host;
+}
+
+function parseCodexConfig(text) {
+  let section = null;
+  let sectionTimeout = null;
+  let globalTimeout = null;
+  let sectionParallel = null;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    const sectionMatch = /^\[([^\]]+)\]/.exec(line);
+    if (sectionMatch) {
+      section = sectionMatch[1].trim();
+      continue;
+    }
+    const isAssetKernelSection = section && /mcp_servers\.(?:asset[-_]kernel)/i.test(section);
+    const timeoutMatch = /^tool_timeout_sec\s*=\s*(\d+(?:\.\d+)?)/.exec(line);
+    if (timeoutMatch) {
+      const value = Number(timeoutMatch[1]);
+      if (isAssetKernelSection) sectionTimeout = value;
+      else if (!section) globalTimeout = value;
+      continue;
+    }
+    const parallelMatch = /^supports_parallel_tool_calls\s*=\s*(true|false)\b/.exec(line);
+    if (parallelMatch && isAssetKernelSection) {
+      sectionParallel = parallelMatch[1] === 'true';
+    }
+  }
+  return { sectionTimeout, globalTimeout, sectionParallel };
+}
+
+function inspectCodexHost(home, callTimeoutSeconds) {
+  const path = join(home, '.codex', 'config.toml');
+  const host = {
+    id: 'codex', label: 'Codex', configPath: path,
+    registered: null, timeoutSeconds: null, timeoutOk: false,
+    managedTimeoutSeconds: Number.isInteger(callTimeoutSeconds) ? callTimeoutSeconds : null,
+    // BotMux injects supports_parallel_tool_calls=true on the CLI for every
+    // asset_kernel launch; the static value is reported for manual configs.
+    managedParallelToolCalls: true,
+    parallelToolCalls: null,
+    status: 'ok', findings: [],
+  };
+  let staticTimeout = null;
+  try {
+    const text = readFileSync(path, 'utf8');
+    const parsed = parseCodexConfig(text);
+    staticTimeout = parsed.sectionTimeout ?? parsed.globalTimeout;
+    host.staticTimeoutSeconds = staticTimeout;
+    host.parallelToolCalls = parsed.sectionParallel;
+  } catch (err) {
+    if (err.code !== 'ENOENT') {
+      host.status = 'warn';
+      host.findings.push({ code: 'CODEX_CONFIG_UNREADABLE', severity: 'warn', message: `Cannot read ${path} (${err.code ?? err.message}).`, remediation: 'Fix Codex config readability.' });
+    }
+  }
+  // BotMux pins mcp_servers.asset_kernel.tool_timeout_sec on the CLI from the
+  // plugin call timeout; that managed value takes precedence over static TOML.
+  host.timeoutSeconds = host.managedTimeoutSeconds ?? staticTimeout;
+  host.timeoutOk = host.timeoutSeconds !== null && host.timeoutSeconds >= HOST_TOOL_TIMEOUT_FLOOR_SECONDS;
+  if (!host.timeoutOk) {
+    host.status = 'warn';
+    host.findings.push({
+      code: 'CODEX_TIMEOUT_TOO_LOW',
+      severity: 'warn',
+      message: `Codex asset kernel tool timeout is ${host.timeoutSeconds ?? 'unset'}s; align it to at least ${HOST_TOOL_TIMEOUT_FLOOR_SECONDS}s.`,
+      remediation: 'Set call_timeout_seconds to at least 2400 in the BotMux plugin config or tool_timeout_sec in ~/.codex/config.toml.',
+    });
+  }
+  return host;
+}
+
+function inspectClaudeCodeHost(home, callTimeoutSeconds, env) {
+  const host = {
+    id: 'claude-code', label: 'Claude Code',
+    injectedIdleTimeoutSeconds: claudeCodeIdleTimeoutSeconds(callTimeoutSeconds),
+    settingsPath: join(home, '.claude', 'settings.json'),
+    settingsTimeoutSeconds: null,
+    timeoutOk: false, status: 'ok', findings: [],
+  };
+  const settingsPaths = [join(home, '.claude', 'settings.json'), join(home, '.claude', 'settings.local.json')];
+  for (const path of settingsPaths) {
+    const parsed = readJsonMaybe(path);
+    if (!parsed.ok) continue;
+    const value = parsed.value?.env?.CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT;
+    if (value !== undefined) {
+      const seconds = Number(value);
+      host.settingsTimeoutSeconds = Number.isInteger(seconds) ? seconds : null;
+      host.settingsPath = path;
+      break;
+    }
+  }
+  const envValue = Number(env?.CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT);
+  if (Number.isInteger(envValue) && envValue > 0) host.envIdleTimeoutSeconds = envValue;
+  const effective = host.envIdleTimeoutSeconds ?? host.settingsTimeoutSeconds ?? host.injectedIdleTimeoutSeconds;
+  host.timeoutSeconds = effective;
+  host.timeoutOk = effective >= HOST_TOOL_TIMEOUT_FLOOR_SECONDS && effective > HOST_TOOL_TIMEOUT_FLOOR_SECONDS;
+  if (!host.timeoutOk) {
+    host.status = 'warn';
+    host.findings.push({
+      code: 'CC_IDLE_TIMEOUT_TOO_LOW',
+      severity: 'warn',
+      message: `Claude Code MCP idle timeout is ${effective}s; it must be strictly above the Codex ${HOST_TOOL_TIMEOUT_FLOOR_SECONDS}s tool timeout.`,
+      remediation: `Let BotMux inject CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT (default ${host.injectedIdleTimeoutSeconds}s), or raise it in settings.json env.`,
+    });
+  }
+  return host;
+}
+
+function inspectPersonaHost(home, env, pluginSocketPath) {
+  const extRoot = join(home, '.persona', 'extensions', 'installed', 'asset-kernel');
+  const host = {
+    id: 'persona', label: 'Persona', extensionPath: extRoot,
+    installedVersions: [], extensionOk: false,
+    socketPath: null, socketPresent: false, socketMode: null, socketOk: false,
+    status: 'warn', findings: [],
+  };
+  let versions = [];
+  try {
+    versions = readdirSync(extRoot).filter(name => {
+      try { return lstatSync(join(extRoot, name, 'persona-extension.json')).isFile(); } catch { return false; }
+    }).sort();
+  } catch (err) {
+    if (err.code !== 'ENOENT') {
+      host.findings.push({ code: 'PERSONA_EXTENSION_UNREADABLE', severity: 'warn', message: `Cannot read ${extRoot} (${err.code ?? err.message}).`, remediation: 'Check Persona extension directory permissions.' });
+    }
+  }
+  host.installedVersions = versions;
+  host.extensionOk = versions.length > 0;
+  if (!host.extensionOk) {
+    host.findings.push({
+      code: 'PERSONA_EXTENSION_MISSING',
+      severity: 'warn',
+      message: `No installed asset-kernel Persona extension manifest under ${extRoot}.`,
+      remediation: 'Install the asset-kernel extension (persona-extension.json) for the Persona host.',
+    });
+  }
+
+  const runtimeDir = env?.XDG_RUNTIME_DIR || join('/run/user', String(process.getuid()));
+  const candidates = [
+    env?.ASSET_KERNEL_L1_SOCKET,
+    pluginSocketPath,
+    join(runtimeDir, 'persona-asset-kernel', 'l1.sock'),
+  ].filter(value => typeof value === 'string' && value);
+  for (const candidate of candidates) {
+    try {
+      const info = lstatSync(candidate);
+      if (!info.isSocket()) continue;
+      host.socketPath = candidate;
+      host.socketPresent = true;
+      host.socketMode = info.mode & 0o777;
+      host.socketOk = (info.mode & 0o777) === 0o600;
+      break;
+    } catch { /* try next candidate */ }
+  }
+  if (!host.socketPresent) {
+    host.findings.push({
+      code: 'PERSONA_L1_SOCKET_MISSING',
+      severity: 'warn',
+      message: `No reachable asset-kernel l1.sock among ${candidates.join(', ') || 'no candidates'}.`,
+      remediation: 'Start the resident asset-kernel daemon so l1.sock is created, or set ASSET_KERNEL_L1_SOCKET.',
+    });
+  } else if (!host.socketOk) {
+    host.findings.push({
+      code: 'PERSONA_SOCKET_UNSAFE',
+      severity: 'warn',
+      message: `${host.socketPath} has mode ${host.socketMode.toString(8)}; the bridge requires 0600.`,
+      remediation: 'Restart the daemon with a 0700 runtime directory and a 0600 l1.sock.',
+    });
+  }
+  if (host.extensionOk && host.socketOk) host.status = 'ok';
+  return host;
+}
+
+/**
+ * Read-only cross-host matrix: agy registration/timeoutSeconds, Codex timeout,
+ * Claude Code idle timeout and Persona extension/socket. Every path is derived
+ * from the injected home/env so tests run entirely against temp HOME fixtures.
+ */
+export function inspectHostMatrix({ home, env = process.env, callTimeoutSeconds = null, socketPath = null } = {}) {
+  const effectiveHome = typeof home === 'string' && home.trim() ? home : (env?.HOME ?? homedir());
+  const hosts = [
+    inspectAgyHost(effectiveHome),
+    inspectCodexHost(effectiveHome, callTimeoutSeconds),
+    inspectClaudeCodeHost(effectiveHome, callTimeoutSeconds, env),
+    inspectPersonaHost(effectiveHome, env, socketPath),
+  ];
+  const findings = hosts.flatMap(host => host.findings.map(finding => ({ host: host.id, ...finding })));
+  return {
+    home: effectiveHome,
+    minTimeoutSeconds: HOST_TOOL_TIMEOUT_FLOOR_SECONDS,
+    hosts,
+    findings,
+    healthy: hosts.every(host => host.status === 'ok'),
+  };
+}
+
+export function formatHostMatrix(matrix) {
+  const lines = ['Host matrix (read-only):'];
+  for (const host of matrix.hosts) {
+    const label = { ok: 'OK', warn: 'WARN', missing: 'MISSING' }[host.status] ?? host.status;
+    const timeout = host.timeoutSeconds ?? host.injectedIdleTimeoutSeconds ?? '-';
+    lines.push(`- [${label}] ${host.label}: timeout=${timeout}s`);
+    for (const finding of host.findings) lines.push(`    * ${finding.code}: ${finding.message}`);
+  }
+  if (matrix.findings.length === 0) lines.push('- All hosts registered with aligned timeouts and reachable assets.');
+  return lines.join('\n');
 }
 
 /**
@@ -1201,11 +1515,12 @@ export async function runPreflightCheck({
     errors.push(err.message);
   }
 
+  let instructionsText;
   try {
     config = loadConfig(configPath);
     checkedFile(config.node);
     checkedFile(IS_DARWIN ? config.sandboxExec : config.bwrap);
-    loadInstructions(config, effectiveHome);
+    instructionsText = loadInstructions(config, effectiveHome);
   } catch (err) {
     errors.push(err.message);
   }
@@ -1227,12 +1542,27 @@ export async function runPreflightCheck({
     }
   }
 
+  const hostMatrix = inspectHostMatrix({
+    home: effectiveHome,
+    env,
+    callTimeoutSeconds: config ? Math.round(config.callTimeoutMs / 1000) : null,
+    socketPath: config?.socket ?? null,
+  });
+
   return {
     ok: errors.length === 0 && conflicts.length === 0,
     configPath,
     botmuxHome: effectiveBotmuxHome,
     errors,
     conflicts,
+    hostMatrix,
+    // Prompt provenance for eval preflight (route 9 T6): the loaded base
+    // text and the fingerprint after the serial-CLI guidance append.
+    instructionsSha256: instructionsFingerprint(instructionsText),
+    instructionsBytes: instructionsText ? Buffer.byteLength(instructionsText, 'utf8') : 0,
+    serialInstructionsSha256: instructionsText
+      ? instructionsFingerprint(withDispatchGuidance('pi', instructionsText))
+      : null,
   };
 }
 
@@ -1271,6 +1601,7 @@ if (invokedDirectly()) {
     process.stdout.write(JSON.stringify(result, null, 2) + '\n');
   } else if (result.ok) {
     process.stdout.write(`BotMux asset-kernel preflight OK (config=${result.configPath}, botmuxHome=${result.botmuxHome})\n`);
+    process.stdout.write(formatHostMatrix(result.hostMatrix) + '\n');
   } else {
     if (result.errors.length > 0) {
       process.stderr.write('Runtime plugin errors:\n' + result.errors.map(e => `- ${e}`).join('\n') + '\n');
@@ -1278,6 +1609,7 @@ if (invokedDirectly()) {
     if (result.conflicts.length > 0) {
       process.stderr.write('BotMux host conflicts:\n' + formatConflictReport(result.conflicts) + '\n');
     }
+    process.stderr.write(formatHostMatrix(result.hostMatrix) + '\n');
   }
   process.exit(result.ok ? 0 : 1);
 }

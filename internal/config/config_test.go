@@ -12,9 +12,12 @@ func TestParseExampleConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read config.example.yaml: %v", err)
 	}
-	cfg, err := ParseBytes(data)
+	cfg, warnings, err := ParseBytesDetailed(data)
 	if err != nil {
 		t.Fatalf("ParseBytes failed: %v", err)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("config.example.yaml must not carry deprecated fields, got warnings: %v", warnings)
 	}
 	if cfg.Sidecar.MaxWorkerCalls != 5 || cfg.Sidecar.RewriteMaxTokens != 8192 {
 		t.Fatalf("unexpected sidecar config: %+v", cfg.Sidecar)
@@ -22,14 +25,11 @@ func TestParseExampleConfig(t *testing.T) {
 	if len(cfg.Domains.ControlledHosts) != 1 || cfg.Domains.ControlledHosts[0] != "git.internal.example.com" {
 		t.Fatalf("unexpected controlled_hosts: %+v", cfg.Domains.ControlledHosts)
 	}
-	if cfg.InnerLLM.DefaultPool != "kernel_worker" || cfg.InnerLLM.ReasoningPool != "kernel_reasoner" {
+	if cfg.InnerLLM.DefaultPool != "kernel_worker" {
 		t.Fatalf("unexpected inner_llm pools: %+v", cfg.InnerLLM)
 	}
 	if cfg.Sidecar.DefaultPool != "kernel_reasoner" || cfg.Sidecar.DocPool != "kernel_worker" {
 		t.Fatalf("unexpected sidecar pools: %+v", cfg.Sidecar)
-	}
-	if cfg.Gates.Presets["go_test"] != "go test ./..." {
-		t.Fatalf("unexpected gates presets: %+v", cfg.Gates.Presets)
 	}
 }
 
@@ -131,30 +131,10 @@ func TestExampleConfigContractDefaults(t *testing.T) {
 
 func TestLogicalHandlesStayInsideControlledScope(t *testing.T) {
 	base := "version: 1\ndomains:\n  controlled_docs: [\"doc-a\"]\n  controlled_paths: [\"/srv/ws\"]\n"
-	cfg, err := ParseBytes([]byte(base + "  repo_refs:\n    main: \"/srv/ws/main\"\n  doc_refs:\n    weekly: \"doc-a\"\n"))
-	if err != nil {
+	// A registered repo/doc handle inside controlled scope parses cleanly; the
+	// active containment boundary is validateRefs + the read-only/scope checks.
+	if _, err := ParseBytes([]byte(base + "  repo_refs:\n    main: \"/srv/ws/main\"\n  doc_refs:\n    weekly: \"doc-a\"\n")); err != nil {
 		t.Fatal(err)
-	}
-	for ref, want := range map[string]string{
-		"main": "/srv/ws/main", "main/tools/lint": "/srv/ws/main/tools/lint",
-		"main/.github/workflows": "/srv/ws/main/.github/workflows",
-		"main/.github/":          "/srv/ws/main/.github",
-		"main/tools/.eslintrc":   "/srv/ws/main/tools/.eslintrc",
-		"main/.golangci.yml":     "/srv/ws/main/.golangci.yml",
-	} {
-		if got, ok := cfg.Domains.RepoPath(ref); !ok || got != want {
-			t.Fatalf("%s -> %q %v", ref, got, ok)
-		}
-	}
-	for _, ref := range []string{"", "other", "main/../x", "main/.git", "main//x", "/srv/ws/main", "Main",
-		"main/.", "main/..", "main/.git/config", "main/work/.GiT/config", "main/./a", "main/.ci/../a",
-		"main/~/x", "main/C:/temp", `main/a\..\x`, "main/.ci//", "main//"} {
-		if _, ok := cfg.Domains.RepoPath(ref); ok {
-			t.Fatalf("%q resolved", ref)
-		}
-	}
-	if id, ok := cfg.Domains.DocID("weekly"); !ok || id != "doc-a" {
-		t.Fatal("doc_ref")
 	}
 	for _, bad := range []string{
 		"  repo_refs:\n    main: \"/etc\"\n",

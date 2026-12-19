@@ -34,13 +34,13 @@ flowchart LR
 3. **会话预算与池白名单**：单会话默认硬上限 `5` 次 `l2_worker_run`（硬顶 `20` 次），引导 L1 合并子问题；模型池由 `sidecar.mode_pools` / `default_pool` / `doc_pool` 路由，仅允许覆盖至 `allowed_pools`；配置 `mode_allowed_pools[mode]` 后该模式只认自身白名单（如 `code` 锁单池）。`mode_fallback_pools[mode]` 在出站脱敏 fail-closed 或思考模型耗尽预算（`THINKING_BUDGET_EXHAUSTED`）时换池重跑 1 次，同过脱敏门禁、不额外扣预算，结果带 `pool_routing` 留痕。`worktree_agent` 会话默认按空闲超时收敛（`agent_idle_timeout_seconds` 默认 300 秒无进展才终止，`agent_max_session_seconds` 默认 1800 秒安全上限；`sidecar.mode_max_session_seconds` 支持按模式封顶，`research` 默认 600 秒 / 16 turns），不再按固定墙钟截断，并在会话截断时从 relay 回填真实 Token 用量；`agent_timeout_mode: wall` 时才由 `agent_timeout_seconds` 与 `mode_timeout_seconds[mode]` 按模式固定会话时长。
 4. **可验证回执**：`code` 结果固定附带 `diff_stat`（文件级增删行数）、`test_run_summary`（最后一次测试/构建命令的类别、退出码与通过/失败/跳过计数）与 `stripped_artifacts`（被剥离的新编译产物与探测文件），均不含源码或命令原文，超时截断也不丢失。
 5. **全量出站指纹**：`research`/`code` 的源码指纹覆盖目标仓全部源码与 `.json`/`.jsonl`/`.yaml`/`.csv` 等数据和执行轨迹文件，不再按文件数截断；跳过二进制、依赖与构建目录和锁文件，读盘受单文件 4 MiB、单次 256 MiB 预算约束，`verification.source_index` 回报索引规模。内置规则拒绝带标签的实体 ID、12 位以上裸数字 ID、`name@version` 形式的点分版本化资源键与密钥形态的金丝雀令牌；内部服务名、工具名与代号由宿主在 `sidecar.custom_redaction_patterns` 注册。
-6. **先门禁后落盘**：`doc` 模式先在内存跑 doc_gate，再过 `OutboundRedactionGate`，两者都通过才写入文档，被拦截或回退的轮次不留修订；修订号因无关编辑前移时自动刷新重试，写回后以 doc_gate 校正 L2 自报状态。池配置可选 `thinking`/`reasoning_effort`，透传给思考模型。
+6. **先门禁后落盘**：`doc` 模式先在内存跑 doc_gate，再过 `OutboundRedactionGate`，两者都通过才写入文档，被拦截或回退的轮次不留修订；提交要求 provider 支持原子条件写，修订号因无关编辑前移时先回读核对目标与保护节内容再刷新重试，写回后以 doc_gate 校正 L2 自报状态。池配置可选 `thinking`/`reasoning_effort`，透传给思考模型。
 
 ## L1 MCP 工具契约
 
 | 工具 | 参数 | 行为与门禁 |
 |---|---|---|
-| `list_assets` | `{}`（无参） | 返回已注册 `asset_ref`、`asset_type`（`repo` / `doc`）、安全别名 `project_alias`、`allowed_modes`、`allowed_paths`、脱敏文档标题/版本/章节大纲与 `max_worker_calls`；零宿主机路径 |
+| `list_assets` | `view?`（`full`\|`budget`，默认 `full`） | `full` 返回已注册 `asset_ref`、`asset_type`（`repo` / `doc`）、安全别名 `project_alias`、`allowed_modes`、`allowed_paths`、脱敏文档标题/版本/章节大纲（多个 doc 有界并发≤3、单 doc 短超时 fail-soft、按原序回填）与 `max_worker_calls`，零宿主机路径；`view=budget` 为零 IO 轻量轮询，只返回 `status`/`max_worker_calls`/`worker_budget`（不含 `assets`，不能用于资产发现）。`worker_budget.scope` 固定为 `daemon_process`：跨 bridge 重连保持，daemon 重启重置 |
 | `l2_worker_run` | `mode`（`research`\|`doc`\|`code`）、`asset_ref`、`task_brief`、`focus_questions?`、`pool?` | 校验句柄、模式权限、池白名单与会话预算后派发 L2 Worker；`code` 经 `harvestAgent` 裁剪越界改动与依赖目录；`doc` 经 `dockernel` 乐观锁/保护节/回读/`doc-craft` 校验；输出必过 `OutboundRedactionGate` |
 
 ## 核心安全底座（已完成并验证）
@@ -49,7 +49,7 @@ flowchart LR
 |---|---|---|
 | **范围与依赖剥离** | `internal/repokernel/harvest.go`、`agent.go` | `harvestAgent` 按 `repo_allowed_paths` 还原越界修改、删除越界未跟踪文件/符号链接，并剥离 `node_modules`/`.pnpm-store`/`__pycache__` 等依赖产物目录，以及新增的 ELF/Mach-O 编译产物与 `zz_scratch*`、`.tmp_*` 探测文件 |
 | **Rust 工具链** | `internal/config/gates.go`、`internal/repokernel/agent.go` | `gates.rust_toolchain` / `rustup_home` / `cargo_home` 只读挂入写模式沙箱：工具链在 `/rust/toolchain`，只挂 cargo 的 `registry`、`git` 缓存，凭据与配置不入沙箱，离线执行 `cargo test --offline` |
-| **文档受控提交** | `internal/dockernel/sidecar_bridge.go`、`operation.go`、`readback.go`、`skeleton.go` | 乐观锁（`expected_revision`）、保护节哈希不可变校验、提交后权威回读与 `doc-craft` 结构门禁（标题深度 ≤3、表格 ≤12 行 × 6 列、首屏结论、零原生画板/外链） |
+| **文档受控提交** | `internal/dockernel/sidecar_bridge.go`、`operation.go`、`readback.go`、`skeleton.go` | 原子条件写（`expected_revision` CAS）、保护节哈希不可变校验、提交后权威回读与 `doc-craft` 结构门禁（标题深度 ≤3、表格 ≤12 行 × 6 列、首屏结论、零原生画板/外链） |
 | **出站脱敏门禁** | `internal/redaction/gate.go` | 字段级违规归因、单轮 `8192` token 预算重写（默认最多 `2` 轮）、中英文斜杠区分、精确代码语法/diff/凭据/源码原文防偷渡检测，复审仍违规直接 `OUTBOUND_REDACTION_BLOCKED`（fail-closed） |
 | **沙箱与桥接** | `internal/repokernel/agent_linux.go`、`agent_darwin.go`、`internal/mcp/bridge.go`、`integrations/botmux/` | Linux `bwrap`（`--unshare-all --cap-drop ALL`）与 macOS Seatbelt `/usr/bin/sandbox-exec`（默认拒绝 + 单会话回环端口绑定 / BotMux `L1 ⊂ L2` 精确遮罩），`mcp-bridge` / `mcp.mjs` 强制校验 2 工具白名单、原始路径/域名/凭据与 `asset_ref`/`mode` 预检；`l2_worker_run` 入参含前导 `/` 路径时返回可恢复的 `PLAN_A_ABS_PATH_DENIED`（不回显原值）；守护不可达退出码 `69` |
 
@@ -80,6 +80,14 @@ node --test integrations/botmux/integration.test.mjs
 # 校验配置
 persona-asset-kernel validate-config --config ~/.config/persona-asset-kernel/config.yaml
 
+# 只读一键体检：仓根存在性、只读/可写重叠（脱敏双路径 + 修复建议）、
+# provider/CLI 可执行性、配置合法性；--json 输出结构化报告。
+# 每个非法 repo_ref 单独发一条 repo_ref_git_root:<handle> FAIL（含稳定 code），
+# warnings_count 同时计入配置弃用告警与检查 WARN。
+# 退出码：0=无 FAIL（仅 WARN 仍为 0）；1=存在 FAIL；2=参数/内部错误。
+# FAIL 时完整 JSON 先输出，再以退出码 1 结束。
+persona-asset-kernel doctor --config ~/.config/persona-asset-kernel/config.yaml
+
 # 启动常驻 Sidecar（监听 0600 Unix Socket）
 persona-asset-kernel mcp-serve --l1-socket "$RUNTIME_DIR/l1.sock"
 
@@ -90,9 +98,20 @@ persona-asset-kernel mcp-bridge --socket-env ASSET_KERNEL_L1_SOCKET
 persona-asset-kernel harvest-scope --worktree /path/to/worktree --allowed scripts/,package.json
 ```
 
+### 2.1 安全事件与 `stats`
+
+在配置中设置 `audit.security_log`（或 `ASSET_KERNEL_SECURITY_LOG`）后，内核以 0600 私有 JSONL 记录**无原文**事件：每次 `l2_worker_run` 的模式/句柄/池/耗时/并发峰值/结果类别、每次脱敏裁决的规则类别与计数和载荷摘要哈希、原始标识拒绝、预算耗尽、熔断开启、最终外泄拒绝与池回退。日志绝不写入源码、brief、秘密或未脱敏对象键。
+
+```bash
+persona-asset-kernel stats --log /var/log/persona-asset-kernel/security-events.jsonl --since 24h
+persona-asset-kernel stats --log security-events.jsonl --json
+```
+
+旧字段 `inner_llm.reasoning_pool`、`domains.open_hosts`、`gates.allowed_commands/presets/preset_dirs/python_home/pytest_packages` 已无执行路径，当前版本仍接受但输出 deprecation warning 并忽略；新配置请直接删除。
+
 ### 3. 双宿主接入
 
-- **Persona 扩展**：[persona-extension.json](persona-extension.json)（`v0.3.6`）声明 `mcp-bridge` 入口与 `["list_assets", "l2_worker_run"]` 白名单，配套 [prompts/instructions.md](prompts/instructions.md) 与 [skills/asset-kernel/SKILL.md](skills/asset-kernel/SKILL.md)。
+- **Persona 扩展**：[persona-extension.json](persona-extension.json)（版本与 `internal/version` 单一来源一致）声明 `mcp-bridge` 入口与 `["list_assets", "l2_worker_run"]` 白名单，配套 [prompts/instructions.md](prompts/instructions.md) 与 [skills/asset-kernel/SKILL.md](skills/asset-kernel/SKILL.md)。
 - **BotMux 插件**：[integrations/botmux/index.mjs](integrations/botmux/index.mjs) 通过 `BOTMUX_RUNTIME_PLUGIN` 为 `claude-code`、`codex`、`antigravity`、`pi` 注入 `bwrap` 精确遮罩与 `mcp.mjs` 2 工具桥接，完整兼容 BotMux PR #5143（保护环境变量、内容寻址快照与宿主冲突自检）。
 
 ## 统计口径与复核边界

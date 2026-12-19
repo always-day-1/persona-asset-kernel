@@ -189,14 +189,11 @@ func (k *Kernel) agentLauncherWithMode(work, workdir string, readOnly bool) func
 				)
 			}
 			env = append(env, goEnv...)
-			for _, candidate := range k.cfg.Gates.ModCacheDir {
-				if k.runtimeDir(filepath.Join(candidate, "cache", "download")) == nil {
-					if realMod, _, merr := resolveRealPath(candidate); merr == nil {
-						readDirs = append(readDirs, realMod)
-						env = append(env, "GOMODCACHE="+realMod)
-						break
-					}
-				}
+			if modCache, skipped := k.selectModCacheDir(); modCache != "" {
+				readDirs = append(readDirs, modCache)
+				env = append(env, "GOMODCACHE="+modCache)
+			} else if len(k.cfg.Gates.ModCacheDir) > 0 {
+				k.warnModCacheSkipped(skipped)
 			}
 		}
 		if nodeBin, err := k.cfg.Gates.ConfiguredTool("node", k.cfg.Domains.ControlledPaths); err == nil && nodeBin != "" {

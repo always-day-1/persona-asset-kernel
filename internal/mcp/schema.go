@@ -10,20 +10,38 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/always-day-1/persona-asset-kernel/internal/auditlog"
 	"github.com/always-day-1/persona-asset-kernel/internal/redaction"
 )
 
 type schema = map[string]any
 
 type argumentProblem struct {
-	Code    string   `json:"error_code"`
-	Field   string   `json:"field"`
-	Reason  string   `json:"reason"`
-	Allowed []string `json:"allowed"`
-	Repeat  int      `json:"repeat,omitempty"`
-	Hint    string   `json:"hint,omitempty"`
+	// Code is the primary machine error code, also mirrored as error_code for
+	// older consumers. content[0].text always carries this exact value so the
+	// historical first-segment contract stays stable.
+	Code      string   `json:"code"`
+	ErrorCode string   `json:"error_code,omitempty"`
+	Field     string   `json:"field"`
+	Reason    string   `json:"reason"`
+	Allowed   []string `json:"allowed,omitempty"`
+	Repeat    int      `json:"repeat,omitempty"`
+	Hint      string   `json:"hint,omitempty"`
 	// Recoverable marks a problem L1 fixes by rewriting the named field.
 	Recoverable bool `json:"recoverable,omitempty"`
+	// NextAction is a fixed-vocabulary recovery instruction (see envelope.go).
+	NextAction string `json:"next_action,omitempty"`
+	// WorkerBudget is the live session budget snapshot when known.
+	WorkerBudget *budgetSnapshot `json:"worker_budget,omitempty"`
+}
+
+// Error implements error so handlers can return a fully structured problem and
+// the server renders it through the single shared response path.
+func (problem *argumentProblem) Error() string {
+	if problem == nil || problem.Code == "" {
+		return "INVALID_ARGUMENTS"
+	}
+	return problem.Code
 }
 
 // fieldName is what an argument key must look like before UNKNOWN_FIELD
@@ -46,6 +64,9 @@ func recordProblem(ctx context.Context, key string) int {
 }
 
 func (problem *argumentProblem) response(ctx context.Context, id json.RawMessage, tool string) *rpcResponse {
+	if problem.ErrorCode == "" {
+		problem.ErrorCode = problem.Code
+	}
 	content := []schema{{"type": "text", "text": problem.Code}}
 	field := strings.NewReplacer("[", "_", "]", "", ".", "_").Replace(strings.ToUpper(problem.Field))
 	if code := "CHECK_" + field; errorCode.MatchString(code) {
@@ -56,7 +77,14 @@ func (problem *argumentProblem) response(ctx context.Context, id json.RawMessage
 		problem.Hint = "Stop repeating. Rebuild this field using only the allowed values and required fields from tools/list."
 		content = append(content, schema{"type": "text", "text": "REBUILD_FROM_TOOL_SCHEMA"})
 	}
-	return &rpcResponse{JSONRPC: "2.0", ID: id, Result: schema{"isError": true, "content": codesOnly(content), "structuredContent": problem}}
+	kept := codesOnly(content)
+	// Append the compact recovery JSON AFTER codesOnly filtering: it is not a
+	// bare machine code, but it is the actionable payload for old clients
+	// that do not read structuredContent. It contains safe vocabulary only.
+	if recovery := compactRecoveryJSON(problem); recovery != "" {
+		kept = append(kept, schema{"type": "text", "text": recovery})
+	}
+	return &rpcResponse{JSONRPC: "2.0", ID: id, Result: schema{"isError": true, "content": kept, "structuredContent": problem}}
 }
 
 // codesOnly keeps the error body a closed machine vocabulary: every text item
@@ -79,7 +107,7 @@ func propertyNames(spec schema) []string {
 }
 
 func invalid(field, reason string, allowed ...string) *argumentProblem {
-	return &argumentProblem{Code: "INVALID_ARGUMENTS", Field: field, Reason: reason, Allowed: allowed}
+	return &argumentProblem{Code: "INVALID_ARGUMENTS", Field: field, Reason: reason, Allowed: allowed, Recoverable: true}
 }
 
 func validateValue(field string, value any, spec schema) *argumentProblem {
@@ -178,13 +206,13 @@ func (s *Server) checkArguments(tool toolDef, raw json.RawMessage) *argumentProb
 			ref, isStr := refVal.(string)
 			registered := s.registeredAssetRefs()
 			if !isStr || strings.ContainsRune(ref, '/') || !slices.Contains(registered, strings.TrimSpace(ref)) {
-				return &argumentProblem{
-					Code:    errRefUnknown.Error(),
-					Field:   "asset_ref",
-					Reason:  "UNREGISTERED_REF",
-					Allowed: registered,
-					Hint:    "Use only a registered asset_ref handle from list_assets verbatim; never pass a guessed repo, directory, worktree, or document name.",
-				}
+				s.securityDecision(auditlog.DecisionRefUnknown, map[string]any{
+					"tool": "l2_worker_run", "asset_ref": ref, "stage": "arguments",
+				})
+				return recoveryProblem(errRefUnknown.Error(), "asset_ref", "UNREGISTERED_REF").
+					withAllowed(registered...).
+					withAction(actionUseListAssets).
+					withHint("Use only a registered asset_ref handle from list_assets verbatim; never pass a guessed repo, directory, worktree, or document name.")
 			}
 		}
 	}
@@ -207,14 +235,10 @@ const leadingSlashPathHint = "Rewrite every leading-slash path in this argument 
 	"and separate slash-joined words with commas or '、'. Retry with the same asset_ref."
 
 func leadingSlashProblem(field string) *argumentProblem {
-	return &argumentProblem{
-		Code:        "PLAN_A_ABS_PATH_DENIED",
-		Field:       field,
-		Reason:      "LEADING_SLASH_PATH",
-		Allowed:     []string{},
-		Hint:        leadingSlashPathHint,
-		Recoverable: true,
-	}
+	return recoveryProblem("PLAN_A_ABS_PATH_DENIED", field, "LEADING_SLASH_PATH").
+		withAllowed().
+		withAction(actionRewriteField).
+		withHint(leadingSlashPathHint)
 }
 
 // leadingSlashField returns the first argument field, in key order, whose
@@ -249,4 +273,82 @@ func leadingSlashField(args schema) string {
 		return ""
 	}
 	return walk(args, "")
+}
+
+// firstViolatingStringField walks parsed JSON arguments and returns the first
+// field path (e.g. task_brief or focus_questions[1]) whose string value
+// fails the supplied predicate. It returns "arguments" for malformed JSON and
+// "" when every string value passes. Field paths only ever contain plain
+// identifiers and array indices, so they are safe to echo in error envelopes.
+func firstViolatingStringField(args json.RawMessage, denied func(string) bool) string {
+	var decoded any
+	if err := json.Unmarshal(args, &decoded); err != nil {
+		return "arguments"
+	}
+	found := ""
+	var walk func(value any, field string)
+	walk = func(value any, field string) {
+		if found != "" {
+			return
+		}
+		switch typed := value.(type) {
+		case string:
+			if denied(typed) {
+				if field == "" {
+					found = "arguments"
+				} else {
+					found = field
+				}
+			}
+		case map[string]any:
+			for _, key := range slices.Sorted(maps.Keys(typed)) {
+				// A violating JSON key is still refused (the legacy token scan
+				// inspected keys too); attribute it to the parent field without
+				// echoing the unsafe key text.
+				if denied(key) {
+					found = field
+					if found == "" {
+						found = "arguments"
+					}
+					return
+				}
+				name := key
+				if !fieldName.MatchString(name) {
+					name = "arguments"
+				} else if field != "" {
+					name = field + "." + key
+				}
+				walk(typed[key], name)
+				if found != "" {
+					return
+				}
+			}
+		case []any:
+			for index, item := range typed {
+				walk(item, fmt.Sprintf("%s[%d]", field, index))
+				if found != "" {
+					return
+				}
+			}
+		}
+	}
+	walk(decoded, "")
+	return found
+}
+
+// claimsRawAssetKey reports the first raw-asset key (worktree/doc_id/...)
+// present at the top level, or "". The key is a fixed identifier, never a
+// user value, so it is safe as an error field attribution.
+func claimsRawAssetKey(raw json.RawMessage) string {
+	var args schema
+	if json.Unmarshal(raw, &args) != nil {
+		return ""
+	}
+	for key := range args {
+		if strings.EqualFold(key, "worktree") || strings.EqualFold(key, "doc_id") ||
+			strings.EqualFold(key, "target_path") || strings.EqualFold(key, "repo_path") {
+			return key
+		}
+	}
+	return ""
 }

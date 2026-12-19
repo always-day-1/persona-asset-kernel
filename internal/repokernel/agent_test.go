@@ -91,7 +91,7 @@ func TestAgentHarvestKeepsOnlyScopedDelta(t *testing.T) {
 	if err := os.Symlink("/etc/passwd", filepath.Join(work, "calc/link")); err != nil {
 		t.Fatal(err)
 	}
-	turn, err := k.harvestAgent(work, base, []string{"calc"})
+	turn, err := k.harvestAgentWithDeps(work, base, []string{"calc"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

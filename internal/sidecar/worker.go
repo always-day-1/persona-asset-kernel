@@ -2,6 +2,8 @@ package sidecar
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,11 +11,17 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
 
+	"github.com/always-day-1/persona-asset-kernel/internal/auditlog"
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
 	"github.com/always-day-1/persona-asset-kernel/internal/dockernel"
 	"github.com/always-day-1/persona-asset-kernel/internal/llm"
@@ -37,7 +45,9 @@ const (
 	// without relaxing any deterministic outbound redaction rule.
 	l2OutboundRedactionGuidance = "OUTBOUND REDACTION & ABSTRACTION RULES (MANDATORY — FOLLOW ON FIRST DRAFT TO AVOID REWRITES): " +
 		"Prefer concise abstract architectural and mechanism conclusions (which module or symbol does what, call order, state transitions, causal chains, risks, decisions, aggregate metrics, and deterministic verification receipts) over quoting literal file text. " +
-		"Every path MUST be repo-relative without any leading slash; clean repo-relative paths, symbol names, line numbers, metrics, counts, and verification results are allowed and encouraged. " +
+		"For metric or formula questions, state numerator, denominator, exclusions and zero-denominator behavior in abstract role names, then give one clearly labeled SYNTHETIC arithmetic example using invented small counts; never copy real records, fixture values, raw field samples or copied expressions. " +
+		"Every path MUST be repo-relative without any leading slash: tool output shows workspace or sandbox absolute paths, so strip that prefix and cite only the repo-relative remainder; clean repo-relative paths, at most one anchor symbol per conclusion, line numbers, metrics, counts and verification results are allowed; do not chain source identifiers or field names in their original order. " +
+		"Summarize behavior in your own words: never paste consecutive source lines or a run of identifiers in their source order. " +
 		"ZERO fenced code blocks, ZERO verbatim source lines or code statements (no const/let/var/func/def/import/package/return/:=/=>), ZERO diff hunks, " +
 		"ZERO raw JSON/YAML/CSV/log/trace records or literal key-value sequences copied from data or trace files, ZERO copied sentences from docs or markdown files, " +
 		"ZERO labeled entity IDs (tool/profile/session/trace/user/order IDs) or bare 12+ digit numbers, ZERO versioned resource keys (dotted name with version suffix), ZERO secret-like or canary tokens, ZERO long raw hex IDs (replace entities with anonymous labels such as tool A or item_01), " +
@@ -83,6 +93,127 @@ type Worker struct {
 	StrictLegacySlash bool
 	// AuditLog receives one sanitized JSON line per pool fallback (default stderr).
 	AuditLog io.Writer
+
+	// workerSlots is the daemon-global concurrency semaphore for l2_worker_run
+	// executions (agent + synthesis + rewrites + fallback share one permit).
+	// Nil disables the cap (tests / unconfigured workers).
+	workerSlots chan struct{}
+	// queueTimeout bounds waiting for a global worker slot.
+	queueTimeout time.Duration
+	// modelBudget is the shared model-phase wall budget (agent + synthesis +
+	// rewrites + fallback). Overridable in tests.
+	modelBudget time.Duration
+	// cleanupBudget bounds the independent post-model cleanup context.
+	cleanupBudget time.Duration
+	// now is injectable for deterministic budget tests.
+	now func() time.Time
+	// Security receives structured, content-free security/operations events
+	// (redaction verdicts from AuditTrail and pool fallback). Nil discards.
+	Security *auditlog.Logger
+	// indexCache coalesces same-key repository index builds and keeps at most
+	// one recent clean snapshot. Zero-config: always on, dirty trees bypass.
+	indexCache *repoIndexCache
+	// indexBuildFn and privateGateFn are deterministic test seams for counting
+	// shared versus private index construction. Production leaves them nil.
+	indexBuildFn  func(redaction.Config) *redaction.RepoIndex
+	privateGateFn func(redaction.Config) *redaction.Gate
+}
+
+// minFallbackModelBudget is the minimum remaining model budget required to
+// start a fallback replay. Below it the replay is skipped rather than burning
+// a full second session that the shared deadline would kill.
+const minFallbackModelBudget = 30 * time.Second
+
+// minDraftRepairBudget is the floor for the single tool-free draft repair
+// completion after a gate block. It is far smaller than a whole-agent replay
+// because the repair only rewrites the blocked candidate (no tools, no search).
+const minDraftRepairBudget = 10 * time.Second
+
+// gateBlockedError carries the last blocked candidate and its gate so callers
+// can repair the draft instead of re-running the whole research agent. Its
+// Error() stays exactly OUTBOUND_REDACTION_BLOCKED for stable error codes.
+type gateBlockedError struct {
+	result  mcp.SidecarWorkerResult
+	draft   map[string]any
+	gate    *redaction.Gate
+	verdict redaction.Verdict
+	pool    string
+}
+
+func (e *gateBlockedError) Error() string { return redaction.CodeBlocked }
+
+// docUpdatesBlockedError fails the run before payload repair or document
+// commit. Unlike a payload gate block it never enters draft repair: repairing
+// only the report while the dirty section bodies persist would be unsafe.
+type docUpdatesBlockedError struct {
+	verdict redaction.Verdict
+}
+
+func (e *docUpdatesBlockedError) Error() string { return redaction.CodeBlocked }
+
+// ErrorCode keeps MCP classification and breaker accounting on the stable
+// outbound-block code without exposing the verdict's field attribution.
+func (e *docUpdatesBlockedError) ErrorCode() string { return redaction.CodeBlocked }
+
+// gatedDocUpdates is the immutable-by-convention copy checked immediately
+// after preview. digest binds the exact bytes so a later mutation between gate
+// and first Patch fails closed instead of writing unchecked content.
+type gatedDocUpdates struct {
+	values  map[string]string
+	digest  string
+	checked bool
+}
+
+func digestDocUpdates(updates map[string]string) string {
+	h := sha256.New()
+	ids := make([]string, 0, len(updates))
+	for id := range updates {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		body := updates[id]
+		_, _ = fmt.Fprintf(h, "%d:%s%d:", len(id), id, len(body))
+		_, _ = io.WriteString(h, body)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func inspectDocUpdates(g *redaction.Gate, updates map[string]string) redaction.Verdict {
+	for id, body := range updates {
+		if !utf8.ValidString(id) || !utf8.ValidString(body) {
+			return redaction.Verdict{
+				Passed: false,
+				Violations: []redaction.Violation{{
+					RuleID: "INVALID_PAYLOAD_JSON", Category: "format",
+					FieldPath: "doc_updates", Hint: "Return valid UTF-8 section ids and bodies.",
+				}},
+			}
+		}
+	}
+	if g == nil {
+		return redaction.Verdict{
+			Passed: false,
+			Violations: []redaction.Violation{{
+				RuleID: "OUTBOUND_GATE_UNAVAILABLE", Category: "format",
+				FieldPath: "doc_updates", Hint: "Outbound gate is required before document writes.",
+			}},
+		}
+	}
+	return g.InspectJSON(map[string]any{"doc_updates": updates})
+}
+
+// buildDocWriteGate indexes only protected sections for the write boundary.
+// Editable old prose is intentionally absent: replacing an editable section
+// naturally retains its old wording and must not trip DOC_BODY_* overlap.
+func (w *Worker) buildDocWriteGate(req mcp.SidecarWorkerRequest, snap dockernel.WorkspaceSnapshot) *redaction.Gate {
+	var protectedParagraphs []string
+	for _, sec := range snap.Sections {
+		if sec.Protected {
+			protectedParagraphs = append(protectedParagraphs, strings.Split(sec.Content, "\n")...)
+		}
+	}
+	return w.buildGate(nil, nil, protectedParagraphs, req)
 }
 
 // NewWorker constructs a production Sidecar L2 Worker.
@@ -95,16 +226,62 @@ func NewWorker(cfg *config.Config, docs *dockernel.Kernel, repo *repokernel.Kern
 		executor:   exec,
 		customExec: exec != nil,
 		AuditLog:   os.Stderr,
+		now:        time.Now,
+		indexCache: newRepoIndexCache(),
 	}
 	if cfg != nil {
 		w.StrictLegacySlash = cfg.Sidecar.StrictLegacySlash
 		w.MinDocCards = cfg.Sidecar.MinDocCards
+		w.queueTimeout = time.Duration(cfg.Sidecar.WorkerQueueTimeoutSeconds) * time.Second
+		w.modelBudget = time.Duration(cfg.Sidecar.ModelPhaseBudgetSeconds) * time.Second
+		w.cleanupBudget = time.Duration(cfg.Sidecar.CleanupTimeoutSeconds) * time.Second
+		if maxWorkers := cfg.Sidecar.MaxConcurrentWorkers; maxWorkers > 0 {
+			w.workerSlots = make(chan struct{}, maxWorkers)
+		}
+	}
+	if w.queueTimeout <= 0 {
+		w.queueTimeout = time.Duration(config.DefaultSidecarWorkerQueueTimeoutSeconds) * time.Second
+	}
+	if w.modelBudget <= 0 {
+		w.modelBudget = time.Duration(config.DefaultSidecarModelPhaseBudgetSeconds) * time.Second
+	}
+	if w.cleanupBudget <= 0 {
+		w.cleanupBudget = time.Duration(config.DefaultSidecarCleanupTimeoutSeconds) * time.Second
 	}
 	if exec == nil {
 		w.defaultEx = &defaultSessionExecutor{cfg: cfg, repo: repo, llm: llmClient}
 		w.executor = w.defaultEx
 	}
 	return w
+}
+
+// acquireWorkerSlot takes one daemon-global worker permit, waiting at most
+// queueTimeout. A timeout fails closed with SERVER_BUSY instead of growing
+// unbounded goroutines/processes across connections.
+func (w *Worker) acquireWorkerSlot(ctx context.Context) (func(), error) {
+	if w.workerSlots == nil {
+		return func() {}, nil
+	}
+	qctx, cancel := context.WithTimeout(ctx, w.queueTimeout)
+	defer cancel()
+	select {
+	case w.workerSlots <- struct{}{}:
+		return func() { <-w.workerSlots }, nil
+	case <-qctx.Done():
+		if ctx.Err() != nil {
+			return func() {}, ctx.Err()
+		}
+		return func() {}, errors.New(mcp.CodeServerBusy)
+	}
+}
+
+// fallbackAllowed reports whether enough shared model budget remains to start
+// another full attempt. deadline.IsZero means the call had no budget deadline.
+func fallbackBudgetAllowed(now, deadline time.Time, minRemaining time.Duration) bool {
+	if deadline.IsZero() {
+		return true
+	}
+	return deadline.Sub(now) >= minRemaining
 }
 
 func isAgentPool(client llm.Client, pool string) bool {
@@ -119,46 +296,179 @@ func isPolicyDenied(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "POLICY_DENIED")
 }
 
+// CodeUpstreamTransientEarly is the fallback reason for an agent session that
+// died on a typed transient upstream error before any turn or modification.
+const CodeUpstreamTransientEarly = "UPSTREAM_TRANSIENT_EARLY"
+
+// earlyTransientPoolSwitch marks an eligible early upstream failure. The
+// fallback pool may replay only when turns==0 and no in-scope modification
+// was harvested; the marker carries those counts so the decision is auditable.
+type earlyTransientPoolSwitch struct {
+	cause         error
+	turns         int
+	modifiedFiles int
+}
+
+func (e *earlyTransientPoolSwitch) Error() string { return e.cause.Error() }
+func (e *earlyTransientPoolSwitch) Unwrap() error {
+	return e.cause
+}
+
+// markEarlyTransient wraps err for pool switching only when it chains to a
+// typed transient upstream status and the session produced zero turns and
+// zero harvested modifications. Everything else is returned unchanged.
+func markEarlyTransient(err error, turns, modifiedFiles int) error {
+	if err == nil || turns != 0 || modifiedFiles != 0 {
+		return err
+	}
+	var ue *llm.UpstreamHTTPError
+	if !errors.As(err, &ue) || !ue.Transient() {
+		return err
+	}
+	return &earlyTransientPoolSwitch{cause: err, turns: turns, modifiedFiles: modifiedFiles}
+}
+
+// isEarlyTransientPoolSwitch reports whether err is an eligible early failure.
+func isEarlyTransientPoolSwitch(err error) bool {
+	var e *earlyTransientPoolSwitch
+	return errors.As(err, &e)
+}
+
 // Run executes one L2 worker request end-to-end. When the run fails closed with
 // OUTBOUND_REDACTION_BLOCKED and sidecar.mode_fallback_pools names a different
 // pool for the mode, the whole request is re-executed once on that pool, through
 // the same OutboundRedactionGate. The retry is part of the same L1 worker call.
-func (w *Worker) Run(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp.SidecarWorkerResult, error) {
+//
+// Code mode is exempt from the automatic pool fallback: by the time a code run
+// reaches the outbound gate its isolated copy has only been planned, never
+// published (publish happens only after the gate passes), and re-running the
+// whole task on another pool could stack a second implementation onto a tree
+// that already holds changes. The THINKING_BUDGET_EXHAUSTED availability retry
+// survives only when the run produced no file modifications.
+// the same OutboundRedactionGate. The retry is part of the same L1 worker call
+// and shares the global concurrency permit and the model-phase total budget.
+func (w *Worker) Run(ctx context.Context, req mcp.SidecarWorkerRequest) (res mcp.SidecarWorkerResult, err error) {
+	// One normalization exit covers slot acquisition, every runOnce return and
+	// both pool attempts. Typed lifecycle envelopes are preserved verbatim.
+	lc := newRunLifecycle(ctx, w.cleanupBudget)
+	defer func() { err = lc.normalizeRunError(err) }()
+
+	release, err := w.acquireWorkerSlot(ctx)
+	if err != nil {
+		return mcp.SidecarWorkerResult{}, err
+	}
+	defer release()
+
+	// One shared deadline for every model-spending phase of this call
+	// (agent session, trajectory synthesis, redaction rewrites, fallback).
+	modelCtx, cancelModel := context.WithTimeout(ctx, w.modelBudget)
+	defer cancelModel()
+	// The lifecycle keeps the original request ctx (CANCEL-09) and creates
+	// harvest/preview/write windows at their own phase entry, so a long model
+	// phase never pre-spends the commit budget. The write deadline is created
+	// at most once per Run.
+
 	// The MCP surface already refuses code on read-only handles; the worker
 	// repeats the check by both handle and canonical path/directory identity so
 	// no alias, mixed-case path, or nested root can publish into a read-only tree.
 	if req.Mode == "code" && w.cfg != nil && w.cfg.Domains.IsReadOnlyTarget(req.AssetRef, req.TargetPath) {
 		return mcp.SidecarWorkerResult{}, errors.New("MODE_DENIED")
 	}
-	res, err := w.runOnce(ctx, req)
+	res, err = w.runOnce(modelCtx, req, lc)
 	fallback := ""
 	if w.cfg != nil {
 		fallback = w.cfg.Sidecar.ModeFallbackPools[req.Mode]
 	}
 	reason := fallbackReason(err)
-	if err == nil || reason == "" || fallback == "" || fallback == req.Pool {
-		if err == nil {
+	if err == nil {
+		// A successful in-run fallback draft repair already annotated the
+		// fallback pool; do not overwrite it with the primary pool.
+		if !res.Fallback {
 			annotatePool(res.Payload, req.Pool, "", "")
 		}
+		return res, nil
+	}
+	// OUTBOUND_REDACTION_BLOCKED never triggers a whole-order re-execution of
+	// the research agent. runOnce already attempted at most one tool-free
+	// draft repair on the fallback pool with the same gate; anything still
+	// blocked fails closed. Availability/transient reasons below keep the
+	// bounded whole-order pool replay.
+	if reason == redaction.CodeBlocked {
+		return res, err
+	}
+	if reason == "" || fallback == "" || fallback == req.Pool || !fallbackPolicyAllowed(req.Mode, err, reason) {
+		return res, err
+	}
+	// Never start a replay when the shared model context is already done
+	// (client cancellation or total budget expiry).
+	if modelCtx.Err() != nil {
+		return res, err
+	}
+	// Never start a replay when the shared model budget cannot cover a
+	// meaningful second attempt.
+	now := w.now
+	if now == nil {
+		now = time.Now
+	}
+	if deadline, ok := modelCtx.Deadline(); ok && !fallbackBudgetAllowed(now(), deadline, minFallbackModelBudget) {
+		w.auditFallback(req, fallback, reason+":budget_exhausted", err)
 		return res, err
 	}
 	retry := req
 	retry.Pool = fallback
-	res, err = w.runOnce(ctx, retry)
+	res, err = w.runOnce(modelCtx, retry, lc)
 	w.auditFallback(req, fallback, reason, err)
+	res.Fallback = true
 	if err != nil {
-		return mcp.SidecarWorkerResult{}, err
+		return res, err
 	}
 	annotatePool(res.Payload, fallback, req.Pool, reason)
 	return res, nil
 }
 
+// codeTerminalError carries the number of harvested file modifications a code
+// run already produced when it terminated with a retryable availability error.
+type codeTerminalError struct {
+	cause         error
+	filesModified int
+}
+
+func (e *codeTerminalError) Error() string { return e.cause.Error() }
+func (e *codeTerminalError) Unwrap() error { return e.cause }
+
+// fallbackAllowed decides whether a terminal availability error may trigger
+// the whole-order pool retry. A security gate block is NEVER a whole-order
+// replay reason in any mode: runOnce already attempts at most one tool-free
+// draft repair on the fallback pool with the same gate. A thinking-budget
+// exhaustion is only retried when no file modifications exist, so no second
+// implementation can be stacked on partial work. Other availability modes keep
+// the historical policy.
+func fallbackPolicyAllowed(mode string, err error, reason string) bool {
+	if reason == redaction.CodeBlocked {
+		return false
+	}
+	if mode != "code" {
+		return true
+	}
+	if reason == llm.CodeThinkingExhausted {
+		var terminal *codeTerminalError
+		if errors.As(err, &terminal) && terminal.filesModified > 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // fallbackReason returns the error code that sends a run to the mode's
-// fallback pool: a fail-closed outbound gate, or a reasoning model that spent
-// its whole budget thinking. Any other error returns "".
+// fallback pool: a fail-closed outbound gate, a reasoning model that spent
+// its whole budget thinking, or an early zero-turn/zero-modification
+// transient upstream failure. Any other error returns "".
 func fallbackReason(err error) string {
 	if err == nil {
 		return ""
+	}
+	if isEarlyTransientPoolSwitch(err) {
+		return CodeUpstreamTransientEarly
 	}
 	if err.Error() == redaction.CodeBlocked {
 		return redaction.CodeBlocked
@@ -189,43 +499,122 @@ func annotatePool(payload map[string]any, pool, fallbackFrom, reason string) {
 	}
 }
 
+func safeWorkerAuditMode(mode string) string {
+	switch mode {
+	case "research", "doc", "code":
+		return mode
+	default:
+		return "unknown"
+	}
+}
+
+func safeFallbackReason(reason string) string {
+	switch reason {
+	case "", redaction.CodeBlocked, llm.CodeThinkingExhausted, CodeUpstreamTransientEarly:
+		return reason
+	}
+	base := strings.TrimSuffix(reason, ":budget_exhausted")
+	if base != reason {
+		switch base {
+		case redaction.CodeBlocked, llm.CodeThinkingExhausted, CodeUpstreamTransientEarly:
+			return base + ":budget_exhausted"
+		}
+	}
+	return "other"
+}
+
 func (w *Worker) auditFallback(req mcp.SidecarWorkerRequest, to, reason string, err error) {
+	code := ""
+	outcome := "ok"
+	if err != nil {
+		outcome = "error"
+		code = auditlog.SanitizeErrorCode(err.Error())
+	}
+	assetRef := mcp.SafeAuditAssetRef(w.cfg, req.AssetRef)
+	fromPool := mcp.SafeAuditPool(w.cfg, req.Pool)
+	toPool := mcp.SafeAuditPool(w.cfg, to)
+	mode := safeWorkerAuditMode(req.Mode)
+	fields := map[string]any{
+		"worker_run_id": req.WorkerRunID,
+		"mode":          mode,
+		"reason":        safeFallbackReason(reason),
+		"outcome":       outcome,
+	}
+	if assetRef != "" {
+		fields["asset_ref"] = assetRef
+	}
+	if fromPool != "" {
+		fields["from_pool"] = fromPool
+	}
+	if toPool != "" {
+		fields["to_pool"] = toPool
+	}
+	if code != "" {
+		fields["error_code"] = code
+	}
+	if w.Security != nil && w.Security.Enabled() {
+		ev := map[string]any{"event": auditlog.EventPoolFallback}
+		for k, v := range fields {
+			ev[k] = v
+		}
+		_ = w.Security.Emit(ev)
+	}
 	if w.AuditLog == nil {
 		return
 	}
-	entry := map[string]any{
-		"event":     "sidecar_pool_fallback",
-		"mode":      req.Mode,
-		"asset_ref": req.AssetRef,
-		"from_pool": req.Pool,
-		"to_pool":   to,
-		"reason":    reason,
-		"outcome":   "ok",
-	}
-	if err != nil {
-		code, _, _ := strings.Cut(err.Error(), ":")
-		if code == "" || strings.Trim(code, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != "" {
-			code = "WORKER_ERROR"
-		}
-		entry["outcome"] = "error"
-		entry["error_code"] = code
+	entry := map[string]any{"event": "sidecar_pool_fallback"}
+	for k, v := range fields {
+		entry[k] = v
 	}
 	line, _ := json.Marshal(entry)
 	_, _ = fmt.Fprintf(w.AuditLog, "persona-asset-kernel audit: %s\n", line)
 }
 
-func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp.SidecarWorkerResult, error) {
+func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest, lc *runLifecycle) (result mcp.SidecarWorkerResult, err error) {
+	if lc == nil {
+		// Direct callers/tests without a lifecycle get a per-call lifecycle
+		// rooted at the model ctx; production always supplies one from Run.
+		lc = newRunLifecycle(ctx, w.cleanupBudget)
+	}
+	auditRecorder := newRepairAuditRecorder()
+	ctx = withRepairAuditRecorder(ctx, auditRecorder)
+	defer w.emitRepairAudit(req, auditRecorder)
+	// Segment telemetry ledger. It is copied onto every return (including
+	// early errors) via defer so failed runs still report the stages reached.
+	timing := mcp.WorkerTiming{IndexApplicable: req.Mode != "doc"}
+	if req.Mode == "doc" {
+		timing.CacheStatus = "not_applicable"
+	}
+	defer func() { result.Timing = timing }()
+
 	var (
 		docSnap           *dockernel.WorkspaceSnapshot
 		docPreview        *dockernel.WorkspaceCommitResult
+		docUpdatesGate    gatedDocUpdates
 		docParagraphs     []string
-		sourceFiles       []string
-		dataFiles         []string
 		deterministicMeta map[string]any
+		gate              *redaction.Gate
 		out               SessionOutput
-		err               error
+		// codePlan is the gate-safe isolated-copy delta. It is published only
+		// after the OutboundRedactionGate passes; nil for non-code and legacy
+		// in-place executor paths.
+		codePlan         *repokernel.CopyHarvestPlan
+		codePublishOn    bool
+		indexCacheStatus string
+		// closureEval is the deterministic code verdict (blockers +
+		// verification_ready) computed from the full run sequence. It is
+		// stamped into the pre-gate receipt and re-applied as the final
+		// reconcile after gate rewrite and publication.
+		closureEval codeClosureEvaluation
+		// runtimeRepoRoots are the canonical target/git-root/isolated-copy
+		// paths observed during this run. They let the pre-gate normalizer
+		// collapse only known checkout prefixes, never arbitrary host trees.
+		runtimeRepoRoots []string
 	)
 
+	if req.TargetPath != "" {
+		runtimeRepoRoots = append(runtimeRepoRoots, req.TargetPath)
+	}
 	switch req.Mode {
 	case "research":
 		if w.repo != nil && strings.TrimSpace(req.TargetPath) != "" {
@@ -233,11 +622,32 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp
 				return mcp.SidecarWorkerResult{}, valErr
 			}
 		}
-		sourceFiles, dataFiles = collectRepoIndexFiles(req.TargetPath)
+		walkStart := time.Now()
+		disc := discoverRepoIndexCandidates(req.TargetPath)
+		runtimeRepoRoots = append(runtimeRepoRoots, disc.Root)
+		timing.WalkMs = time.Since(walkStart).Milliseconds()
+		// High-assurance coverage gate before spending inner-LLM tokens.
+		gateBuildStart := time.Now()
+		var (
+			prep    indexPrep
+			gateErr error
+		)
+		// Assign (not :=) so the function-scope gate is the index-backed one.
+		gate, prep, gateErr = w.buildRepoGate(ctx, req, disc)
+		timing.GateBuildMs = time.Since(gateBuildStart).Milliseconds()
+		recordIndexTiming(&timing, prep)
+		indexCacheStatus = prep.status
+		if gateErr != nil {
+			return mcp.SidecarWorkerResult{}, gateErr
+		}
+		if w.cfg.Sidecar.StrictIndexCoverage && !gate.IndexCoverageSatisfied() {
+			return mcp.SidecarWorkerResult{}, errors.New(redaction.CodeIndexCoverageIncomplete)
+		}
 		out, err = w.executor.Execute(ctx, req, nil)
 		if err != nil {
 			return mcp.SidecarWorkerResult{}, err
 		}
+		recordAgentSessionTiming(&timing, out.Agent)
 		deterministicMeta = map[string]any{
 			"read_only_sandbox": true,
 			"asset_ref":         req.AssetRef,
@@ -271,17 +681,20 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp
 			docParagraphs = append(docParagraphs, strings.Split(sec.Content, "\n")...)
 		}
 		if !w.customExec && w.defaultEx != nil && isAgentPool(w.llm, req.Pool) && w.repo != nil {
-			out, err = w.runDocAgentSession(ctx, req, docSnap)
+			out, err = w.runDocAgentSession(ctx, req, docSnap, lc)
 		} else {
 			out, err = w.executor.Execute(ctx, req, docSnap)
 		}
 		if err != nil {
 			return mcp.SidecarWorkerResult{}, err
 		}
+		recordAgentSessionTiming(&timing, out.Agent)
 		// Nothing reaches the document yet: doc_gate runs in memory here and
 		// the commit happens only after the OutboundRedactionGate passes, so a
 		// blocked or fallen-back run never leaves a revision behind.
-		preview, previewErr := w.docs.PreviewWorkspaceUpdates(ctx, *docSnap, out.DocUpdates, w.MinDocCards)
+		previewCtx, cancelPreview := lc.previewContext()
+		preview, previewErr := w.docs.PreviewWorkspaceUpdates(previewCtx, *docSnap, out.DocUpdates, w.MinDocCards)
+		cancelPreview()
 		if previewErr != nil {
 			return mcp.SidecarWorkerResult{}, previewErr
 		}
@@ -298,6 +711,7 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp
 		if valErr != nil {
 			return mcp.SidecarWorkerResult{}, valErr
 		}
+		runtimeRepoRoots = append(runtimeRepoRoots, validatedRoot)
 		initialRepoInfo, statErr := os.Lstat(validatedRoot)
 		if statErr != nil {
 			return mcp.SidecarWorkerResult{}, statErr
@@ -305,46 +719,82 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp
 		if w.cfg != nil && w.cfg.Domains.IsReadOnlyTarget(req.AssetRef, req.TargetPath, validatedRoot) {
 			return mcp.SidecarWorkerResult{}, errors.New("MODE_DENIED")
 		}
-		sourceFiles, dataFiles = collectRepoIndexFiles(req.TargetPath)
+		walkStart := time.Now()
+		disc := discoverRepoIndexCandidates(req.TargetPath)
+		runtimeRepoRoots = append(runtimeRepoRoots, disc.Root)
+		timing.WalkMs = time.Since(walkStart).Milliseconds()
+		gateBuildStart := time.Now()
+		var (
+			prep    indexPrep
+			gateErr error
+		)
+		// Assign (not :=) so the function-scope gate is the index-backed one.
+		gate, prep, gateErr = w.buildRepoGate(ctx, req, disc)
+		timing.GateBuildMs = time.Since(gateBuildStart).Milliseconds()
+		recordIndexTiming(&timing, prep)
+		indexCacheStatus = prep.status
+		if gateErr != nil {
+			return mcp.SidecarWorkerResult{}, gateErr
+		}
+		if w.cfg.Sidecar.StrictIndexCoverage && !gate.IndexCoverageSatisfied() {
+			return mcp.SidecarWorkerResult{}, errors.New(redaction.CodeIndexCoverageIncomplete)
+		}
 
 		if !w.customExec && w.defaultEx != nil && isAgentPool(w.llm, req.Pool) {
 			baseSnap, workCopy, cleanup, copyErr := w.repo.MaterializeIsolatedCopy(ctx, req.TargetPath)
 			if copyErr != nil {
 				return mcp.SidecarWorkerResult{}, copyErr
 			}
+			runtimeRepoRoots = append(runtimeRepoRoots, workCopy)
 			defer cleanup()
 
 			resp, parsedPayload, runErr := w.defaultEx.runCodeAgentInCopy(ctx, req, workCopy)
 			if isPolicyDenied(runErr) {
 				return mcp.SidecarWorkerResult{}, runErr
 			}
+			// A caller cancellation stops the call before harvest/synthesis:
+			// those steps must not run on the cancelled model context. The
+			// chain is preserved by the caller's errors.Is check.
+			if errors.Is(runErr, context.Canceled) {
+				return mcp.SidecarWorkerResult{}, context.Canceled
+			}
 
-			// Always harvest the isolated working copy BEFORE cleanup() runs, even
-			// when the agent hit error_max_turns or agent_timeout_seconds.
-			// HarvestCopyResultForTarget revalidates read-only policy and exact
-			// target/snapshot directory identity (os.SameFile) under the worktree
-			// lock immediately before (and on seal of) publication.
+			// Harvest the isolated working copy into a gate-safe PLAN before
+			// cleanup() runs, even when the agent hit error_max_turns or
+			// agent_timeout_seconds. Planning is read-only against the target
+			// tree: publication happens only after the outbound gate passes,
+			// and PublishCopyPlan revalidates read-only policy and exact
+			// target/snapshot directory identity (os.SameFile) under the
+			// publish lock immediately before (and on seal of) publication.
 			publish := w.cfg.Sidecar.ShouldPublishCode()
-			harvestRes, harvestErr := w.repo.HarvestCopyResultForTarget(
-				ctx,
+			harvestCtx, cancelHarvest := lc.harvestContext()
+			plan, harvestErr := w.repo.PlanCopyHarvestForTarget(
+				harvestCtx,
 				baseSnap,
 				workCopy,
 				req.AllowedPaths,
 				w.cfg.Sidecar.DependencyByproductDirs,
-				publish,
 				req.AssetRef,
 				req.TargetPath,
 			)
+			cancelHarvest()
 			if harvestErr != nil {
-				return mcp.SidecarWorkerResult{}, harvestErr
+				return mcp.SidecarWorkerResult{}, repokernel.WrapHarvestError("code_plan_copy_harvest", "", harvestErr)
 			}
+			codePlan = plan
+			codePublishOn = publish
+			harvestRes := plan.Result()
 
 			timedOut := errors.Is(runErr, context.DeadlineExceeded)
+			agentTurns := 0
+			if resp.Agent != nil {
+				agentTurns = resp.Agent.Turns
+			}
 			synthesized := false
 			if parsedPayload == nil {
 				hasWork := len(harvestRes.ModifiedFiles) > 0 || len(resp.AgentNotes) > 0 || len(resp.AgentToolNotes) > 0 || strings.TrimSpace(resp.Content) != ""
 				if !hasWork && runErr != nil {
-					return mcp.SidecarWorkerResult{}, runErr
+					return mcp.SidecarWorkerResult{}, &codeTerminalError{cause: markEarlyTransient(runErr, agentTurns, len(harvestRes.ModifiedFiles)), filesModified: len(harvestRes.ModifiedFiles)}
 				}
 				synthCtx := map[string]any{
 					"modified_files": harvestRes.ModifiedFiles,
@@ -368,7 +818,7 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp
 					}
 					synthesized = true
 				} else if runErr != nil {
-					return mcp.SidecarWorkerResult{}, runErr
+					return mcp.SidecarWorkerResult{}, &codeTerminalError{cause: markEarlyTransient(runErr, agentTurns, len(harvestRes.ModifiedFiles)), filesModified: len(harvestRes.ModifiedFiles)}
 				} else {
 					return mcp.SidecarWorkerResult{}, errors.New("empty json response")
 				}
@@ -381,6 +831,13 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp
 				Synthesized: synthesized,
 				TimedOut:    timedOut,
 			}
+			recordAgentSessionTiming(&timing, out.Agent)
+			delivery := "published"
+			if !publish {
+				delivery = "discarded"
+			} else if len(harvestRes.ModifiedFiles) == 0 {
+				delivery = "no_changes"
+			}
 			deterministicMeta = map[string]any{
 				"modified_files":  harvestRes.ModifiedFiles,
 				"reverted_count":  harvestRes.RevertedCount,
@@ -388,6 +845,7 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp
 				"harvest_applied": true,
 				"isolated_copy":   true,
 				"published":       publish,
+				"delivery":        delivery,
 				"executor":        "worktree_agent",
 			}
 			addCodeReceipt(deterministicMeta, harvestRes, resp.AgentTestRuns)
@@ -405,26 +863,50 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp
 				}
 			}
 			workerStatus, _ := parsedPayload["status"].(string)
-			deterministicMeta["closure_ready"] = strings.EqualFold(strings.TrimSpace(workerStatus), "OK") &&
+			closureReady := strings.EqualFold(strings.TrimSpace(workerStatus), "OK") &&
 				codeClosureReady(harvestRes, resp.AgentTestRuns, synthesized, timedOut)
+			if !publish {
+				// No persistent artifact exists in this mode: the harvested
+				// delta is destroyed with the copy. Never claim closure for a
+				// delivery that never reached the target tree.
+				closureReady = false
+				appendPayloadGap(parsedPayload, codeDiscardedGap)
+			}
+			deterministicMeta["closure_ready"] = closureReady
+			closureEval = evaluateCodeClosure(harvestRes, resp.AgentTestRuns, synthesized, timedOut)
+			applyCodeClosureReceipt(deterministicMeta, closureEval)
 		} else {
+			// Legacy in-place executor (HTTP/custom): the executor writes the
+			// target tree directly, so capture the pre-session dirt baseline
+			// before Execute and guard the scope harvest against overwriting it.
+			baseline, baselineErr := w.repo.CaptureInPlaceBaseline(ctx, req.TargetPath)
+			if baselineErr != nil {
+				return mcp.SidecarWorkerResult{}, baselineErr
+			}
 			out, err = w.executor.Execute(ctx, req, nil)
 			if err != nil {
 				return mcp.SidecarWorkerResult{}, err
 			}
-			harvestRes, harvestErr := w.repo.HarvestWorktreeInPlaceForTarget(
-				ctx,
+			recordAgentSessionTiming(&timing, out.Agent)
+			harvestCtx, cancelLegacyHarvest := lc.harvestContext()
+			harvestRes, harvestErr := w.repo.HarvestWorktreeInPlaceGuardedForTarget(
+				harvestCtx,
 				req.TargetPath,
 				"",
 				req.AllowedPaths,
 				w.cfg.Sidecar.DependencyByproductDirs,
+				baseline,
 				req.AssetRef,
 				validatedRoot,
 				initialRepoInfo,
 			)
+			cancelLegacyHarvest()
 			if harvestErr != nil {
-				return mcp.SidecarWorkerResult{}, harvestErr
+				return mcp.SidecarWorkerResult{}, repokernel.WrapHarvestError("code_inplace_harvest", "", harvestErr)
 			}
+			// The legacy executor wrote the target tree directly; invalidate
+			// any clean snapshot so the next call rebuilds with the new content.
+			w.invalidateRepoIndex(req.TargetPath)
 			deterministicMeta = map[string]any{
 				"modified_files":  harvestRes.ModifiedFiles,
 				"reverted_count":  harvestRes.RevertedCount,
@@ -432,30 +914,117 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp
 				"harvest_applied": true,
 				"isolated_copy":   false,
 				"published":       true,
+				"delivery":        "published",
 			}
 			addCodeReceipt(deterministicMeta, harvestRes, nil)
 			if out.Executor != "" {
 				deterministicMeta["executor"] = out.Executor
 			}
+			// Legacy in-place HTTP/custom executors expose no structured test
+			// sequence, so a changed tree without runs is a missing-test blocker.
+			closureEval = evaluateCodeClosure(harvestRes, nil, out.Synthesized, out.TimedOut)
+			applyCodeClosureReceipt(deterministicMeta, closureEval)
 		}
 	default:
 		return mcp.SidecarWorkerResult{}, errors.New("UNSUPPORTED_MODE")
 	}
 
-	gate := w.buildGate(sourceFiles, dataFiles, docParagraphs, req)
-	if req.Mode != "doc" && deterministicMeta != nil {
-		stats := gate.IndexStats()
-		deterministicMeta["source_index"] = map[string]any{
-			"source_files":     stats.SourceFiles,
-			"data_files":       stats.DataFiles,
-			"bytes_indexed":    stats.BytesIndexed,
-			"skipped_binary":   stats.SkippedBinary,
-			"truncated_files":  stats.TruncatedFiles,
-			"budget_exhausted": stats.BudgetExhausted,
+	if gate == nil {
+		// Only doc reaches here (repo modes built their gate via
+		// buildRepoGate); doc has no repository index, so walk/index/tokenize
+		// stay unpopulated and the file lists are empty. A repo mode without
+		// its index-backed gate fails closed instead of gating against nothing.
+		if req.Mode != "doc" {
+			return mcp.SidecarWorkerResult{}, errors.New("repo-mode outbound gate missing")
+		}
+		gateBuildStart := time.Now()
+		gate = w.buildGate(nil, nil, docParagraphs, req)
+		timing.GateBuildMs = time.Since(gateBuildStart).Milliseconds()
+	}
+	if req.Mode == "doc" && docSnap != nil {
+		// One write-boundary gate for HTTP, native-agent harvest and custom
+		// executors, after preview and before payload repair/commit. The
+		// checked copy is what commitDoc sends to the provider.
+		writeGate := w.buildDocWriteGate(req, *docSnap)
+		if verdict := inspectDocUpdates(writeGate, out.DocUpdates); !verdict.Passed {
+			return mcp.SidecarWorkerResult{}, &docUpdatesBlockedError{verdict: verdict}
+		}
+		values := make(map[string]string, len(out.DocUpdates))
+		for id, body := range out.DocUpdates {
+			values[id] = body
+		}
+		docUpdatesGate = gatedDocUpdates{
+			values: values, digest: digestDocUpdates(values), checked: true,
 		}
 	}
+	if req.Mode != "doc" && deterministicMeta != nil {
+		stats := gate.IndexStats()
+		unindexedCats := stats.UnindexedCategories
+		if unindexedCats == nil {
+			unindexedCats = []string{}
+		}
+		sourceIndex := map[string]any{
+			"source_files":         stats.SourceFiles,
+			"data_files":           stats.DataFiles,
+			"bytes_indexed":        stats.BytesIndexed,
+			"skipped_binary":       stats.SkippedBinary,
+			"truncated_files":      stats.TruncatedFiles,
+			"read_failures":        stats.ReadFailures,
+			"walk_failures":        stats.WalkFailures,
+			"budget_exhausted":     stats.BudgetExhausted,
+			"coverage_complete":    stats.CoverageComplete,
+			"full_files":           stats.FullFiles,
+			"sampled_files":        stats.SampledFiles,
+			"partial_files":        stats.PartialFiles,
+			"unindexed_files":      stats.UnindexedFiles,
+			"unindexed_categories": unindexedCats,
+			"strict_coverage":      w.cfg.Sidecar.StrictIndexCoverage,
+		}
+		if indexCacheStatus != "" {
+			sourceIndex["cache_status"] = indexCacheStatus
+		}
+		deterministicMeta["source_index"] = sourceIndex
+	}
+	// Surface the segmented ledger in the receipt BEFORE sanitization so the
+	// gate inspects it; timing values are content-free numerics. The pointer
+	// keeps gate_enforce_ms updates visible to the callback's map reference.
+	if deterministicMeta != nil {
+		deterministicMeta["timing"] = &timing
+		if out.Agent != nil && out.Agent.Telemetry != nil {
+			deterministicMeta["telemetry"] = out.Agent.Telemetry
+		}
+		if out.Agent != nil && out.Agent.StopReason != "" {
+			deterministicMeta["stop_reason"] = out.Agent.StopReason
+		}
+	}
+	// High-assurance mode: an incomplete index is an explicit coverage failure
+	// rather than a receipt-only marker. Fail closed before any payload is
+	// sanitized or returned.
+	if w.cfg.Sidecar.StrictIndexCoverage && !gate.IndexCoverageSatisfied() {
+		return mcp.SidecarWorkerResult{}, errors.New(redaction.CodeIndexCoverageIncomplete)
+	}
+	// Normalize only paths tied to this run before receipt sanitization and
+	// the first full OutboundRedactionGate inspection. Unknown host paths,
+	// URLs, credentials and every non-path rule remain untouched. The same
+	// policy runs after every rewrite (including cross-pool fallback), and
+	// the original gate still inspects the complete candidate afterwards.
+	pathPolicy := newRuntimePathPolicy(
+		req.TargetPath,
+		runtimeRepoRoots,
+		w.cfg.Sidecar.TempRoot,
+		out.Executor == "worktree_agent",
+	)
+	if deterministicMeta != nil {
+		auditRecorder.addPathStats(pathPolicy.normalizePayload(gate, deterministicMeta))
+	}
 	deterministicMeta = sanitizeReceipt(gate, deterministicMeta)
-	candidate := normalizeCandidate(out.Payload, req, deterministicMeta)
+	// Gate the FULL draft before any deterministic slimming: unrequested
+	// metrics/decisions are removed only after the verdict passes, so a long
+	// identifier or packed address in a pruned field cannot bypass the gate
+	// (NUM-01). Deletion is monotonic; the slimmed final payload needs no
+	// second source-index pass, and the MCP leaksToL1 backstop still runs.
+	candidate := buildCandidate(out.Payload, req, deterministicMeta)
+	auditRecorder.addPathStats(pathPolicy.normalizePayload(gate, candidate))
 
 	maxRetries := w.cfg.Sidecar.MaxRedactionRetries
 	if maxRetries <= 0 {
@@ -473,49 +1042,209 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest) (mcp
 		}
 	}
 
+	preserveCandidate := func(rewritten map[string]any) {
+		rewritten["mode"] = req.Mode
+		rewritten["asset_ref"] = req.AssetRef
+		if deterministicMeta != nil {
+			rewritten["verification"] = deterministicMeta
+		}
+		// Redaction rewrites repair sensitive spans only; they must never
+		// change the worker-reported status. Restore the original status
+		// verbatim so a weak/compromised rewriter cannot promote FAILED/PARTIAL
+		// to OK or smuggle an invented status through the gate. Authoritative
+		// doc_gate / code-closure reconciliation still downgrades afterwards.
+		if status, exists := candidate["status"]; exists {
+			rewritten["status"] = status
+		} else {
+			delete(rewritten, "status")
+		}
+		// A model rewrite may reintroduce a checkout/temp path. Apply the same
+		// deterministic cleanup before the gate rechecks the whole payload.
+		auditRecorder.addPathStats(pathPolicy.normalizePayload(gate, rewritten))
+	}
+	enforceStart := time.Now()
 	outcome := gate.EnforceWithRewrite(
 		candidate,
 		maxRetries,
 		rewriteMaxTokens,
 		rewriteFn,
-		func(rewritten map[string]any) {
-			rewritten["mode"] = req.Mode
-			rewritten["asset_ref"] = req.AssetRef
-			if deterministicMeta != nil {
-				rewritten["verification"] = deterministicMeta
-			}
-		},
+		preserveCandidate,
 	)
+	timing.GateEnforceMs = time.Since(enforceStart).Milliseconds()
+	timing.GateMs = timing.GateBuildMs + timing.GateEnforceMs
+	// Refresh the final timing into the gated receipt regardless of whether
+	// sanitization cloned the meta map.
+	if verification, ok := outcome.Payload["verification"].(map[string]any); ok {
+		verification["timing"] = timing
+	}
+	w.emitGateAudit(req, outcome)
+	fallbackRepairUsed := false
 	if !outcome.Passed {
-		return mcp.SidecarWorkerResult{}, errors.New(redaction.CodeBlocked)
+		// M3 cost fix: a gate block must NOT cold-start the whole research
+		// agent on another pool. Allow at most one tool-free draft repair on
+		// the configured fallback pool, rechecked by the identical gate.
+		repairDraft := outcome.LastDraft
+		if repairDraft == nil {
+			repairDraft = candidate
+		}
+		fr := w.fallbackTargetedRepair(
+			ctx, req, gate, repairDraft, outcome.LastVerdict, outcome.Rewrites,
+			outcome.Attempts, rewriteMaxTokens, preserveCandidate,
+		)
+		repaired, attempted, repairedOK := fr.payload, fr.attempted, fr.ok
+		fallbackPool := ""
+		if w.cfg != nil {
+			fallbackPool = w.cfg.Sidecar.ModeFallbackPools[req.Mode]
+		}
+		w.emitGateAudit(req, redaction.SelfHealOutcome{AuditTrail: fr.trail})
+		if repairedOK {
+			outcome.Passed = true
+			outcome.Payload = repaired
+			outcome.FailClosed = false
+			outcome.Rewrites += fr.rounds
+			outcome.Attempts += fr.rounds
+			outcome.AuditTrail = append(outcome.AuditTrail, map[string]any{
+				"attempt":               outcome.Attempts,
+				"is_rewrite":            true,
+				"fallback_draft_repair": true,
+				"passed":                true,
+			})
+			fallbackRepairUsed = true
+			annotatePool(repaired, fallbackPool, req.Pool, redaction.CodeBlocked)
+			w.auditFallback(req, fallbackPool, redaction.CodeBlocked, nil)
+		} else {
+			if attempted {
+				w.auditFallback(req, fallbackPool, redaction.CodeBlocked, errors.New(redaction.CodeBlocked))
+			}
+			blockedErr := &gateBlockedError{
+				result:  mcp.SidecarWorkerResult{GateAttempts: outcome.Attempts, GateRewrites: outcome.Rewrites},
+				draft:   repairDraft,
+				gate:    gate,
+				verdict: outcome.LastVerdict,
+				pool:    req.Pool,
+			}
+			return mcp.SidecarWorkerResult{GateAttempts: outcome.Attempts, GateRewrites: outcome.Rewrites}, blockedErr
+		}
+	}
+	// Gate passed on the complete draft; now prune unrequested receipt sections
+	// (the final outbound shape matches the historical slimmed receipt).
+	slimCandidateReceipt(outcome.Payload, req, deterministicMeta)
+	// Gate passed: only now publish the planned isolated-copy delta into the
+	// target worktree. A CAS/rollback failure is returned (and is never an
+	// automatic pool retry for code); the deferred copy cleanup still runs.
+	if codePlan != nil && codePublishOn {
+		writeCtx, cancelWrite, writeErr := lc.writeContext("code_publish")
+		if writeErr != nil {
+			return mcp.SidecarWorkerResult{}, writeErr
+		}
+		defer cancelWrite()
+		if pubErr := codePlan.PublishCopyPlan(writeCtx); pubErr != nil {
+			return mcp.SidecarWorkerResult{}, repokernel.WrapHarvestError("code_publish", "", pubErr)
+		}
+		// The publish writes uncommitted changes into the target tree; the
+		// clean snapshot is stale from this moment on. Drop it immediately.
+		w.invalidateRepoIndex(req.TargetPath)
+	}
+	if codePlan != nil {
+		// Reconcile the authoritative delivery receipt on the FINAL gated
+		// payload: a rewrite round can replace the gaps/verification map, so
+		// re-assert the discarded contract after the gate passes.
+		if !codePublishOn {
+			appendPayloadGap(outcome.Payload, codeDiscardedGap)
+			if verification, _ := outcome.Payload["verification"].(map[string]any); verification != nil {
+				verification["delivery"] = "discarded"
+				verification["closure_ready"] = false
+				verification["published"] = false
+			}
+		}
+	}
+	if req.Mode == "code" {
+		if verification, ok := outcome.Payload["verification"].(map[string]any); ok {
+			if d, ok := verification["delivery"].(string); ok && d != "" {
+				outcome.Payload["delivery"] = d
+			}
+		}
+		// FINAL deterministic state recovery: gate rewrite and publication are
+		// complete, so re-apply the closure verdict to the delivered payload.
+		// A rewrite that restored status=OK or replaced verification cannot
+		// leave a blocked change set reported as complete.
+		reconcileCodeClosure(outcome.Payload, closureEval)
 	}
 	outcome.Payload["redaction_gate"] = map[string]any{
 		"passed":   true,
 		"attempts": outcome.Attempts,
 		"rewrites": outcome.Rewrites,
 	}
-	result := mcp.SidecarWorkerResult{Payload: outcome.Payload}
+	result = mcp.SidecarWorkerResult{Payload: outcome.Payload}
 	if docPreview != nil {
 		// A compliance rewrite cannot attest to completion of the authoring task.
 		reported, _ := out.Payload["status"].(string)
 		if isDocFailure(reported) || strings.EqualFold(strings.TrimSpace(reported), "PARTIAL") {
 			outcome.Payload["status"] = strings.TrimSpace(reported)
 		}
-		if err := w.commitDoc(ctx, req, *docSnap, out, *docPreview, gate, &result); err != nil {
-			return mcp.SidecarWorkerResult{}, err
+		writeCtx, cancelWrite, writeErr := lc.writeContext("doc_commit")
+		if writeErr != nil {
+			return mcp.SidecarWorkerResult{GateAttempts: outcome.Attempts, GateRewrites: outcome.Rewrites}, writeErr
+		}
+		defer cancelWrite()
+		if err := w.commitDoc(writeCtx, req, *docSnap, out, *docPreview, gate, &result, docUpdatesGate); err != nil {
+			return mcp.SidecarWorkerResult{GateAttempts: outcome.Attempts, GateRewrites: outcome.Rewrites}, err
 		}
 	}
+	result.GateAttempts = outcome.Attempts
+	result.GateRewrites = outcome.Rewrites
+	result.Fallback = fallbackRepairUsed
+	result.RelPaths = gate.RelPathSet()
 	return result, nil
+}
+
+// emitGateAudit consumes redaction.Gate's AuditTrail into private structured
+// JSONL. Only stable rule/category codes, counts, attempt metadata and the
+// payload digest are recorded; field paths (which may contain arbitrary model
+// object keys) and all payload content are deliberately omitted.
+func (w *Worker) emitGateAudit(req mcp.SidecarWorkerRequest, outcome redaction.SelfHealOutcome) {
+	if w.Security == nil || !w.Security.Enabled() {
+		return
+	}
+	for _, entry := range outcome.AuditTrail {
+		ev := map[string]any{
+			"event":         auditlog.EventRedactionVerdict,
+			"worker_run_id": req.WorkerRunID,
+			"mode":          safeWorkerAuditMode(req.Mode),
+		}
+		if ref := mcp.SafeAuditAssetRef(w.cfg, req.AssetRef); ref != "" {
+			ev["asset_ref"] = ref
+		}
+		for _, key := range []string{"attempt", "is_rewrite", "passed", "violation_count", "rules", "categories", "payload_sha256", "rewrite_error", "format_error", "format_reason", "truncated", "unchanged_rewrite", "fallback_repair", "pool", "decided_at"} {
+			if v, ok := entry[key]; ok {
+				ev[key] = v
+			}
+		}
+		if paths, ok := entry["field_paths"].([]string); ok {
+			ev["field_path_count"] = len(paths)
+			delete(ev, "field_paths")
+		}
+		_ = w.Security.Emit(ev)
+	}
 }
 
 // markDocPrecheck records that the doc_gate verdict is an in-memory precheck
 // and, when it failed, which checks failed so L1 knows nothing was written.
+// Doc-craft findings are advisory by default: only no_changed_sections is a
+// hard precheck failure unless doc_craft_enforce turns craft/cards into gates.
 func markDocPrecheck(meta map[string]any, preview dockernel.WorkspaceCommitResult, minCards int) {
 	docGate, _ := meta["doc_gate"].(map[string]any)
 	if docGate == nil {
 		return
 	}
 	docGate["committed"] = false
+	warningCodes := make([]string, 0, len(preview.Warnings))
+	for _, w := range preview.Warnings {
+		warningCodes = append(warningCodes, w.Code)
+	}
+	if len(warningCodes) > 0 {
+		docGate["lint_warnings"] = warningCodes
+	}
 	if preview.Passed {
 		return
 	}
@@ -523,11 +1252,13 @@ func markDocPrecheck(meta map[string]any, preview dockernel.WorkspaceCommitResul
 	if len(preview.ChangedSections) == 0 {
 		failed = append(failed, "no_changed_sections")
 	}
-	if !preview.CraftPassed {
-		failed = append(failed, "doc_craft")
-	}
-	if preview.CardCount < minCards {
-		failed = append(failed, "visual_cards")
+	if preview.CraftEnforced {
+		if !preview.CraftPassed {
+			failed = append(failed, "doc_craft")
+		}
+		if preview.CardCount < minCards {
+			failed = append(failed, "visual_cards")
+		}
 	}
 	docGate["precheck_failures"] = failed
 }
@@ -536,14 +1267,24 @@ func markDocPrecheck(meta map[string]any, preview dockernel.WorkspaceCommitResul
 // the OutboundRedactionGate and the in-memory doc_gate, replaces the precheck
 // verdict with the committed one, and makes status agree with it.
 func (w *Worker) commitDoc(ctx context.Context, req mcp.SidecarWorkerRequest, snap dockernel.WorkspaceSnapshot, out SessionOutput,
-	preview dockernel.WorkspaceCommitResult, gate *redaction.Gate, result *mcp.SidecarWorkerResult) error {
+	preview dockernel.WorkspaceCommitResult, gate *redaction.Gate, result *mcp.SidecarWorkerResult, updates gatedDocUpdates) error {
 	payload := result.Payload
 	if !preview.Passed {
 		reconcileDocStatus(payload, false, "Host did not write the document: the doc_gate precheck failed (see verification.doc_gate.precheck_failures).")
 		return nil
 	}
-	res, err := w.docs.CommitWorkspaceUpdates(ctx, req.DocID, snap, out.DocUpdates, w.MinDocCards)
+	if !updates.checked || updates.digest != digestDocUpdates(updates.values) {
+		return errors.New("DOC_UPDATES_CHANGED_AFTER_GATE")
+	}
+	res, err := w.docs.CommitWorkspaceUpdates(ctx, req.DocID, snap, updates.values, w.MinDocCards)
 	result.DocReconcileRequired = res.ReconcileRequired
+	var abort *dockernel.DocCommitError
+	if ctx.Err() != nil && errors.As(err, &abort) &&
+		(abort.Code == dockernel.CodeRequestCancelled || abort.Code == dockernel.CodeCommitTimeout) {
+		// The caller cancelled or ran out of time: return the structured cancel
+		// with the durable commit facts. It is never replayed or re-pooled.
+		return err
+	}
 	if res.ReconcileRequired || res.FailureStage == "conditional_write_required" {
 		// Never route post-write failures through Run's pool fallback. Discard
 		// proposed success claims and untrusted provider identifiers/diagnostics.
@@ -568,6 +1309,9 @@ func (w *Worker) commitDoc(ctx context.Context, req mcp.SidecarWorkerRequest, sn
 			"failure_stage": res.FailureStage, "applied_count": len(res.ChangedSections),
 			"write_unknown": res.WriteUnknown, "revision_refreshes": res.RevisionRefreshes,
 			"readback_ok": res.ReadbackOK, "protected_intact": res.ProtectedIntact,
+		}
+		if res.CommitCode != "" {
+			receipt["commit_code"] = res.CommitCode
 		}
 		if !res.ReconcileRequired {
 			receipt["committed"] = false
@@ -597,7 +1341,18 @@ func (w *Worker) commitDoc(ctx context.Context, req mcp.SidecarWorkerRequest, sn
 		}
 	}
 	payload["verification"] = sanitizeReceipt(gate, meta)
-	reconcileDocStatus(payload, res.Passed, "The committed document did not pass doc_gate; see verification.doc_gate.")
+	switch res.CommitCode {
+	case dockernel.CodePartialCommit:
+		reconcileDocStatus(payload, false, fmt.Sprintf(
+			"Document partially committed (%s): %d section(s) applied at revision %s; remaining section(s) conflicted. Resume from verification.doc_gate without re-reading the whole asset.",
+			res.CommitCode, len(res.ChangedSections), res.Revision))
+	case dockernel.CodeWriteUncertain:
+		reconcileDocStatus(payload, false, fmt.Sprintf(
+			"Document write uncertain (%s): %d section(s) were acknowledged at revision %s but authoritative readback is incomplete; verify before assuming completion.",
+			res.CommitCode, len(res.ChangedSections), res.Revision))
+	default:
+		reconcileDocStatus(payload, res.Passed, "The committed document did not pass doc_gate; see verification.doc_gate.")
+	}
 	return nil
 }
 
@@ -609,10 +1364,16 @@ func isDocFailure(status string) bool {
 	return false
 }
 
-// A verified write cannot resolve an authoring failure.
+// reconcileDocStatus makes status agree with the host doc_gate. A verified
+// write cannot resolve an authoring failure, so a passed gate never upgrades
+// a reported failure and terminal failures are kept. Every other status of a
+// failed gate (OK, empty, invented, mixed-case Partial) becomes PARTIAL.
 func reconcileDocStatus(payload map[string]any, gatePassed bool, gap string) {
 	reported, _ := payload["status"].(string)
-	if !gatePassed && !isDocFailure(reported) && !strings.EqualFold(strings.TrimSpace(reported), "PARTIAL") {
+	if !gatePassed && !isDocFailure(reported) {
+		if trimmed := strings.TrimSpace(reported); trimmed != "" && !strings.EqualFold(trimmed, "PARTIAL") {
+			payload["worker_reported_status"] = reported
+		}
 		payload["status"] = "PARTIAL"
 		payload["status_reconciled"] = "doc_gate_failed"
 		switch gaps := payload["gaps"].(type) {
@@ -632,15 +1393,24 @@ func reconcileDocStatus(payload map[string]any, gatePassed bool, gap string) {
 // counts (e.g. go_vet, go_build, cargo_build, tsc) immediately preceded—with
 // no intervening file edit (Stale) or failure—by a passing test-suite run with
 // parsed counts. That prevents a trailing `go vet` from wiping out `go test -v`
-// pass counts while never hiding a failure or promoting pre-edit test results.
+// pass counts. A failed/non-zero run behind such trailing count-less passing
+// checks is still returned as the authoritative negative result: a green vet
+// must never mask an earlier failed test. Pre-edit Stale results are never
+// promoted; when the scan hits one it falls back to the trailing command.
 func selectAuthoritativeTestRun(runs []llm.TestRunSummary) llm.TestRunSummary {
+	if len(runs) == 0 {
+		return llm.TestRunSummary{}
+	}
 	last := runs[len(runs)-1]
 	if last.Status != "passed" || last.CountUnit != "" {
 		return last
 	}
 	for i := len(runs) - 2; i >= 0; i-- {
 		r := runs[i]
-		if r.Stale || r.Status == "failed" {
+		if r.Status == "failed" || r.ExitCode != 0 {
+			return r
+		}
+		if r.Stale {
 			break
 		}
 		if r.Status == "passed" && r.CountUnit != "" {
@@ -691,58 +1461,265 @@ func codeClosureReady(harvest repokernel.HarvestScopeResult, runs []llm.TestRunS
 	return auth.Status == "passed" && !auth.Stale && auth.CountUnit != "" && auth.Failed == 0 && auth.Passed > 0
 }
 
-// sanitizeReceipt replaces receipt strings the outbound gate refuses, such as
-// a file name holding a long raw identifier. Rewrites cannot change
-// deterministic receipts, so a refused leaf would otherwise always fail closed.
+// codeDiscardedGap is the truthful delivery gap recorded when code_publish is
+// false and no persistent patch artifact exists. It contains no paths or
+// identifiers so it is safe for the outbound gate.
+const codeDiscardedGap = "代码改动仅存在于已销毁的临时隔离副本中：code_publish 关闭且没有持久化 artifact，改动已丢弃，未发布到目标工作树，交付未完成；如需保留，请开启 code_publish 或导出受控 patch artifact。"
+
+// appendPayloadGap appends a gap string to a payload's gaps field regardless of
+// whether the worker produced []any, []string, or no gaps yet. Duplicate exact
+// gaps are not added twice.
+func appendPayloadGap(payload map[string]any, gap string) {
+	if payload == nil {
+		return
+	}
+	switch gaps := payload["gaps"].(type) {
+	case []any:
+		for _, existing := range gaps {
+			if fmt.Sprint(existing) == gap {
+				return
+			}
+		}
+		payload["gaps"] = append(gaps, gap)
+	case []string:
+		for _, existing := range gaps {
+			if existing == gap {
+				return
+			}
+		}
+		payload["gaps"] = append(gaps, gap)
+	case nil:
+		payload["gaps"] = []any{gap}
+	default:
+		payload["gaps"] = []any{gap}
+	}
+}
+
+// validKernelOperationID mirrors the kernel journal nonce format: 32 hex
+// characters, optionally followed by a numeric patch-step suffix.
+func validKernelOperationID(op string) bool {
+	base := op
+	if len(op) > 32 && op[32] == '-' {
+		if len(op) == 33 {
+			return false
+		}
+		for i := 33; i < len(op); i++ {
+			if op[i] < '0' || op[i] > '9' {
+				return false
+			}
+		}
+		base = op[:32]
+	}
+	if len(base) != 32 {
+		return false
+	}
+	for i := 0; i < len(base); i++ {
+		c := base[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+// kernelDocOperationID returns the operation nonce only from the kernel-owned
+// verification.doc_gate path. The same key under findings or any other subtree
+// is deliberately not recognised here.
+func kernelDocOperationID(meta map[string]any) (string, bool) {
+	gate, ok := meta["doc_gate"].(map[string]any)
+	if !ok {
+		return "", false
+	}
+	op, ok := gate["operation_id"].(string)
+	if !ok || !validKernelOperationID(op) {
+		return "", false
+	}
+	return op, true
+}
+
+// receiptScanCopy neutralises a valid kernel-minted doc_gate operation_id in
+// the scan copy only. Random hex can contain a long digit run and trip the
+// structured-identifier rules even though it carries no worker prose. The
+// returned receipt keeps the original value.
+func receiptScanCopy(meta map[string]any) map[string]any {
+	if _, ok := kernelDocOperationID(meta); !ok {
+		return meta
+	}
+	gate := meta["doc_gate"].(map[string]any)
+	gateCopy := make(map[string]any, len(gate))
+	for k, v := range gate {
+		gateCopy[k] = v
+	}
+	gateCopy["operation_id"] = "op"
+	rootCopy := make(map[string]any, len(meta))
+	for k, v := range meta {
+		rootCopy[k] = v
+	}
+	rootCopy["doc_gate"] = gateCopy
+	return rootCopy
+}
+
+// restoreKernelDocOperationID preserves the original nonce even when a
+// container-level violation forced sanitization to replace doc_gate or the
+// whole receipt. The scan copy always neutralises this exact path, so
+// reattaching the proven kernel value cannot reintroduce a gated finding.
+func restoreKernelDocOperationID(root map[string]any, op string, had bool) {
+	if !had || root == nil {
+		return
+	}
+	gate, ok := root["doc_gate"].(map[string]any)
+	if !ok || gate == nil {
+		gate = map[string]any{}
+		root["doc_gate"] = gate
+	}
+	gate["operation_id"] = op
+}
+
+// sanitizeReceipt iteratively removes or downgrades receipt content the
+// outbound gate refuses, re-inspecting the whole receipt after every round.
+// Rewrites cannot change deterministic receipts, so a refused leaf would
+// otherwise always fail closed and, with preserve() re-injecting the same
+// verification block every retry, burn the rewrite budget and trip the
+// breaker. Container-level and cross-field violations clear the offending
+// subtree instead of only patching exact string leaves. The loop is bounded
+// and always returns a receipt the gate has verified as passing (or an empty
+// object), so it can never itself cause a retry loop. A valid kernel doc_gate
+// operation_id is neutralised only in the scan copy and restored afterward.
 func sanitizeReceipt(gate *redaction.Gate, meta map[string]any) map[string]any {
 	if gate == nil || meta == nil {
 		return meta
 	}
-	verdict := gate.InspectJSON(map[string]any{"verification": meta})
-	refused := map[string]bool{}
-	for _, v := range verdict.Violations {
-		if strings.HasPrefix(v.FieldPath, "verification.") {
-			refused[strings.TrimPrefix(v.FieldPath, "verification.")] = true
-		}
-	}
-	if len(refused) == 0 {
+	kernelOp, hasKernelOp := kernelDocOperationID(meta)
+	// Fast path: a clean receipt keeps its original typed values (e.g.
+	// []string fields asserted by callers and tests).
+	if gate.InspectJSON(map[string]any{"verification": receiptScanCopy(meta)}).Passed {
 		return meta
 	}
-	raw, err := json.Marshal(meta)
+	root, err := cloneJSONMap(meta)
 	if err != nil {
 		return meta
 	}
-	var generic map[string]any
-	if json.Unmarshal(raw, &generic) != nil {
-		return meta
-	}
-	var walk func(value any, path string) any
-	walk = func(value any, path string) any {
-		switch typed := value.(type) {
-		case string:
-			if refused[path] {
-				return "redacted"
+	const maxRounds = 12
+	for range maxRounds {
+		verdict := gate.InspectJSON(map[string]any{"verification": receiptScanCopy(root)})
+		if verdict.Passed {
+			restoreKernelDocOperationID(root, kernelOp, hasKernelOp)
+			return root
+		}
+		var targets []string
+		global := false
+		for _, v := range verdict.Violations {
+			p := strings.TrimPrefix(v.FieldPath, "verification")
+			p = strings.TrimPrefix(p, ".")
+			if p == "" || v.FieldPath == "$" {
+				global = true
+				continue
 			}
-		case map[string]any:
-			for key, child := range typed {
-				childPath := key
-				if path != "" {
-					childPath = path + "." + key
-				}
-				typed[key] = walk(child, childPath)
-			}
-		case []any:
-			for i, child := range typed {
-				typed[i] = walk(child, fmt.Sprintf("%s[%d]", path, i))
+			targets = append(targets, p)
+		}
+		acted := false
+		for _, p := range targets {
+			if downgradeReceiptPath(root, p) {
+				acted = true
 			}
 		}
-		return value
+		if acted {
+			continue
+		}
+		if global {
+			// Cross-field violation with no single attributable subtree:
+			// replace the whole receipt with a minimal verified stub.
+			root = minimalVerifiedReceipt(gate)
+			if gate.InspectJSON(map[string]any{"verification": receiptScanCopy(root)}).Passed {
+				restoreKernelDocOperationID(root, kernelOp, hasKernelOp)
+				return root
+			}
+			continue
+		}
+		break
 	}
-	walk(generic, "")
-	return generic
+	// Final guarantee: inject only a minimal receipt that passes the gate.
+	minimal := minimalVerifiedReceipt(gate)
+	if gate.InspectJSON(map[string]any{"verification": receiptScanCopy(minimal)}).Passed {
+		restoreKernelDocOperationID(minimal, kernelOp, hasKernelOp)
+		return minimal
+	}
+	return map[string]any{}
+}
+
+// minimalVerifiedReceipt returns the smallest content-free receipt stub.
+func minimalVerifiedReceipt(_ *redaction.Gate) map[string]any {
+	return map[string]any{"redacted": true}
+}
+
+// downgradeReceiptPath clears or masks the node at a dotted/indexed path.
+// String leaves become "redacted"; object/array containers are downgraded to
+// a safe empty/stub value; other scalars are deleted. It reports whether the
+// path existed and was changed.
+func downgradeReceiptPath(root map[string]any, path string) bool {
+	segs, ok := parseJSONFieldPath(path)
+	if !ok || len(segs) == 0 {
+		return false
+	}
+	var cur any = root
+	for _, seg := range segs[:len(segs)-1] {
+		if seg.isIndex {
+			arr, ok := cur.([]any)
+			if !ok || seg.index >= len(arr) {
+				return false
+			}
+			cur = arr[seg.index]
+		} else {
+			obj, ok := cur.(map[string]any)
+			if !ok {
+				return false
+			}
+			next, exists := obj[seg.key]
+			if !exists {
+				return false
+			}
+			cur = next
+		}
+	}
+	last := segs[len(segs)-1]
+	if last.isIndex {
+		arr, ok := cur.([]any)
+		if !ok || last.index >= len(arr) {
+			return false
+		}
+		arr[last.index] = "redacted"
+		return true
+	}
+	obj, ok := cur.(map[string]any)
+	if !ok {
+		return false
+	}
+	val, exists := obj[last.key]
+	if !exists {
+		return false
+	}
+	switch val.(type) {
+	case string:
+		obj[last.key] = "redacted"
+	case map[string]any:
+		obj[last.key] = map[string]any{"redacted": true}
+	case []any:
+		obj[last.key] = []any{}
+	default:
+		delete(obj, last.key)
+	}
+	return true
 }
 
 func buildDocGateMeta(commitRes dockernel.WorkspaceCommitResult, out SessionOutput) map[string]any {
+	warnings := make([]map[string]any, 0, len(commitRes.Warnings))
+	for _, w := range commitRes.Warnings {
+		warnings = append(warnings, map[string]any{
+			"code":       w.Code,
+			"section_id": w.SectionID,
+			"message":    w.Message,
+		})
+	}
 	meta := map[string]any{
 		"doc_gate": map[string]any{
 			"passed":           commitRes.Passed,
@@ -751,9 +1728,18 @@ func buildDocGateMeta(commitRes dockernel.WorkspaceCommitResult, out SessionOutp
 			"protected_intact": commitRes.ProtectedIntact,
 			"readback_ok":      commitRes.ReadbackOK,
 			"craft_passed":     commitRes.CraftPassed,
+			"craft_enforced":   commitRes.CraftEnforced,
 			"card_count":       commitRes.CardCount,
 			"sections":         commitRes.Sections,
+			"warnings":         warnings,
+			"provider_reads":   commitRes.ProviderReadCalls,
 		},
+	}
+	if commitRes.CommitCode != "" {
+		meta["doc_gate"].(map[string]any)["commit_code"] = commitRes.CommitCode
+	}
+	if commitRes.OperationID != "" {
+		meta["doc_gate"].(map[string]any)["operation_id"] = commitRes.OperationID
 	}
 	if out.Executor != "" {
 		meta["executor"] = out.Executor
@@ -791,7 +1777,10 @@ func forceRemoveAll(root string) error {
 	return os.RemoveAll(root)
 }
 
-func (w *Worker) runDocAgentSession(ctx context.Context, req mcp.SidecarWorkerRequest, docSnap *dockernel.WorkspaceSnapshot) (SessionOutput, error) {
+func (w *Worker) runDocAgentSession(ctx context.Context, req mcp.SidecarWorkerRequest, docSnap *dockernel.WorkspaceSnapshot, lc *runLifecycle) (SessionOutput, error) {
+	if lc == nil {
+		lc = newRunLifecycle(ctx, w.cleanupBudget)
+	}
 	var tempRoot string
 	var ctrlPaths []string
 	if w.cfg != nil {
@@ -904,6 +1893,11 @@ func (w *Worker) runDocAgentSession(ctx context.Context, req mcp.SidecarWorkerRe
 	if isPolicyDenied(runErr) {
 		return SessionOutput{}, runErr
 	}
+	// Cancellation short-circuits before workspace harvest/preview and
+	// trajectory synthesis on the cancelled context.
+	if errors.Is(runErr, context.Canceled) {
+		return SessionOutput{}, context.Canceled
+	}
 
 	// Harvest edited non-protected section files BEFORE temp workspace cleanup
 	// through verified file descriptors pinned to secDir with per-file and
@@ -913,17 +1907,23 @@ func (w *Worker) runDocAgentSession(ctx context.Context, req mcp.SidecarWorkerRe
 		return SessionOutput{}, harvestErr
 	}
 
-	preview, previewErr := w.docs.PreviewWorkspaceUpdates(ctx, *docSnap, docUpdates, w.MinDocCards)
+	previewCtx, cancelDocPreview := lc.previewContext()
+	preview, previewErr := w.docs.PreviewWorkspaceUpdates(previewCtx, *docSnap, docUpdates, w.MinDocCards)
+	cancelDocPreview()
 	if previewErr != nil {
 		return SessionOutput{}, previewErr
 	}
 
 	timedOut := errors.Is(runErr, context.DeadlineExceeded)
+	agentTurns := 0
+	if resp.Agent != nil {
+		agentTurns = resp.Agent.Turns
+	}
 	synthesized := false
 	if parsedPayload == nil {
 		hasWork := len(preview.ChangedSections) > 0 || len(resp.AgentNotes) > 0 || len(resp.AgentToolNotes) > 0 || strings.TrimSpace(resp.Content) != ""
 		if !hasWork && runErr != nil {
-			return SessionOutput{}, runErr
+			return SessionOutput{}, markEarlyTransient(runErr, agentTurns, len(docUpdates))
 		}
 		synthCtx := map[string]any{
 			"doc_gate_precheck": map[string]any{
@@ -947,7 +1947,7 @@ func (w *Worker) runDocAgentSession(ctx context.Context, req mcp.SidecarWorkerRe
 			}
 			synthesized = true
 		} else if runErr != nil {
-			return SessionOutput{}, runErr
+			return SessionOutput{}, markEarlyTransient(runErr, agentTurns, len(docUpdates))
 		} else {
 			return SessionOutput{}, errors.New("empty json response")
 		}
@@ -980,7 +1980,34 @@ func copyRegularFile(src, dst string) error {
 	return out.Close()
 }
 
-func (w *Worker) buildGate(sourceFiles, dataFiles, docParagraphs []string, req mcp.SidecarWorkerRequest) *redaction.Gate {
+// recordIndexTiming maps the repo index preparation ledger onto the segmented
+// timing: index_ms = key + wait + build. cache_hit means this request reused a
+// shared snapshot without paying a build itself (hit or coalesced); only a
+// request that built the index reports index_build_ms/tokenize_ms.
+func recordIndexTiming(t *mcp.WorkerTiming, prep indexPrep) {
+	if t == nil {
+		return
+	}
+	t.CacheStatus = prep.status
+	t.CacheHit = prep.status == cacheStatusHit || prep.status == cacheStatusCoalesced
+	t.IndexKeyMs = prep.keyMs
+	t.IndexWaitMs = prep.waitMs
+	t.IndexBuildMs = prep.buildMs
+	t.TokenizeMs = prep.tokenizeMs
+	t.IndexMs = prep.keyMs + prep.waitMs + prep.buildMs
+}
+
+func recordAgentSessionTiming(t *mcp.WorkerTiming, agent *llm.AgentRun) {
+	if t == nil || agent == nil || agent.Telemetry == nil {
+		return
+	}
+	t.AgentSessionMs = agent.Telemetry.SessionWallMs
+}
+
+// gateRequestConfig builds the request-private redaction rules. Repository
+// fingerprints themselves are shared via RepoIndex; hosts/IDs/custom rules
+// never enter the shared snapshot.
+func (w *Worker) gateRequestConfig(req mcp.SidecarWorkerRequest) redaction.Config {
 	hosts := append(slices.Clone(w.cfg.Domains.ControlledHosts), w.cfg.Domains.DocumentHosts...)
 	forbiddenIDs := slices.Clone(w.cfg.Domains.Secrets())
 	if req.TargetPath != "" {
@@ -989,16 +2016,124 @@ func (w *Worker) buildGate(sourceFiles, dataFiles, docParagraphs []string, req m
 	if req.DocID != "" {
 		forbiddenIDs = append(forbiddenIDs, req.DocID)
 	}
-	return redaction.New(redaction.Config{
-		SourceFiles:             sourceFiles,
-		DataFiles:               dataFiles,
-		RepoRoot:                req.TargetPath,
+	return redaction.Config{
 		CustomPatterns:          w.cfg.Sidecar.CustomRedactionPatterns,
-		DocParagraphs:           docParagraphs,
 		ForbiddenHosts:          hosts,
 		ForbiddenRawIdentifiers: forbiddenIDs,
 		StrictLegacySlash:       w.StrictLegacySlash,
+		StrictIndexCoverage:     w.cfg.Sidecar.StrictIndexCoverage,
+	}
+}
+
+func (w *Worker) buildGate(sourceFiles, dataFiles, docParagraphs []string, req mcp.SidecarWorkerRequest) *redaction.Gate {
+	cfg := w.gateRequestConfig(req)
+	cfg.SourceFiles = sourceFiles
+	cfg.DataFiles = dataFiles
+	cfg.DocParagraphs = docParagraphs
+	cfg.RepoRoot = req.TargetPath
+	return redaction.New(cfg)
+}
+
+// indexPrep is the content-free repo index preparation ledger of one gate:
+// cache status plus key derivation, cache wait and own-build milliseconds.
+type indexPrep struct {
+	status     string // hit | coalesced | miss | bypass
+	keyMs      int64  // clean-tree check, tree OID and config fingerprint
+	waitMs     int64  // blocked on the shared cache, excluding an own build
+	buildMs    int64  // index construction this request paid for
+	tokenizeMs int64  // streaming tokenize+hash share of buildMs
+}
+
+// buildRepoGate builds the research/code repository gate. When the discovered
+// candidate set belongs to a provably clean git tree it reuses an in-flight or
+// the most recent immutable RepoIndex; dirty/untracked/ignored/non-git trees
+// and stale post-build rechecks bypass the cache and get a private build.
+// The returned ledger is content-free metadata for the receipt and timing.
+func (w *Worker) buildRepoGate(ctx context.Context, req mcp.SidecarWorkerRequest, disc repoIndexDiscovery) (*redaction.Gate, indexPrep, error) {
+	if w.indexCache == nil {
+		w.indexCache = newRepoIndexCache()
+	}
+	cfg := w.gateRequestConfig(req)
+	cfg.RepoRoot = disc.Root
+	cfg.Candidates = disc.Candidates
+	cfg.WalkFailures = disc.WalkFailures
+
+	var prep indexPrep
+	privateBuild := func() (*redaction.Gate, indexPrep, error) {
+		var g *redaction.Gate
+		if w.privateGateFn != nil {
+			g = w.privateGateFn(cfg)
+		} else {
+			g = redaction.New(cfg)
+		}
+		stats := g.IndexStats()
+		prep.status = cacheStatusBypass
+		prep.buildMs, prep.tokenizeMs = stats.BuildMs, stats.TokenizeMs
+		return g, prep, nil
+	}
+	keyStart := time.Now()
+	fresh := evaluateIndexFreshness(ctx, disc)
+	if !fresh.clean {
+		prep.keyMs = time.Since(keyStart).Milliseconds()
+		return privateBuild()
+	}
+	key := repoIndexKey{
+		root:       fresh.gitRoot,
+		treeOID:    fresh.treeOID,
+		configHash: redaction.ConfigFingerprint(cfg),
+	}
+	prep.keyMs = time.Since(keyStart).Milliseconds()
+	// Build config carries only repository data, never request rules.
+	buildCfg := redaction.Config{
+		RepoRoot:     disc.Root,
+		Candidates:   disc.Candidates,
+		WalkFailures: disc.WalkFailures,
+	}
+	waitStart := time.Now()
+	ri, status, err := w.indexCache.getOrBuild(ctx, key, func() (*redaction.RepoIndex, error) {
+		var ri *redaction.RepoIndex
+		if w.indexBuildFn != nil {
+			ri = w.indexBuildFn(buildCfg)
+		} else {
+			ri = redaction.BuildRepoIndex(buildCfg)
+		}
+		// Post-build recheck with a detached context: the build must survive
+		// cancellation of the first waiter, and the recheck must not be killed
+		// by a caller timeout.
+		post := evaluateIndexFreshness(context.Background(), disc)
+		if !post.clean || post.treeOID != fresh.treeOID {
+			return nil, errRepoIndexStale
+		}
+		return ri, nil
 	})
+	waited := time.Since(waitStart).Milliseconds()
+	if err == nil && ri != nil {
+		prep.status, prep.waitMs = status, waited
+		if status == cacheStatusMiss {
+			stats := ri.Stats()
+			prep.buildMs, prep.tokenizeMs = stats.BuildMs, stats.TokenizeMs
+			prep.waitMs = max(waited-stats.BuildMs, 0)
+		}
+		return redaction.NewGateFromRepoIndex(ri, cfg), prep, nil
+	}
+	// A cancelled or expired waiter leaves the detached shared build alone:
+	// it still publishes for other waiters. Return the abort so runOnce ends
+	// without paying a duplicate private index build.
+	if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		prep.status, prep.waitMs = status, waited
+		return nil, prep, err
+	}
+	// Stale tree / failed shared build: private build over current discovery.
+	prep.waitMs = waited
+	return privateBuild()
+}
+
+// invalidateRepoIndex drops the cached clean snapshot for a published target.
+func (w *Worker) invalidateRepoIndex(targetPath string) {
+	if w.indexCache == nil {
+		return
+	}
+	w.indexCache.invalidateRoot(targetPath)
 }
 
 type jsonPathSegment struct {
@@ -1044,69 +2179,22 @@ func parseJSONFieldPath(path string) ([]jsonPathSegment, bool) {
 }
 
 func getJSONFieldString(root map[string]any, path string) (string, bool) {
-	segs, ok := parseJSONFieldPath(path)
+	ref, ok := resolveJSONFieldRef(root, path)
 	if !ok {
 		return "", false
 	}
-	var cur any = root
-	for _, seg := range segs {
-		if seg.isIndex {
-			arr, ok := cur.([]any)
-			if !ok || seg.index >= len(arr) {
-				return "", false
-			}
-			cur = arr[seg.index]
-		} else {
-			obj, ok := cur.(map[string]any)
-			if !ok {
-				return "", false
-			}
-			val, exists := obj[seg.key]
-			if !exists {
-				return "", false
-			}
-			cur = val
-		}
-	}
-	s, ok := cur.(string)
-	return s, ok
+	str, ok := ref.value().(string)
+	return str, ok
 }
 
+// setJSONFieldString replaces an existing leaf only; it never creates keys.
 func setJSONFieldString(root map[string]any, path, value string) bool {
-	segs, ok := parseJSONFieldPath(path)
+	ref, ok := resolveJSONFieldRef(root, path)
 	if !ok {
 		return false
 	}
-	var cur any = root
-	for i, seg := range segs {
-		isLast := i == len(segs)-1
-		if seg.isIndex {
-			arr, ok := cur.([]any)
-			if !ok || seg.index >= len(arr) {
-				return false
-			}
-			if isLast {
-				arr[seg.index] = value
-				return true
-			}
-			cur = arr[seg.index]
-		} else {
-			obj, ok := cur.(map[string]any)
-			if !ok {
-				return false
-			}
-			if isLast {
-				obj[seg.key] = value
-				return true
-			}
-			next, exists := obj[seg.key]
-			if !exists {
-				return false
-			}
-			cur = next
-		}
-	}
-	return false
+	ref.set(value)
+	return true
 }
 
 func cloneJSONMap(src map[string]any) (map[string]any, error) {
@@ -1121,10 +2209,17 @@ func cloneJSONMap(src map[string]any) (map[string]any, error) {
 	return dst, nil
 }
 
+func normalizePatchPath(path string) string {
+	path = strings.TrimSpace(path)
+	path = strings.TrimPrefix(path, "$.")
+	path = strings.TrimPrefix(path, "$")
+	return strings.TrimPrefix(path, ".")
+}
+
 // collectPatchableFields returns the offending field_path -> current string
-// map when every violation targets a concrete string leaf (never "$",
-// FORBIDDEN_RAW_FIELD, or an array container). Field-patch mode avoids forcing
-// the rewriter to re-emit a 20KB full draft just to fix 1-3 fields.
+// map when every violation can be attributed to a concrete string leaf.
+// "$" and container findings may use their bounded BoundaryFields attribution;
+// FORBIDDEN_RAW_FIELD still requires full-draft mode because its key must go.
 func collectPatchableFields(draft map[string]any, feedback []redaction.RewriteFeedbackItem) (map[string]string, bool) {
 	if len(feedback) == 0 || draft == nil {
 		return nil, false
@@ -1136,30 +2231,290 @@ func collectPatchableFields(draft map[string]any, feedback []redaction.RewriteFe
 	}
 	fields := make(map[string]string, len(feedback))
 	for _, item := range feedback {
-		if item.FieldPath == "" || item.FieldPath == "$" || item.RuleID == "FORBIDDEN_RAW_FIELD" {
+		if item.RuleID == "FORBIDDEN_RAW_FIELD" {
 			return nil, false
 		}
-		if _, exists := fields[item.FieldPath]; exists {
-			continue
+		paths := []string{normalizePatchPath(item.FieldPath)}
+		if _, ok := getJSONFieldString(normalized, paths[0]); !ok {
+			paths = item.BoundaryFields
 		}
-		val, ok := getJSONFieldString(normalized, item.FieldPath)
-		if !ok {
-			return nil, false
+		resolved := false
+		for _, rawPath := range paths {
+			path := normalizePatchPath(rawPath)
+			if path == "" || path == "$" {
+				continue
+			}
+			if _, exists := fields[path]; exists {
+				resolved = true
+				continue
+			}
+			val, ok := getJSONFieldString(normalized, path)
+			if !ok {
+				continue
+			}
+			fields[path] = val
+			resolved = true
 		}
-		fields[item.FieldPath] = val
+		if !resolved {
+			// An unattributed container/root hit stays in field-patch mode by
+			// exposing the bounded set of string leaves below it.
+			leaves, ok := expandContainerLeaves(normalized, item.FieldPath)
+			if !ok {
+				return nil, false
+			}
+			for path, val := range leaves {
+				fields[path] = val
+			}
+		}
 	}
 	return fields, len(fields) > 0
 }
 
-func applyFieldPatches(draft map[string]any, patches map[string]any) (map[string]any, bool) {
+// deterministicFeedbackGroups groups concrete field feedback and records
+// fields attributed by an unresolved container/root violation. A root item
+// without boundary attribution conservatively blocks all deterministic edits:
+// otherwise deleting spans in an unrelated-looking leaf could erase the only
+// evidence for a whole-payload record violation.
+func deterministicFeedbackGroups(draft map[string]any, feedback []redaction.RewriteFeedbackItem) (map[string][]redaction.RewriteFeedbackItem, map[string]bool, bool) {
+	groups := make(map[string][]redaction.RewriteFeedbackItem)
+	blocked := make(map[string]bool)
+	blockAll := false
+	for _, item := range feedback {
+		// Boundary attribution names the concrete leaves behind a cross-scope
+		// container hit. Such an item is not proven repaired by editing one of
+		// those leaves, so keep every attributed leaf out of deterministic
+		// rewriting unless a later full gate verdict clears it.
+		for _, rawPath := range item.BoundaryFields {
+			if bp := normalizePatchPath(rawPath); bp != "" && bp != "$" {
+				blocked[bp] = true
+			}
+		}
+		path := normalizePatchPath(item.FieldPath)
+		if path == "" || path == "$" {
+			if len(item.BoundaryFields) == 0 {
+				blockAll = true
+			}
+			continue
+		}
+		groups[path] = append(groups[path], item)
+	}
+	// A container/ancestor path that is not a string leaf cannot be repaired by
+	// either deterministic operation. Do not let a descendant edit erase its
+	// evidence unless the item supplied explicit boundary leaves (already
+	// blocked above); conservatively block all descendants as well.
+	for container := range groups {
+		if _, ok := getJSONFieldString(draft, container); ok {
+			continue
+		}
+		for path := range groups {
+			if path != container && jsonPathWithin(container, path) {
+				blocked[path] = true
+			}
+		}
+	}
+	return groups, blocked, blockAll
+}
+
+func jsonPathWithin(ancestor, path string) bool {
+	return strings.HasPrefix(path, ancestor+".") || strings.HasPrefix(path, ancestor+"[")
+}
+
+func validFeedbackSpans(raw string, spans []redaction.FeedbackSpan) bool {
+	if len(spans) == 0 {
+		return false
+	}
+	runeCount := utf8.RuneCountInString(raw)
+	for _, sp := range spans {
+		if sp.StartRune < 0 || sp.EndRune <= sp.StartRune || sp.EndRune > runeCount {
+			return false
+		}
+	}
+	return true
+}
+
+// applyFeedbackSpanRedactions removes matched n-gram spans for a field only
+// when EVERY violation attributed to that same field has valid spans. A
+// no-span structural rule on the same field (for example RAW_DATA_RECORD_MATCH
+// alongside RAW_DATA_TOKEN_SMUGGLE) blocks the whole field, so deleting token
+// spans cannot silently destroy the evidence for an unresolved record rule.
+// Other concrete fields remain eligible. The returned draft is always
+// re-gated in full by the caller.
+func applyFeedbackSpanRedactions(draft map[string]any, feedback []redaction.RewriteFeedbackItem) (map[string]any, bool) {
+	if draft == nil || len(feedback) == 0 {
+		return nil, false
+	}
+	groups, blocked, blockAll := deterministicFeedbackGroups(draft, feedback)
+	byPath := make(map[string][]redaction.FeedbackSpan)
+	for path, items := range groups {
+		if blockAll || blocked[path] {
+			continue
+		}
+		raw, ok := getJSONFieldString(draft, path)
+		if !ok {
+			continue
+		}
+		allValid := true
+		var spans []redaction.FeedbackSpan
+		for _, item := range items {
+			if !validFeedbackSpans(raw, item.Spans) {
+				allValid = false
+				break
+			}
+			spans = append(spans, item.Spans...)
+		}
+		if allValid {
+			byPath[path] = spans
+		}
+	}
+	if len(byPath) == 0 {
+		return nil, false
+	}
+	cloned, err := cloneJSONMap(draft)
+	if err != nil {
+		return nil, false
+	}
+	changed := false
+	for path, spans := range byPath {
+		raw, ok := getJSONFieldString(cloned, path)
+		if !ok {
+			continue
+		}
+		runes := []rune(raw)
+		sort.Slice(spans, func(i, j int) bool { return spans[i].StartRune < spans[j].StartRune })
+		merged := make([][2]int, 0, len(spans))
+		for _, sp := range spans {
+			start, end := sp.StartRune, sp.EndRune
+			if n := len(merged); n > 0 && start <= merged[n-1][1] {
+				merged[n-1][1] = max(merged[n-1][1], end)
+			} else {
+				merged = append(merged, [2]int{start, end})
+			}
+		}
+		var b strings.Builder
+		last := 0
+		for _, iv := range merged {
+			b.WriteString(string(runes[last:iv[0]]))
+			b.WriteString(" [removed] ")
+			last = iv[1]
+		}
+		b.WriteString(string(runes[last:]))
+		normalized := b.String()
+		if normalized == raw {
+			continue
+		}
+		if setJSONFieldString(cloned, path, normalized) {
+			changed = true
+		}
+	}
+	return cloned, changed
+}
+
+// applyLegacySlashNormalization normalizes a field only when EVERY feedback
+// item attributed to it is a HOST/PLAN_A path rule. Mixed categories on the
+// same field leave it untouched, while other eligible fields are normalized.
+// All residual violations remain for model/cross-pool repair and full gate
+// recheck; nothing is marked fixed here.
+func applyLegacySlashNormalization(draft map[string]any, feedback []redaction.RewriteFeedbackItem) (map[string]any, bool) {
+	if draft == nil || len(feedback) == 0 {
+		return nil, false
+	}
+	groups, blocked, blockAll := deterministicFeedbackGroups(draft, feedback)
+	paths := make(map[string]bool)
+	for path, items := range groups {
+		if blockAll || blocked[path] {
+			continue
+		}
+		allHost := true
+		for _, item := range items {
+			if item.RuleID != "PLAN_A_ABS_PATH_DENIED" && item.RuleID != "HOST_ABS_PATH_DENIED" {
+				allHost = false
+				break
+			}
+		}
+		if allHost {
+			paths[path] = true
+		}
+	}
+	if len(paths) == 0 {
+		return nil, false
+	}
+	cloned, err := cloneJSONMap(draft)
+	if err != nil {
+		return nil, false
+	}
+	ordered := make([]string, 0, len(paths))
+	for path := range paths {
+		ordered = append(ordered, path)
+	}
+	sort.Strings(ordered)
+	changed := false
+	for _, path := range ordered {
+		raw, ok := getJSONFieldString(cloned, path)
+		if !ok {
+			continue
+		}
+		normalized, didChange := redaction.NormalizeLegacyProsePaths(raw)
+		if !didChange || normalized == raw {
+			continue
+		}
+		if setJSONFieldString(cloned, path, normalized) {
+			changed = true
+		}
+	}
+	return cloned, changed
+}
+
+// applyDeterministicFeedbackRepairs performs all provably local fixes in one
+// candidate: exact spans first, then legacy slash/path normalization on the
+// resulting strings. A changed candidate is returned even when other
+// violations remain; EnforceWithRewrite re-inspects the whole payload before
+// deciding whether another model repair round is needed.
+func applyDeterministicFeedbackRepairs(draft map[string]any, feedback []redaction.RewriteFeedbackItem) (map[string]any, bool) {
+	return applyDeterministicFeedbackRepairsWithGate(nil, draft, feedback)
+}
+
+// applyDeterministicFeedbackRepairsWithGate additionally relativizes host
+// absolute paths (using g's registered repository-relative paths) before the
+// legacy slash normalization, so a host root can never be disguised as
+// '、'-joined prose.
+func applyDeterministicFeedbackRepairsWithGate(g *redaction.Gate, draft map[string]any, feedback []redaction.RewriteFeedbackItem) (map[string]any, bool) {
+	if relativized, ok := applyHostPathRelativization(g, draft, feedback); ok {
+		if more, ok := applyDeterministicFeedbackRepairs(relativized, feedback); ok {
+			return more, true
+		}
+		return relativized, true
+	}
+	repaired, changed := applyFeedbackSpanRedactions(draft, feedback)
+	if !changed {
+		return applyLegacySlashNormalization(draft, feedback)
+	}
+	if normalized, ok := applyLegacySlashNormalization(repaired, feedback); ok {
+		return normalized, true
+	}
+	return repaired, true
+}
+
+// patchStatusPath is the worker-reported status key. Redaction patches may
+// never touch it: a rewriter must not promote FAILED/PARTIAL to OK or rewrite
+// the authoritative status via either an explicit {"patches":{"status":...}}
+// envelope or a bare top-level status field.
+const patchStatusPath = "status"
+
+func applyFieldPatches(draft map[string]any, patches map[string]any, allowed map[string]string) (map[string]any, bool) {
 	cloned, err := cloneJSONMap(draft)
 	if err != nil {
 		return nil, false
 	}
 	applied := 0
 	for path, rawVal := range patches {
+		path = normalizePatchPath(path)
 		strVal, ok := rawVal.(string)
-		if !ok {
+		// Only the exact violating leaves attributed by the gate are
+		// writable; status is never writable regardless of the allow-list.
+		if path == "" || path == patchStatusPath || !ok {
+			continue
+		}
+		if _, permitted := allowed[path]; !permitted {
 			continue
 		}
 		if setJSONFieldString(cloned, path, strVal) {
@@ -1172,14 +2527,101 @@ func applyFieldPatches(draft map[string]any, patches map[string]any) (map[string
 	return cloned, true
 }
 
+// ErrRewriteFormat marks a rewrite response that failed the output envelope /
+// schema check (for example the model echoed the request shell). Such output is
+// rejected before it ever reaches the gate, so shell keys can never generate
+// gate violations. It is the same sentinel the gate loop understands.
+var ErrRewriteFormat = redaction.ErrRewriteFormat
+var ErrRewriteTruncated = redaction.ErrRewriteTruncated
+
+// shellEchoKeys are request-only envelope keys. A model draft that echoes any of
+// them is a format failure, not a candidate to scan.
+var shellEchoKeys = []string{
+	"previous_draft_json",
+	"violations_to_fix",
+	"rule_category_brief",
+}
+
+// draftShapeKeys are top-level keys that a real research/doc/code draft carries.
+var draftShapeKeys = []string{
+	"status", "findings", "gaps", "summary", "claims", "sections",
+	"doc_updates", "changes", "verification", "negative_claim_checks",
+}
+
+// validateRewriteEnvelope rejects request-shell echoes and structurally empty
+// or malformed rewrite output. It never inspects or echoes field content.
+func validateRewriteEnvelope(parsed map[string]any, patchMode bool) error {
+	if parsed == nil {
+		return ErrRewriteFormat
+	}
+	for _, key := range shellEchoKeys {
+		if _, echoed := parsed[key]; echoed {
+			return ErrRewriteFormat
+		}
+	}
+	if rawPatches, hasPatches := parsed["patches"]; hasPatches {
+		if _, ok := rawPatches.(map[string]any); !ok {
+			return ErrRewriteFormat
+		}
+		// A patch envelope is self-describing; no draft shape required.
+		return nil
+	}
+	if patchMode {
+		// A bare field-path map is normalized and merged by the caller; unknown
+		// or empty maps still fail later when no valid patch can be applied.
+		if len(parsed) == 0 {
+			return ErrRewriteFormat
+		}
+		return nil
+	}
+	if !hasDraftShape(parsed) {
+		return ErrRewriteFormat
+	}
+	return nil
+}
+
+func hasDraftShape(parsed map[string]any) bool {
+	for _, key := range draftShapeKeys {
+		if v, ok := parsed[key]; ok && !isEmptyReceiptValue(v) {
+			return true
+		}
+	}
+	return false
+}
+
+func directFieldPatches(parsed map[string]any, requested map[string]string) (map[string]any, bool) {
+	patches := make(map[string]any)
+	for rawPath, value := range parsed {
+		if rawPath == "status" {
+			continue
+		}
+		path := normalizePatchPath(rawPath)
+		if _, ok := requested[path]; !ok {
+			switch rawPath {
+			case "findings", "gaps", "claims", "sections", "doc_updates", "changes", "verification", "negative_claim_checks":
+				return nil, false
+			}
+			continue
+		}
+		patches[rawPath] = value
+	}
+	return patches, len(patches) > 0
+}
+
 func (w *Worker) rewriteBlockedPayload(ctx context.Context, pool string, rw redaction.RewriteRequest) (map[string]any, error) {
+	// Deterministic local repair is best-effort per field. A partial candidate
+	// is re-gated in full by EnforceWithRewrite; residual violations remain
+	// visible and drive the next patch/full-draft or cross-pool repair.
+	if repaired, ok := applyDeterministicFeedbackRepairsWithGate(rw.Gate, rw.Draft, rw.Feedback); ok {
+		return repaired, nil
+	}
 	patchFields, usePatchMode := collectPatchableFields(rw.Draft, rw.Feedback)
 
 	system := "You are an L2 Redaction Compliance Rewriter. Your previous structured JSON report " +
 		"triggered deterministic OutboundRedactionGate violations and was BLOCKED before reaching L1. " +
 		"Fix EVERY listed violation at the exact JSON field_path while preserving all accurate " +
-		"architectural conclusions, repo-relative paths, symbol names, line numbers, quantitative metrics, " +
-		"and deterministic verification results. " +
+		"architectural conclusions, repo-relative paths, at most one anchor symbol per conclusion, line numbers, quantitative metrics, " +
+		"and deterministic verification results; express formulas in abstract role names and use only clearly synthetic invented-number examples. " +
 		"Output ONLY ONE valid JSON object (no markdown fences, no prose before or after JSON). " +
 		"ZERO fenced code blocks, ZERO diff hunks, ZERO verbatim code/doc excerpts, ZERO host/sandbox absolute paths, " +
 		"ZERO URLs, ZERO internal hostnames, ZERO IPv4, ZERO emails, ZERO credentials, ZERO long raw hex IDs. " +
@@ -1194,22 +2636,12 @@ func (w *Worker) rewriteBlockedPayload(ctx context.Context, pool string, rw reda
 		"business or entity IDs, versioned resource keys, secret-like tokens and host-registered internal names (replace these with anonymous labels such as tool A or item_01). " +
 		"Replace the offending span inside a finding instead of deleting the finding, and never drop a verified conclusion because it describes a sensitive mechanism."
 
-	reqBody := map[string]any{
-		"rewrite_round":       rw.Round,
-		"max_tokens":          rw.MaxTokens,
-		"rule_category_brief": redaction.BriefByCategory(rw.Feedback),
-		"violations_to_fix":   rw.Feedback,
-	}
 	if usePatchMode {
 		system += " FIELD PATCH OUTPUT MODE (CRITICAL): Only the fields in violating_fields failed the gate; all other fields already passed and will be preserved verbatim by the host. " +
 			"Return ONLY a compact JSON object of the form {\"patches\": {\"<exact_field_path>\": \"<clean rewritten string>\"}} containing EVERY key in violating_fields and NO other top-level keys. " +
-			"Ensure every string is valid JSON with double quotes properly escaped."
-		reqBody["rewrite_mode"] = "field_patch"
-		reqBody["violating_fields"] = patchFields
+			"Every patch value MUST be a JSON string, never an object, array, number or null; properly escape quotes and newlines."
 	} else {
 		system += " FULL DRAFT MODE: Leave unlisted fields unchanged and return the complete repaired JSON object."
-		reqBody["rewrite_mode"] = "full_draft"
-		reqBody["previous_draft_json"] = rw.Draft
 	}
 	if rw.Round > 1 {
 		system += " RETRY ESCALATION (FINAL ATTEMPT): Your previous rewrite STILL triggered the listed violation(s). " +
@@ -1217,7 +2649,18 @@ func (w *Worker) rewriteBlockedPayload(ctx context.Context, pool string, rw reda
 			"with ZERO code syntax (no =, :=, =>, (), {}, ;), ZERO backticks, ZERO quotes/excerpts, ZERO leading slashes, ZERO slash-joined prose words, " +
 			"ZERO long digit runs, ZERO hostnames, and ZERO literal source phrasing."
 	}
+	if note := strings.TrimSpace(rw.SystemNote); note != "" {
+		system += " " + note
+	}
+	if usePatchMode {
+		return w.rewriteFieldPatches(ctx, pool, rw, system, patchFields)
+	}
+	return w.rewriteFullDraft(ctx, pool, rw, system)
+}
 
+// completeRewrite runs one tool-free rewrite completion and parses its JSON.
+// Truncation and unparseable output map to the gate's rewrite sentinels.
+func (w *Worker) completeRewrite(ctx context.Context, pool, system string, reqBody map[string]any, maxTokens, round int) (map[string]any, error) {
 	userBytes, err := json.Marshal(reqBody)
 	if err != nil {
 		return nil, err
@@ -1226,36 +2669,593 @@ func (w *Worker) rewriteBlockedPayload(ctx context.Context, pool string, rw reda
 		Pool:           pool,
 		SystemPrompt:   system,
 		UserPrompt:     string(userBytes),
-		MaxTokens:      rw.MaxTokens,
-		TraceTag:       fmt.Sprintf("sidecar-redaction-rewrite-%d", rw.Round),
+		MaxTokens:      maxTokens,
+		TraceTag:       fmt.Sprintf("sidecar-redaction-rewrite-%d", round),
 		FormatFeedback: jsonFormatFeedback,
 	})
 	if err != nil {
+		if errors.Is(err, llm.ErrOutputTruncated) {
+			return nil, fmt.Errorf("%w: %v", ErrRewriteTruncated, err)
+		}
+		if strings.Contains(err.Error(), "INNER_OUTPUT_INVALID") {
+			return nil, &redaction.RewriteFormatError{Reason: "unparseable_json"}
+		}
 		return nil, err
 	}
 	parsed, err := extractJSONObject(resp.Content)
 	if err != nil {
-		return nil, err
-	}
-	if usePatchMode {
-		if rawPatches, ok := parsed["patches"].(map[string]any); ok && len(rawPatches) > 0 {
-			if merged, ok := applyFieldPatches(rw.Draft, rawPatches); ok {
-				return merged, nil
-			}
-		}
+		return nil, &redaction.RewriteFormatError{Reason: "unparseable_json"}
 	}
 	return parsed, nil
 }
 
-func normalizeCandidate(raw map[string]any, req mcp.SidecarWorkerRequest, deterministicMeta map[string]any) map[string]any {
+// envelopeFormatError classifies a validateRewriteEnvelope failure.
+func envelopeFormatError(parsed map[string]any) error {
+	for _, key := range shellEchoKeys {
+		if _, echoed := parsed[key]; echoed {
+			return &redaction.RewriteFormatError{Reason: "shell_echo"}
+		}
+	}
+	return &redaction.RewriteFormatError{Reason: "no_draft_shape"}
+}
+
+// patchLikeRewriteResponse reports whether an invalid patch-mode response is
+// recognizably an attempted patch/diff rather than an arbitrary draft.
+func patchLikeRewriteResponse(parsed map[string]any) bool {
+	for _, key := range []string{
+		"patches", "patch", "diff", "hunks", "operations", "edits",
+		"search_replace", "search_replace_blocks", "search_and_replace",
+	} {
+		if _, ok := parsed[key]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+type patchBatchResult struct {
+	patches   map[string]any
+	fullDraft map[string]any
+	err       error
+}
+
+// requestFieldPatchBatch asks for clean replacements of one batch of fields.
+func (w *Worker) requestFieldPatchBatch(ctx context.Context, pool string, rw redaction.RewriteRequest, system string, fields map[string]string, b patchBatch) patchBatchResult {
+	sub := subsetFields(fields, b.paths)
+	feedback := feedbackForPaths(rw.Feedback, b.paths, fields)
+	reqBody := map[string]any{
+		"rewrite_round":       rw.Round,
+		"max_tokens":          b.maxTokens,
+		"rule_category_brief": redaction.BriefByCategory(feedback),
+		"violations_to_fix":   feedback,
+		"rewrite_mode":        "field_patch",
+		"violating_fields":    sub,
+	}
+	parsed, err := w.completeRewrite(ctx, pool, system, reqBody, b.maxTokens, rw.Round)
+	if err != nil {
+		return patchBatchResult{err: err}
+	}
+	// Schema/shell validation BEFORE the output can become a gate candidate:
+	// unwrapped wrappers are normalized, a bare request-shell echo is still a
+	// format error and is never scanned by the gate.
+	parsed = normalizeRewriteEnvelope(parsed, sub)
+	if err := validateRewriteEnvelope(parsed, true); err != nil {
+		formatErr := envelopeFormatError(parsed)
+		if redaction.RewriteFormatReason(formatErr) == "no_draft_shape" && patchLikeRewriteResponse(parsed) {
+			// A model may put a unified diff or search/replace block under a
+			// patch-only key. Classify it as an unapplicable patch so the
+			// bounded whole-field fallback can recover instead of wasting a
+			// gate retry on an unusable envelope.
+			formatErr = &redaction.RewriteFormatError{Reason: "patch_unapplied"}
+		}
+		return patchBatchResult{err: formatErr}
+	}
+	if raw, ok := parsed["patches"].(map[string]any); ok {
+		patches := make(map[string]any, len(raw))
+		for rawPath, val := range raw {
+			path, ok := canonicalPatchPath(rawPath, sub)
+			if !ok || path == patchStatusPath {
+				continue
+			}
+			if str, ok := unwrapPatchValue(val); ok {
+				patches[path] = str
+			}
+		}
+		if len(patches) == 0 {
+			return patchBatchResult{err: &redaction.RewriteFormatError{Reason: "patch_unapplied"}}
+		}
+		return patchBatchResult{patches: patches}
+	}
+	if !hasDraftShape(parsed) {
+		return patchBatchResult{err: &redaction.RewriteFormatError{Reason: "no_draft_shape"}}
+	}
+	// The model returned a whole draft: harvest only the requested leaves.
+	patches := map[string]any{}
+	for path := range sub {
+		if str, ok := getJSONFieldString(parsed, path); ok {
+			patches[path] = str
+		}
+	}
+	return patchBatchResult{patches: patches, fullDraft: parsed}
+}
+
+// maxWholeFieldFallbackFields bounds the field count for the recovery from an
+// unapplicable patch envelope or an unchanged returned value. Above it, a
+// per-field salvage would multiply model calls and the ordinary retry/fail-
+// closed path remains in force.
+const maxWholeFieldFallbackFields = 3
+
+// rewriteFieldPatches repairs the violating fields in budgeted batches so
+// many or long fields never truncate one oversized completion. A truncated
+// batch is split in half (or, for a single field, retried once with a doubled
+// budget). Successful batches are merged even when another batch failed; the
+// caller re-inspects the whole candidate either way.
+//
+// For at most three fields, an unapplicable/partial patch or a value identical
+// to the blocked original gets one bounded whole-field completion per failed
+// field. This handles models that return a diff/search-replace block or an
+// aliased field key: the fallback asks for exactly one value and accepts a
+// sole string only for the one allow-listed field. It never bypasses the full
+// gate, and repeated unchanged/failed output still fails closed.
+func (w *Worker) rewriteFieldPatches(ctx context.Context, pool string, rw redaction.RewriteRequest, system string, fields map[string]string) (map[string]any, error) {
+	queue := planPatchBatches(fields, rw.MaxTokens)
+	// A single in-budget batch keeps the historical one-call contract,
+	// including accepting a complete draft reply.
+	single := len(queue) == 1 && !queue[0].escalated
+	merged := map[string]any{}
+	failed := map[string]string{}
+	var firstErr error
+	calls := 0
+	for len(queue) > 0 && calls < maxRewriteCallsPerRound && ctx.Err() == nil {
+		wave := queue
+		if room := maxRewriteCallsPerRound - calls; len(wave) > room {
+			wave = wave[:room]
+		}
+		queue = queue[len(wave):]
+		results := make([]patchBatchResult, len(wave))
+		if len(wave) == 1 {
+			results[0] = w.requestFieldPatchBatch(ctx, pool, rw, system, fields, wave[0])
+		} else {
+			sem := make(chan struct{}, maxParallelRewriteCalls)
+			var wg sync.WaitGroup
+			for i, b := range wave {
+				wg.Add(1)
+				go func(i int, b patchBatch) {
+					defer wg.Done()
+					sem <- struct{}{}
+					defer func() { <-sem }()
+					results[i] = w.requestFieldPatchBatch(ctx, pool, rw, system, fields, b)
+				}(i, b)
+			}
+			wg.Wait()
+		}
+		calls += len(wave)
+		for i, res := range results {
+			b := wave[i]
+			if res.err != nil {
+				if errors.Is(res.err, ErrRewriteTruncated) {
+					if len(b.paths) > 1 {
+						mid := len(b.paths) / 2
+						queue = append(queue,
+							patchBatch{paths: b.paths[:mid], maxTokens: b.maxTokens, escalated: b.escalated},
+							patchBatch{paths: b.paths[mid:], maxTokens: b.maxTokens, escalated: b.escalated})
+						continue
+					}
+					if !b.escalated {
+						queue = append(queue, patchBatch{paths: b.paths, maxTokens: b.maxTokens * 2, escalated: true})
+						continue
+					}
+				}
+				if firstErr == nil {
+					firstErr = res.err
+				}
+				if len(fields) <= maxWholeFieldFallbackFields && redaction.RewriteFormatReason(res.err) == "patch_unapplied" {
+					for _, path := range b.paths {
+						failed[path] = "patch_unapplied"
+					}
+				}
+				continue
+			}
+			if single && res.fullDraft != nil {
+				salvageUnchangedDraft := false
+				if len(fields) <= maxWholeFieldFallbackFields && rw.Round == 1 {
+					allUnchanged := true
+					found := false
+					for _, path := range b.paths {
+						val, ok := res.patches[path]
+						if !ok || val != fields[path] || !exclusivelyPathFeedback(rw.Feedback, path, fields) {
+							allUnchanged = false
+							continue
+						}
+						found = true
+					}
+					salvageUnchangedDraft = found && allUnchanged
+				}
+				if !salvageUnchangedDraft {
+					return res.fullDraft, nil
+				}
+				// All requested path fields echoed the original values in a
+				// full-draft envelope. Fall through to mark them unchanged and
+				// run the bounded whole-field salvage instead of returning the
+				// same hash directly to the gate.
+			}
+			for _, path := range b.paths {
+				val, ok := res.patches[path]
+				if !ok {
+					// A partial patch that produced at least one valid field is
+					// merged normally; the next full-gate round sees the residual
+					// field. Only a wholly unapplicable response (res.err) or an
+					// unchanged value gets the immediate salvage below.
+					continue
+				}
+				if val == fields[path] {
+					if len(fields) <= maxWholeFieldFallbackFields {
+						failed[path] = "unchanged_rewrite"
+					}
+					continue
+				}
+				merged[path] = val
+			}
+		}
+	}
+	if len(fields) <= maxWholeFieldFallbackFields && len(failed) > 0 {
+		paths := make([]string, 0, len(failed))
+		for path := range failed {
+			if _, recovered := merged[path]; !recovered {
+				paths = append(paths, path)
+			}
+		}
+		sort.Strings(paths)
+		for _, path := range paths {
+			if calls >= maxRewriteCallsPerRound || ctx.Err() != nil {
+				break
+			}
+			trigger := failed[path]
+			if trigger == "unchanged_rewrite" && (rw.Round != 1 || !exclusivelyPathFeedback(rw.Feedback, path, fields)) {
+				// Only the first localized path repair gets the extra salvage.
+				// Later retry rounds and non-path structural/source/record
+				// violations keep the historical unchanged semantics: do not
+				// spend another completion echoing the same field.
+				continue
+			}
+			value, err := w.requestWholeFieldRewrite(ctx, pool, rw, system, path, fields[path])
+			calls++
+			switch {
+			case err == nil && value != fields[path]:
+				merged[path] = value
+				recordRepairAction(ctx, trigger, "recovered", pool, rw.Round, len(fields))
+			case err == nil:
+				recordRepairAction(ctx, trigger, "unchanged", pool, rw.Round, len(fields))
+			default:
+				recordRepairAction(ctx, trigger, "failed", pool, rw.Round, len(fields))
+				// An unchanged retry that also fails to produce a usable value
+				// must retain the original unchanged semantics: returning the
+				// draft lets the gate record unchanged_rewrite and stop. Only a
+				// salvage for an unapplicable patch may surface a format error.
+				if trigger == "patch_unapplied" && firstErr == nil {
+					firstErr = err
+				}
+			}
+		}
+	}
+	if len(merged) == 0 {
+		if firstErr != nil {
+			return nil, firstErr
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		// The only result was an unchanged value (or no usable patch without a
+		// format error). Return the original draft so the gate records the
+		// unchanged hash and stops rather than burning another retry.
+		return rw.Draft, nil
+	}
+	if out, applied := applyFieldPatches(rw.Draft, merged, fields); applied {
+		return out, nil
+	}
+	return nil, &redaction.RewriteFormatError{Reason: "patch_unapplied"}
+}
+
+// requestWholeFieldRewrite is the bounded salvage path for one field. Unlike
+// field-patch mode it does not ask the model to echo a map key: a sole value
+// can be mapped only to path, which is already in the gate's allow-list.
+func (w *Worker) requestWholeFieldRewrite(ctx context.Context, pool string, rw redaction.RewriteRequest, system, path, original string) (string, error) {
+	sub := map[string]string{path: original}
+	feedback := feedbackForPaths(rw.Feedback, []string{path}, map[string]string{path: original})
+	reqBody := map[string]any{
+		"rewrite_round":       rw.Round,
+		"max_tokens":          rw.MaxTokens,
+		"rule_category_brief": redaction.BriefByCategory(feedback),
+		"violations_to_fix":   feedback,
+		"rewrite_mode":        "whole_field",
+		"field_path":          path,
+		"violating_field":     original,
+	}
+	system += " SINGLE-FIELD FALLBACK: The previous patch could not be applied or returned the original value. " +
+		"Rewrite ONLY the one requested field and return exactly one JSON object {\"value\":\"<clean complete field value>\"}. " +
+		"Do NOT return a unified diff, search/replace block, hunk, patch envelope, or the request shell. " +
+		"Preserve the verified conclusions and use repo-relative paths only; never reintroduce a host absolute path, URL or credential."
+	parsed, err := w.completeRewrite(ctx, pool, system, reqBody, rw.MaxTokens, rw.Round)
+	if err != nil {
+		return "", err
+	}
+	parsed = normalizeRewriteEnvelope(parsed, sub)
+	if err := validateRewriteEnvelope(parsed, true); err != nil {
+		return "", &redaction.RewriteFormatError{Reason: "patch_unapplied"}
+	}
+	value, ok := extractWholeFieldValue(parsed, path)
+	if !ok {
+		return "", &redaction.RewriteFormatError{Reason: "patch_unapplied"}
+	}
+	return value, nil
+}
+
+// extractWholeFieldValue accepts the common single-field response shapes. For
+// a patches/direct map with one entry, the model's key is deliberately not
+// trusted as an identity: the caller maps that sole value to the one field it
+// requested. Multi-entry maps still need an exact path match.
+func extractWholeFieldValue(parsed map[string]any, path string) (string, bool) {
+	if raw, ok := parsed["patches"].(map[string]any); ok {
+		if val, exists := raw[path]; exists {
+			return unwrapPatchValue(val)
+		}
+		var sole string
+		count := 0
+		for key, val := range raw {
+			if key == patchStatusPath {
+				continue
+			}
+			str, ok := unwrapPatchValue(val)
+			if !ok {
+				continue
+			}
+			sole, count = str, count+1
+		}
+		if count == 1 {
+			return sole, true
+		}
+		return "", false
+	}
+	if str, ok := getJSONFieldString(parsed, path); ok {
+		return str, true
+	}
+	for _, key := range []string{"value", "text", "rewritten", "new_value", "replacement", "clean"} {
+		if val, exists := parsed[key]; exists {
+			if str, ok := unwrapPatchValue(val); ok {
+				return str, true
+			}
+		}
+	}
+	if len(parsed) == 1 {
+		for key, val := range parsed {
+			if key == patchStatusPath || wholeFieldRequestEchoKey(key) {
+				continue
+			}
+			if str, ok := unwrapPatchValue(val); ok {
+				return str, true
+			}
+		}
+	}
+	return "", false
+}
+
+func wholeFieldRequestEchoKey(key string) bool {
+	switch key {
+	case "rewrite_round", "max_tokens", "rule_category_brief", "violations_to_fix",
+		"rewrite_mode", "field_path", "violating_field", "previous_draft_json",
+		"violating_fields":
+		return true
+	}
+	return false
+}
+
+// rewriteFullDraft regenerates the whole draft (needed only when a violation
+// cannot be attributed to bounded string leaves). A draft too large for the
+// configured budget starts with a doubled budget; a truncated reply is retried
+// once with a doubled budget. The LLM client caps both at the pool limit.
+func (w *Worker) rewriteFullDraft(ctx context.Context, pool string, rw redaction.RewriteRequest, system string) (map[string]any, error) {
+	maxTokens := rw.MaxTokens
+	escalated := false
+	if raw, err := json.Marshal(rw.Draft); err == nil && estimateRewriteTokens(string(raw)) > maxTokens*6/10 {
+		maxTokens *= 2
+		escalated = true
+	}
+	for {
+		reqBody := map[string]any{
+			"rewrite_round":       rw.Round,
+			"max_tokens":          maxTokens,
+			"rule_category_brief": redaction.BriefByCategory(rw.Feedback),
+			"violations_to_fix":   rw.Feedback,
+			"rewrite_mode":        "full_draft",
+			"previous_draft_json": rw.Draft,
+		}
+		parsed, err := w.completeRewrite(ctx, pool, system, reqBody, maxTokens, rw.Round)
+		if errors.Is(err, ErrRewriteTruncated) && !escalated && ctx.Err() == nil {
+			maxTokens *= 2
+			escalated = true
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		parsed = normalizeRewriteEnvelope(parsed, nil)
+		if err := validateRewriteEnvelope(parsed, false); err != nil {
+			return nil, envelopeFormatError(parsed)
+		}
+		if raw, ok := parsed["patches"].(map[string]any); ok {
+			// A patch envelope in full-draft mode only touches attributed leaves.
+			allowed := map[string]string{}
+			for _, item := range rw.Feedback {
+				for _, path := range append([]string{item.FieldPath}, item.BoundaryFields...) {
+					if val, ok := getJSONFieldString(rw.Draft, path); ok {
+						allowed[normalizePatchPath(path)] = val
+					}
+				}
+			}
+			patches := map[string]any{}
+			for rawPath, val := range raw {
+				if path, ok := canonicalPatchPath(rawPath, allowed); ok {
+					if str, ok := unwrapPatchValue(val); ok {
+						patches[path] = str
+					}
+				}
+			}
+			if merged, applied := applyFieldPatches(rw.Draft, patches, allowed); applied {
+				return merged, nil
+			}
+			return nil, &redaction.RewriteFormatError{Reason: "patch_unapplied"}
+		}
+		return parsed, nil
+	}
+}
+
+// fallbackDraftRepair is fallbackTargetedRepair without the audit trail.
+func (w *Worker) fallbackDraftRepair(
+	ctx context.Context,
+	req mcp.SidecarWorkerRequest,
+	gate *redaction.Gate,
+	draft map[string]any,
+	verdict redaction.Verdict,
+	rewrites int,
+	maxTokens int,
+	preserve func(map[string]any),
+) (repaired map[string]any, attempted bool, ok bool) {
+	res := w.fallbackTargetedRepair(ctx, req, gate, draft, verdict, rewrites, 0, maxTokens, preserve)
+	return res.payload, res.attempted, res.ok
+}
+
+type fallbackRepairResult struct {
+	payload   map[string]any
+	attempted bool
+	ok        bool
+	rounds    int
+	trail     []map[string]any
+}
+
+// fallbackTargetedRepair hands the still-violating fields of the last blocked
+// draft to the configured fallback pool for at most maxFallbackRepairRounds
+// tool-free targeted repair rounds (deterministic fixes, budgeted field-patch
+// batches or a full draft, exactly as on the primary pool). Every round's
+// candidate is re-inspected in full by the identical gate; the next round only
+// sees that verdict's feedback. It never invokes the research executor/agent,
+// never adds configuration and never relaxes the gate: an unchanged or still
+// violating candidate after the last round fails closed.
+func (w *Worker) fallbackTargetedRepair(
+	ctx context.Context,
+	req mcp.SidecarWorkerRequest,
+	gate *redaction.Gate,
+	draft map[string]any,
+	verdict redaction.Verdict,
+	rewrites int,
+	attempts int,
+	maxTokens int,
+	preserve func(map[string]any),
+) fallbackRepairResult {
+	res := fallbackRepairResult{}
+	if w.llm == nil || w.cfg == nil || gate == nil || draft == nil {
+		return res
+	}
+	// Code mode keeps its long-standing no-pool-switch policy: the harvested
+	// delta must be published exactly once after the gate passes.
+	if req.Mode == "code" {
+		return res
+	}
+	fallbackPool := w.cfg.Sidecar.ModeFallbackPools[req.Mode]
+	if fallbackPool == "" || fallbackPool == req.Pool {
+		return res
+	}
+	now := w.now
+	if now == nil {
+		now = time.Now
+	}
+	cur, curVerdict := draft, verdict
+	lastSHA := verdict.PayloadSHA256
+	for round := 0; round < maxFallbackRepairRounds; round++ {
+		if ctx.Err() != nil {
+			break
+		}
+		if deadline, hasDeadline := ctx.Deadline(); hasDeadline && !fallbackBudgetAllowed(now(), deadline, minDraftRepairBudget) {
+			break
+		}
+		res.attempted = true
+		res.rounds++
+		attempt := attempts + res.rounds
+		// rewriteBlockedPayload is a plain ChatCompletion with no tools, so the
+		// tool-call count is zero by construction.
+		candidate, err := w.rewriteBlockedPayload(ctx, fallbackPool, redaction.RewriteRequest{
+			Round:     rewrites + res.rounds,
+			MaxTokens: maxTokens,
+			Draft:     cur,
+			Feedback:  curVerdict.RewriteFeedback(),
+			Gate:      gate,
+			SystemNote: "The primary-pool rewrite failed or did not converge. Return only the requested compact patch envelope, " +
+				"or the complete repaired draft in full-draft mode; do not echo the request shell.",
+		})
+		if err != nil || candidate == nil {
+			entry := map[string]any{
+				"attempt":         attempt,
+				"fallback_repair": true,
+				"pool":            fallbackPool,
+				"rewrite_error":   true,
+				"decided_at":      now().UTC().Format(time.RFC3339Nano),
+			}
+			retryable := false
+			if errors.Is(err, ErrRewriteFormat) {
+				entry["format_error"] = true
+				if reason := redaction.RewriteFormatReason(err); reason != "" {
+					entry["format_reason"] = reason
+				}
+				retryable = true
+			}
+			if errors.Is(err, ErrRewriteTruncated) {
+				entry["truncated"] = true
+				retryable = true
+			}
+			res.trail = append(res.trail, entry)
+			if !retryable {
+				break
+			}
+			continue
+		}
+		if preserve != nil {
+			preserve(candidate)
+		}
+		recheck := gate.InspectJSON(candidate)
+		entry := recheck.AuditSummary()
+		entry["attempt"] = attempt
+		entry["is_rewrite"] = true
+		entry["fallback_repair"] = true
+		entry["pool"] = fallbackPool
+		entry["decided_at"] = now().UTC().Format(time.RFC3339Nano)
+		res.trail = append(res.trail, entry)
+		if recheck.Passed {
+			res.payload = candidate
+			res.ok = true
+			return res
+		}
+		if recheck.PayloadSHA256 == lastSHA {
+			entry["unchanged_rewrite"] = true
+			break
+		}
+		lastSHA = recheck.PayloadSHA256
+		cur, curVerdict = candidate, recheck
+	}
+	return res
+}
+
+// buildCandidate assembles the outbound envelope from the raw model draft
+// without pruning any receipt section. The full draft (including unrequested
+// metrics/decisions) must pass the gate first so a long business id hidden in
+// a soon-to-be-slimmed field is still inspected (NUM-01); slimming runs only
+// after the verdict passes.
+func buildCandidate(raw map[string]any, req mcp.SidecarWorkerRequest, deterministicMeta map[string]any) map[string]any {
 	out := map[string]any{
-		"status":          "OK",
-		"mode":            req.Mode,
-		"asset_ref":       req.AssetRef,
-		"summary":         "",
-		"findings":        []any{},
-		"recommendations": []any{},
-		"gaps":            []any{},
+		"status":    "OK",
+		"mode":      req.Mode,
+		"asset_ref": req.AssetRef,
+		"summary":   "",
+		"findings":  []any{},
+		"gaps":      []any{},
 	}
 	for k, v := range raw {
 		out[k] = v
@@ -1268,22 +3268,90 @@ func normalizeCandidate(raw map[string]any, req mcp.SidecarWorkerRequest, determ
 	return out
 }
 
-// indexSourceExts are code and prose files fingerprinted for the outbound
-// gate; indexDataExts are structured data and execution-trace files.
+// explicitExtraMarkers map optional high-noise receipt sections to the
+// language in task_brief/focus_questions that counts as an explicit request.
+// Matching is deliberately narrow: the generation contract tells the worker to
+// emit these only when asked, and the deterministic pruner enforces the same
+// boundary so an unrequested metrics/decisions/recommendations block cannot
+// inflate every receipt.
 var (
-	indexSourceExts = map[string]bool{
-		".go": true, ".rs": true, ".py": true, ".mjs": true, ".cjs": true, ".js": true, ".jsx": true,
-		".ts": true, ".tsx": true, ".md": true, ".sh": true, ".bash": true, ".tla": true, ".java": true,
-		".kt": true, ".kts": true, ".swift": true, ".c": true, ".h": true, ".cc": true, ".cpp": true,
-		".hpp": true, ".cs": true, ".rb": true, ".php": true, ".scala": true, ".lua": true, ".vue": true,
-		".svelte": true, ".sql": true, ".proto": true, ".thrift": true, ".m": true, ".mm": true, ".dart": true,
+	recommendationRequestMarkers = []string{"recommendation", "recommendations", "建议", "推荐", "改进建议", "优化建议"}
+	metricsRequestMarkers        = []string{"metrics", "指标", "度量", "统计数据"}
+	decisionsRequestMarkers      = []string{"decision", "decisions", "决策", "待定", "待拍板", "取舍"}
+)
+
+// slimCandidateReceipt removes redundant or unrequested receipt sections:
+//   - code-mode LLM test_results are dropped; verification.test_run_summary is
+//     the unique count source;
+//   - changes.modified_files duplicates the deterministic
+//     verification.modified_files and is removed in favor of the receipt;
+//   - recommendations/metrics/decisions are removed unless the request text
+//     explicitly asks for them (marker match) or the value is empty; the
+//     prompt contract makes the worker emit them only on such requests.
+func slimCandidateReceipt(out map[string]any, req mcp.SidecarWorkerRequest, deterministicMeta map[string]any) {
+	if req.Mode == "code" {
+		// The deterministic test_run_summary receipt is the sole count source.
+		delete(out, "test_results")
 	}
-	indexDataExts = map[string]bool{
-		".json": true, ".jsonl": true, ".ndjson": true, ".yaml": true, ".yml": true, ".csv": true,
-		".tsv": true, ".txt": true, ".toml": true, ".ini": true, ".cfg": true, ".conf": true,
-		".xml": true, ".log": true, ".env": true,
+	if deterministicMeta != nil {
+		if _, authoritative := deterministicMeta["modified_files"]; authoritative {
+			if changes, ok := out["changes"].(map[string]any); ok {
+				delete(changes, "modified_files")
+				if len(changes) == 0 {
+					delete(out, "changes")
+				}
+			}
+		}
 	}
-	indexSourceNames = map[string]bool{"Makefile": true, "Dockerfile": true, "Jenkinsfile": true}
+	requestText := strings.ToLower(req.TaskBrief + "\n" + strings.Join(req.FocusQuestions, "\n"))
+	requested := map[string]bool{
+		"recommendations": containsAnyMarker(requestText, recommendationRequestMarkers),
+		"metrics":         containsAnyMarker(requestText, metricsRequestMarkers),
+		"decisions":       containsAnyMarker(requestText, decisionsRequestMarkers),
+	}
+	for key, wanted := range requested {
+		value, present := out[key]
+		if !present {
+			continue
+		}
+		if !wanted || isEmptyReceiptValue(value) {
+			delete(out, key)
+		}
+	}
+}
+
+func containsAnyMarker(text string, markers []string) bool {
+	for _, marker := range markers {
+		if strings.Contains(text, strings.ToLower(marker)) {
+			return true
+		}
+	}
+	return false
+}
+
+func isEmptyReceiptValue(v any) bool {
+	switch typed := v.(type) {
+	case nil:
+		return true
+	case string:
+		return strings.TrimSpace(typed) == ""
+	case []any:
+		return len(typed) == 0
+	case map[string]any:
+		return len(typed) == 0
+	default:
+		rv := reflect.ValueOf(v)
+		switch rv.Kind() {
+		case reflect.Slice, reflect.Array, reflect.Map:
+			return rv.Len() == 0
+		default:
+			return false
+		}
+	}
+}
+
+// indexSkipDirs/indexSkipFiles are shared by repo index discovery.
+var (
 	// indexSkipDirs never hold protected first-party content.
 	indexSkipDirs = map[string]bool{
 		".git": true, "node_modules": true, "vendor": true, "target": true, "dist": true, "build": true,
@@ -1295,42 +3363,6 @@ var (
 		"Cargo.lock": true, "poetry.lock": true, "composer.lock": true, "Gemfile.lock": true,
 	}
 )
-
-// collectRepoIndexFiles lists every source and data file under root that the
-// outbound gate fingerprints. There is no file count limit: the gate bounds
-// the bytes it reads and skips binary files.
-func collectRepoIndexFiles(root string) (source, data []string) {
-	if root == "" {
-		return nil, nil
-	}
-	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if d.IsDir() {
-			if p != root && indexSkipDirs[d.Name()] {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !d.Type().IsRegular() {
-			return nil
-		}
-		name := d.Name()
-		if indexSkipFiles[name] || strings.HasSuffix(name, ".min.js") {
-			return nil
-		}
-		ext := strings.ToLower(filepath.Ext(name))
-		switch {
-		case indexSourceExts[ext] || indexSourceNames[name]:
-			source = append(source, p)
-		case indexDataExts[ext]:
-			data = append(data, p)
-		}
-		return nil
-	})
-	return source, data
-}
 
 func extractJSONObject(raw string) (map[string]any, error) {
 	trimmed := strings.TrimSpace(raw)
@@ -1729,7 +3761,9 @@ func (e *defaultSessionExecutor) synthesizeFromTrajectory(
 		"Convert the collected verified investigation/work notes, in-domain tool execution trajectory (files read, grep matches, test commands and pass/fail/skip summaries), and deterministic verification facts into ONE clean, " +
 		"complete raw JSON object (starting with '{' and ending with '}', NO markdown fences, NO prose outside JSON) with fields: " +
 		"status (OK or PARTIAL), summary, findings (array of {path, lines, symbol, claim, verified}), " +
-		"recommendations, gaps, and optional negative_claim_checks (array of {claim, searched_scope, keywords, confirmed_absent}), metrics, decisions, changes, or test_results if supported by the notes. " +
+		"gaps, and optional negative_claim_checks (array of {claim, searched_scope, keywords, confirmed_absent}). " +
+		"Do NOT emit test_results: the deterministic test_run_summary is the sole count source, and do not duplicate modified files (verification.modified_files is authoritative). " +
+		"Include recommendations, metrics or decisions only when the request explicitly asks; when focus_questions are present include coverage entries {q, status: answered|partial|unverified, finding}. " +
 		"If the tool trajectory and deterministic context confirm that all requested edits were harvested and tests passed with exit code 0, 0 failures, and 0 skips, report status OK with exact verified test counts copied verbatim from the deterministic test_run_summary rather than PARTIAL; otherwise report PARTIAL honestly with exact observed exit codes and gaps. " +
 		"NEVER fabricate files, line numbers, symbols, contacts, or test results not present in the notes or deterministic context, and NEVER assert that a feature, script, or config does not exist in the repository unless the tool trajectory shows a repo-wide search across non-primary and nested directories (otherwise report it as an unverified gap). " +
 		l2OutboundRedactionGuidance
@@ -1816,7 +3850,9 @@ func (e *defaultSessionExecutor) executeResearchAgent(ctx context.Context, req m
 			"(2) When auditing a coverage mapping, classification ledger, or review table against underlying source items, NEVER stop after 3 to 8 illustrative examples: systematically inspect ALL mapped entries or categories to report exact counts and every misclassified ID or pattern, AND inspect review provenance and version notes (checking whether prior-round or auto-generated reviews were carried over without fresh verification against current requirements). "+
 			"Check exact line numbers, symbol/config-key names, and clearly separate verified facts from unverified gaps; never fabricate unseen code or contacts. "+
 			"STRICT FINAL JSON CONTRACT: Your final response MUST begin with '{' and end with '}' as ONLY one valid JSON object (ZERO markdown fences, ZERO prose before or after JSON) with fields: "+
-			"status (OK or PARTIAL), summary, findings (array of {path, lines, symbol, claim, verified}), recommendations, gaps, and optional negative_claim_checks (required whenever claiming something is absent from the repo). "+
+			"status (OK or PARTIAL), summary, findings (array of {path, lines, symbol, claim, verified}), gaps, and optional negative_claim_checks (required whenever claiming something is absent from the repo). "+
+			"Include recommendations, metrics, or decisions ONLY when task_brief or focus_questions explicitly asks for them; otherwise omit those keys. "+
+			"When focus_questions are present, include a coverage array with one entry per question: {q: 1-based question index, status: answered|partial|unverified, finding: 1-based findings index (omit when none)}; mark answered only with an evidence-backed finding. "+
 			"%s",
 		sandboxKind, maxTurns, budget.limits, targetTurn, softStopTurn, budget.before, softStopTurn, budget.approach, l2OutboundRedactionGuidance,
 	)
@@ -1840,6 +3876,11 @@ func (e *defaultSessionExecutor) executeResearchAgent(ctx context.Context, req m
 	if isPolicyDenied(err) {
 		return SessionOutput{}, err
 	}
+	// Cancellation skips trajectory synthesis (which would run on the
+	// cancelled context) and is returned as the stable sentinel.
+	if errors.Is(err, context.Canceled) {
+		return SessionOutput{}, context.Canceled
+	}
 	if err == nil {
 		if parsed, parseErr := extractJSONObject(resp.Content); parseErr == nil {
 			return SessionOutput{Payload: parsed, Executor: "worktree_agent", Agent: resp.Agent}, nil
@@ -1856,7 +3897,13 @@ func (e *defaultSessionExecutor) executeResearchAgent(ctx context.Context, req m
 		}, nil
 	}
 	if err != nil {
-		return SessionOutput{}, err
+		turns := 0
+		if resp.Agent != nil {
+			turns = resp.Agent.Turns
+		}
+		// Research is read-only: zero turns + typed transient upstream is the
+		// safe early pool-switch case.
+		return SessionOutput{}, markEarlyTransient(err, turns, 0)
 	}
 	return SessionOutput{}, errors.New("failed to parse json object")
 }
@@ -1901,21 +3948,23 @@ func (e *defaultSessionExecutor) runDocAgentInWorkspace(
 	system := fmt.Sprintf(
 		"You are an isolated L2 native document authoring worker running inside a sandboxed document workspace at the current working directory. "+
 			"WORKSPACE LAYOUT: sections/<section_id>.md holds each document section. Section inventory: %s. "+
-			"Editable section files (MUST ALL be substantively written): %s. "+
+			"Editable section files: %s. Edit ONLY the sections the task asks for; a local edit must change at least one target section, but you MUST NOT rewrite sections the task leaves untouched. "+
 			"Protected sections (protected=true) are mounted READ-ONLY; NEVER modify them, read them for source data. %s "+
-			"DETERMINISTIC CHECKER: After editing sections, run `%s` via Bash to verify craft_passed=true, unchanged_sections=[], has_external_links=false, and card_count>=%d. "+
+			"DETERMINISTIC LINT (advisory, never a hard stop): you may run `%s` to see style suggestions. "+
+			"Its warnings (first-screen conclusion, heading depth, table size, fluff phrases, whiteboard/external links, card count, unchanged sections) are OPTIONAL craft advice for sections you actually changed; the host commits local edits even when advisory warnings remain, and unchanged sections are expected. Do not chase `unchanged_sections=[]` and do not rewrite untouched sections just to silence lint. "+
 			"EFFICIENCY & PARALLEL BATCHING BUDGET (CRITICAL — hard cap %d turns, finish in 5 to 9 turns so you NEVER hit error_max_turns!): "+
 			"NEVER read or write sections one-by-one across 10+ sequential turns. "+
 			"Turn 1: Batch Read calls for ALL protected sections and ALL fixtures/ files in parallel in a SINGLE turn. "+
-			"Turn 2-3: Batch Write calls for ALL editable section files in parallel in 1 to 2 turns, leaving ZERO placeholder text. "+
-			"Follow doc-craft rigorously: first editable section MUST present first-screen conclusion, quantified metrics, explicit decision items (options, recommendation, trade-offs), and next steps within its first 30 lines; heading depth <= 3 (#, ##, ### ONLY — never ####); Markdown tables <= 12 data rows and <= 6 columns; ZERO boilerplate fluff phrases; ZERO native whiteboard references; embed at least %d compact self-contained <svg viewBox=\"0 0 820 320\" xmlns=\"http://www.w3.org/2000/svg\">...</svg> visual cards (~25-45 lines each) with ZERO external http/https src or href links. "+
-			"Turn 4: Run `%s` via Bash; fix any reported issues in one parallel batch, re-run doc-check, and as soon as passed is true—OR upon receiving any <budget-notice> final-turn warning—STOP calling tools immediately and emit your final JSON. "+
-			"HOST COMMIT: you only edit section files. After you return, the host checks them, runs the outbound gate on your JSON report and only then writes the sections to the document, reads them back and bumps the revision. "+
+			"Turn 2-3: Batch Write calls for the target section files in parallel in 1 to 2 turns. "+
+			"Craft guidance for sections you substantively rewrite (suggestions, not admission gates): lead with the conclusion/decision in the first lines; keep headings at depth <= 3; keep Markdown tables <= 12 data rows and <= 6 columns; avoid boilerplate fluff phrases; avoid native whiteboard references; compact self-contained <svg viewBox=\"0 0 820 320\" xmlns=\"http://www.w3.org/2000/svg\">...</svg> visual cards are welcome when the task calls for visuals, with ZERO external http/https src or href links. A requested card minimum, when present, is %d. "+
+			"Turn 4 (optional): run doc-check once if useful; fix only warnings on sections you changed, in one parallel batch. Do not loop on style warnings. STOP calling tools as soon as the target edits are complete—or upon receiving any <budget-notice> final-turn warning—and emit your final JSON. "+
+			"HOST COMMIT: you only edit section files. After you return, the host checks them, runs the outbound gate on your JSON report and only then writes the changed sections to the document, reads them back and bumps the revision. "+
 			"You have no write-back, revision or readback channel and need none: never try to write the document yourself and never report their absence as a failure or gap; status reflects the authoring work only. "+
 			"STRICT FINAL JSON CONTRACT: Your final stdout response MUST begin with '{' and end with '}' as ONLY ONE valid JSON object (ZERO markdown fences, ZERO prose before or after JSON) with fields: "+
-			"status (OK or PARTIAL), summary, findings (array of {path, symbol, claim, verified}), metrics, decisions, recommendations, gaps. "+
+			"status (OK or PARTIAL), summary, findings (array of {path, symbol, claim, verified}), gaps. "+
+			"Include metrics, decisions or recommendations in the JSON only when task_brief or focus_questions explicitly asks; otherwise omit them. When focus_questions are present add coverage entries {q, status: answered|partial|unverified, finding}. "+
 			"ZERO verbatim document paragraphs copied from protected sections or fixtures. %s",
-		string(secSummaryJSON), string(editableJSON), fixtureHint, docCheckCmd, minCards, maxTurns, minCards, docCheckCmd, l2OutboundRedactionGuidance,
+		string(secSummaryJSON), string(editableJSON), fixtureHint, docCheckCmd, maxTurns, minCards, l2OutboundRedactionGuidance,
 	)
 
 	resp, err := e.llm.Complete(ctx, llm.CompletionRequest{
@@ -2011,8 +4060,12 @@ func (e *defaultSessionExecutor) runCodeAgentInCopy(ctx context.Context, req mcp
 			"(4) Clean closeout before budget wall: delete any scratch probe files you created (such as zz_scratch* or .tmp_* files) and never leave compiled binaries in the working copy. "+
 			"As soon as tests pass with exit code 0, 0 failures, and 0 skips—OR upon approaching turn %d%s or receiving any <budget-notice> final-turn warning—STOP calling tools immediately and emit your final JSON response. "+
 			"STRICT FINAL JSON CONTRACT: Your final response MUST begin with '{' and end with '}' as ONLY one valid JSON object (ZERO markdown fences, ZERO prose before or after JSON) with fields: "+
-			"status (OK, PARTIAL, or FAILED), summary, findings (array of {path, lines, symbol, claim, verified}), changes ({modified_files, symbols_changed, behavior_summary}), test_results, recommendations, gaps. "+
-			"test_results counts MUST be copied verbatim from the output of the LAST test command you ran (passed, failed, skipped, exit code), never summed across runs or counted by hand; if any test failed or did not run after your last edit, report status PARTIAL or FAILED honestly with exact observed exit code and counts. "+
+			"status (OK, PARTIAL, or FAILED), summary, findings (array of {path, lines, symbol, claim, verified}), changes ({symbols_changed, behavior_summary}), gaps. "+
+			"Do NOT emit test_results: the kernel attaches the deterministic verification.test_run_summary receipt and it is the sole source of pass/fail/skip counts; never hand-copy or sum counts yourself. "+
+			"Do NOT repeat modified file lists inside changes.modified_files; the deterministic verification.modified_files and verification.diff_stat are authoritative. "+
+			"Include recommendations, metrics, or decisions ONLY when task_brief or focus_questions explicitly asks for them; otherwise omit those keys entirely. "+
+			"When focus_questions are present, also include an optional coverage array with one entry per question: {q: 1-based question index, status: answered|partial|unverified, finding: 1-based findings index (omit when none)}. Mark a question answered only when a finding with evidence supports it. "+
+			"if any test failed or did not run after your last edit, report status PARTIAL or FAILED honestly with exact observed exit code and counts in your gaps/summary. "+
 			"%s",
 		sandboxKind, browserNote, maxTurns, budget.limits, targetTurn, softStopTurn, budget.before, largeUnitNote, softStopTurn, budget.approach, l2OutboundRedactionGuidance,
 	)
@@ -2059,7 +4112,8 @@ func (e *defaultSessionExecutor) executeHTTP(ctx context.Context, req mcp.Sideca
 		return SessionOutput{}, err
 	}
 	system := "You are an isolated L2 worker. Return ONLY one valid JSON object starting with '{' and ending with '}' (no markdown fences, no surrounding prose) with fields: " +
-		"status, summary, findings (path, lines, symbol, claim, verified), recommendations, gaps. " +
+		"status, summary, findings (path, lines, symbol, claim, verified), gaps. " +
+		"Include recommendations, metrics or decisions only when the request explicitly asks for them; when focus_questions are present add coverage entries {q, status: answered|partial|unverified, finding}. " +
 		"For doc mode also include doc_updates mapping EVERY editable (protected=false) section_id to full replacement Markdown " +
 		"following doc-craft (first-screen conclusion, heading depth <= 3, tables <= 12x6, compact self-contained SVG cards with zero external URLs). " +
 		"In doc mode the host, not you, writes doc_updates to the document after you return, then reads them back and runs doc_gate: " +

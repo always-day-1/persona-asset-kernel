@@ -65,6 +65,78 @@ func TestProtectedSectionsRefuseWrites(t *testing.T) {
 	}
 }
 
+// d12StyleCard mirrors the six self-contained figures in the D12 final doc:
+// one SVG plus two styled title/subtitle divs inside one <figure>.
+const d12StyleCard = `<figure style="margin:20px 0;padding:16px;">
+  <div style="font-size:16px;font-weight:650;">图卡标题</div>
+  <div style="margin-top:4px;font-size:12px;color:#666666;">图卡副标题</div>
+  <svg viewBox="0 0 820 320" role="img" aria-label="测试图卡"><rect x="16" y="40" width="140" height="170"/></svg>
+</figure>`
+
+func TestSectionSlotsCountsSelfContainedCardsOnce(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want int
+	}{
+		{
+			name: "D12 six figures",
+			body: "## 核心结论与下一步\n结论明确，建议进入下一步。\n" + strings.Repeat(d12StyleCard+"\n", 6),
+			want: 6,
+		},
+		{
+			name: "fenced html counts fence only",
+			body: "```html\n<div style=\"margin:0\"><svg viewBox=\"0 0 10 10\"></svg></div>\n```",
+			want: 1,
+		},
+		{
+			name: "div wrapper with title counts once",
+			body: `<div style="margin:20px 0"><div style="font-size:16px">标题</div><svg viewBox="0 0 10 10"></svg></div>`,
+			want: 1,
+		},
+		{
+			name: "multi card grid counts each inner card",
+			body: `<div style="display:grid"><div class="card"><svg viewBox="0 0 10 10"></svg></div><div class="card"><svg viewBox="0 0 10 10"></svg></div></div>`,
+			want: 2,
+		},
+		{
+			name: "sibling text-only styled divs remain separate cards",
+			body: `<div style="padding:8px">指标一</div><div style="padding:8px">指标二</div>`,
+			want: 2,
+		},
+		{
+			name: "figure image counts once",
+			body: `<figure><div style="font-size:16px">标题</div><img src="data:image/png;base64,AA=="></figure>`,
+			want: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := sectionSlots(tt.body).Cards; got != tt.want {
+				t.Fatalf("Cards = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestCheckWorkspaceDirReportsD12CardCount(t *testing.T) {
+	body := "# 核心结论与下一步\n\n结论：方案已验证，建议进入下一步。\n\n" + strings.Repeat(d12StyleCard+"\n", 6)
+	meta := DocWorkspaceMeta{
+		MinimumCards: 6,
+		Sections: []DocWorkspaceMetaSection{
+			{SectionID: "blk_001", Heading: "结论", Level: 1, InitialSHA256: sha256Hex("待撰写")},
+		},
+	}
+	dir := writeDocCheckWorkspace(t, meta, map[string]string{"blk_001": body})
+	res, err := CheckWorkspaceDir(dir, 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.CardCount != 6 || !res.Checks["cards_meet_minimum"].(bool) {
+		t.Fatalf("D12 card count = %d, checks=%+v", res.CardCount, res.Checks)
+	}
+}
+
 func TestSkeletonSummaryAndCraftMetrics(t *testing.T) {
 	testJournal(t)
 	prov := newTestDocProvider()

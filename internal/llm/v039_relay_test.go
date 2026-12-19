@@ -55,7 +55,7 @@ func TestBuildRelayBudgetNoticeStages(t *testing.T) {
 func TestAppendUserBudgetNoticePreservesToolResultsAndNumbers(t *testing.T) {
 	// Array content with tool_result block.
 	arrBody := []byte(`{"model":"m1","max_tokens":16384,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"u1","name":"Read","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"u1","content":"ok"}]}]}`)
-	out := appendUserBudgetNotice(arrBody, "<budget-notice>FINAL</budget-notice>")
+	out := transformRelayMessagesBody(arrBody, "<budget-notice>FINAL</budget-notice>", nil, nil)
 	var parsed map[string]any
 	if err := json.Unmarshal(out, &parsed); err != nil {
 		t.Fatalf("invalid json after notice injection: %v", err)
@@ -74,14 +74,14 @@ func TestAppendUserBudgetNoticePreservesToolResultsAndNumbers(t *testing.T) {
 
 	// String content.
 	strBody := []byte(`{"model":"m1","messages":[{"role":"user","content":"hello"}]}`)
-	outStr := appendUserBudgetNotice(strBody, "<budget-notice>WRAP</budget-notice>")
+	outStr := transformRelayMessagesBody(strBody, "<budget-notice>WRAP</budget-notice>", nil, nil)
 	if !strings.Contains(string(outStr), "hello\\n\\n<budget-notice>WRAP</budget-notice>") {
 		t.Fatalf("string user content not updated: %s", outStr)
 	}
 
 	// Non-user trailing message left untouched.
 	asstBody := []byte(`{"model":"m1","messages":[{"role":"assistant","content":"hi"}]}`)
-	if got := appendUserBudgetNotice(asstBody, "<budget-notice>X</budget-notice>"); !bytes.Equal(got, asstBody) {
+	if got := transformRelayMessagesBody(asstBody, "<budget-notice>X</budget-notice>", nil, nil); !bytes.Equal(got, asstBody) {
 		t.Fatalf("non-user trailing message must stay unchanged, got %s", got)
 	}
 }

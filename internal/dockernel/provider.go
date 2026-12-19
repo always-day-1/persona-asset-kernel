@@ -36,13 +36,6 @@ type DocMeta struct {
 	URL                  string `json:"url,omitempty"`
 }
 
-type MoveResult struct {
-	DocID        string `json:"doc_id"`
-	TargetFolder string `json:"target_folder"`
-	Moved        bool   `json:"moved"`
-	URL          string `json:"url,omitempty"`
-}
-
 type PatchRequest struct {
 	DocID            string          `json:"doc_id"`
 	SectionID        string          `json:"section_id"`
@@ -69,7 +62,6 @@ type PatchResult struct {
 type DocProvider interface {
 	Outline(ctx context.Context, docID string) ([]OutlineNode, error)
 	Meta(ctx context.Context, docID string) (DocMeta, error)
-	Move(ctx context.Context, docID, targetFolder string) (MoveResult, error)
 	Patch(ctx context.Context, req PatchRequest) (PatchResult, error)
 	ReadSection(ctx context.Context, docID, sectionID string) (string, error)
 }
@@ -89,7 +81,113 @@ func NewCommandDocProvider(cfg config.CommandProviderConfig) *CommandDocProvider
 const (
 	providerOutputLimit = 64 << 20
 	providerStderrLimit = 1 << 20
+	// providerStderrTail caps the in-process diagnostic tail retained on a
+	// ProviderCallError. It is never serialized to L1.
+	providerStderrTail = 2048
 )
+
+// ProviderCallError preserves why one external provider invocation failed
+// (timeout/cancel/exit/protocol) without leaking raw stderr. StderrTail and Err
+// stay in-process (json:"-"): only Kind/ProviderCode/ExitCode and a
+// stderr_sha256 may cross to the L1 envelope.
+type ProviderCallError struct {
+	Action       string
+	Kind         string // deadline_exceeded | cancelled | exit | invalid_json | provider_error
+	ProviderCode string
+	ExitCode     int
+	StderrTail   string `json:"-"`
+	StderrSHA256 string `json:"stderr_sha256,omitempty"`
+	Err          error  `json:"-"`
+}
+
+func (e *ProviderCallError) Error() string {
+	if e == nil {
+		return "DOC_PROVIDER_FAILED"
+	}
+	// Stable head token first so legacy code reducers classify the cause even
+	// before errors.As; no stderr or provider prose is embedded.
+	head := "DOC_PROVIDER_FAILED"
+	switch e.Kind {
+	case "deadline_exceeded":
+		head = CodeCommitTimeout
+	case "cancelled":
+		head = CodeRequestCancelled
+	case "exit":
+		head = "DOC_PROVIDER_EXIT"
+	case "invalid_json":
+		head = "DOC_PROVIDER_INVALID_JSON"
+	}
+	if e.Action != "" {
+		return head + ":" + e.Action
+	}
+	return head
+}
+
+func (e *ProviderCallError) Unwrap() error { return e.Err }
+
+// providerCallError builds the typed failure from the run result. It inspects
+// both the outer ctx and the per-call ctx because a killed child often reports
+// only "signal: killed" and does not satisfy errors.Is(DeadlineExceeded).
+func providerCallError(action string, ctx, callCtx context.Context, runErr error, envCode string, stderrBuf *procenv.LimitedBuffer, jsonErr error) error {
+	kind := "provider_error"
+	cause := runErr
+	switch {
+	case errors.Is(callCtx.Err(), context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded):
+		kind = "deadline_exceeded"
+		if callCtx.Err() != nil {
+			cause = callCtx.Err()
+		} else if ctx.Err() != nil {
+			cause = ctx.Err()
+		}
+	case errors.Is(callCtx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.Canceled):
+		kind = "cancelled"
+		if callCtx.Err() != nil {
+			cause = callCtx.Err()
+		} else if ctx.Err() != nil {
+			cause = ctx.Err()
+		}
+	case jsonErr != nil && runErr == nil:
+		kind = "invalid_json"
+		cause = jsonErr
+	default:
+		var exitErr *exec.ExitError
+		if errors.As(runErr, &exitErr) {
+			kind = "exit"
+		}
+	}
+	e := &ProviderCallError{
+		Action:       action,
+		Kind:         kind,
+		ProviderCode: knownProviderCode(envCode),
+		Err:          cause,
+	}
+	if runErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(runErr, &exitErr) {
+			e.ExitCode = exitErr.ExitCode()
+		}
+	}
+	if stderrBuf != nil {
+		raw := stderrBuf.Bytes()
+		if len(raw) > 0 {
+			e.StderrSHA256 = sha256Hex(string(raw))
+			if len(raw) > providerStderrTail {
+				raw = raw[len(raw)-providerStderrTail:]
+			}
+			e.StderrTail = string(raw)
+		}
+	}
+	return e
+}
+
+// providerCallErrorOf returns the typed ProviderCallError in the chain, or nil.
+func providerCallErrorOf(err error) *ProviderCallError {
+	var pce *ProviderCallError
+	if errors.As(err, &pce) {
+		return pce
+	}
+	return nil
+}
 
 func (p *CommandDocProvider) call(ctx context.Context, action string, params map[string]any, dst any) error {
 	if strings.TrimSpace(p.cfg.Command) == "" {
@@ -116,7 +214,9 @@ func (p *CommandDocProvider) call(ctx context.Context, action string, params map
 	stderr := procenv.LimitedBuffer{Max: providerStderrLimit}
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
+	procenv.ConfigureProcessGroup(cmd)
 	runErr := cmd.Run()
+	procenv.KillProcessGroup(cmd)
 	if stdout.Exceeded() {
 		return fmt.Errorf("doc provider %s: %w", action, procenv.ErrOutputLimit)
 	}
@@ -126,11 +226,11 @@ func (p *CommandDocProvider) call(ctx context.Context, action string, params map
 		Error     string          `json:"error,omitempty"`
 		Data      json.RawMessage `json:"data,omitempty"`
 	}
-	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+	if jsonErr := json.Unmarshal(stdout.Bytes(), &env); jsonErr != nil {
 		if runErr != nil {
-			return fmt.Errorf("doc provider %s failed: %w", action, runErr)
+			return providerCallError(action, ctx, callCtx, runErr, env.ErrorCode, &stderr, jsonErr)
 		}
-		return fmt.Errorf("doc provider %s returned invalid json: %w", action, err)
+		return providerCallError(action, ctx, callCtx, nil, "", &stderr, jsonErr)
 	}
 	if !env.OK {
 		switch env.ErrorCode {
@@ -141,13 +241,15 @@ func (p *CommandDocProvider) call(ctx context.Context, action string, params map
 		case "DOC_SECTION_NOT_FOUND", "DOC_BLOCK_IDENTITY_INVALID":
 			return errIdentity
 		}
-		if env.ErrorCode != "" {
-			return fmt.Errorf("%s: %s", env.ErrorCode, env.Error)
+		if code := knownProviderCode(env.ErrorCode); code != "" {
+			// Keep the stable code for in-process classification but never copy
+			// provider prose into the error chain: L1 only ever sees the code.
+			return fmt.Errorf("%s: doc provider rejected %s", code, action)
 		}
-		return fmt.Errorf("doc provider %s failed: %s", action, env.Error)
+		return errors.New("DOC_PROVIDER_FAILED")
 	}
 	if runErr != nil {
-		return fmt.Errorf("doc provider %s failed: %w", action, runErr)
+		return providerCallError(action, ctx, callCtx, runErr, env.ErrorCode, &stderr, nil)
 	}
 	if dst != nil && len(env.Data) > 0 {
 		if err := json.Unmarshal(env.Data, dst); err != nil {
@@ -192,17 +294,6 @@ func (p *CommandDocProvider) Meta(ctx context.Context, docID string) (DocMeta, e
 	var out DocMeta
 	if err := p.call(ctx, "doc_meta", map[string]any{"doc_id": docID}, &out); err != nil {
 		return DocMeta{}, err
-	}
-	return out, nil
-}
-
-func (p *CommandDocProvider) Move(ctx context.Context, docID, targetFolder string) (MoveResult, error) {
-	var out MoveResult
-	if err := p.call(ctx, "doc_move", map[string]any{
-		"doc_id":        docID,
-		"target_folder": targetFolder,
-	}, &out); err != nil {
-		return MoveResult{}, err
 	}
 	return out, nil
 }
@@ -339,6 +430,7 @@ func (k *Kernel) snapshotAll(ctx context.Context, docID, revision string) (map[s
 }
 
 func (k *Kernel) snapshot(ctx context.Context, docID, sectionID, revision string) (sectionSnapshot, error) {
+	k.addProviderRead(1)
 	if provider, ok := k.provider.(interface {
 		snapshot(context.Context, string, string, string) (sectionSnapshot, error)
 	}); ok {

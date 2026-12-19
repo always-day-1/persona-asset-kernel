@@ -10,9 +10,12 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"syscall"
+	"time"
 
+	"github.com/always-day-1/persona-asset-kernel/internal/auditlog"
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
 	"github.com/always-day-1/persona-asset-kernel/internal/dockernel"
 	"github.com/always-day-1/persona-asset-kernel/internal/llm"
@@ -29,8 +32,18 @@ func main() {
 	}
 
 	switch os.Args[1] {
-	case "version":
+	case "version", "--version":
 		fmt.Printf("%s %s\n", mcp.ServerName, mcp.ServerVersion)
+	case "doctor":
+		if err := runDoctor(os.Args[2:], os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(doctorExitCode(err))
+		}
+	case "stats":
+		if err := runStats(os.Args[2:], os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
 	case "validate-config":
 		if err := runValidateConfig(os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -89,9 +102,11 @@ Usage:
   persona-asset-kernel mcp-serve [--config <path>] --dual-socket         # $RUNTIME_DIR/l1.sock + l2.sock
   persona-asset-kernel mcp-bridge [--socket <path> | --socket-env <ENV>] [--policy <token>]
   persona-asset-kernel harvest-scope --worktree <dir> [--base-commit <sha>] [--allowed <p1,p2>] [--dep-dirs <d1,d2>]
-  persona-asset-kernel doc-check --dir <doc-workspace-dir> [--min-cards <n>]
+  persona-asset-kernel doc-check --dir <doc-workspace-dir> [--min-cards <n>] [--enforce-craft]
+  persona-asset-kernel doctor [--config <path>] [--json]
+  persona-asset-kernel stats --log <events.jsonl> [--since 24h] [--json]
   persona-asset-kernel validate-config [--config <path>]
-  persona-asset-kernel version
+  persona-asset-kernel version | --version
 
 L1 MCP surface (exact 2 tools, bound to transport, never request arguments):
   list_assets       List registered asset_ref handles, safe aliases, allowed modes, and masked doc outline
@@ -105,6 +120,7 @@ Environment:
   ASSET_KERNEL_L1_POLICY          Optional salted-digest preflight policy read by mcp-bridge
   ASSET_KERNEL_LLM_TRACE_FILE     Optional JSONL audit trace of inner-model calls
   ASSET_KERNEL_AUDIT_WITNESS_DIR  Private directory for replayable input witnesses
+  ASSET_KERNEL_SECURITY_LOG       Optional 0600 JSONL security/operations event log
 `)
 }
 
@@ -113,25 +129,36 @@ func runValidateConfig(args []string) error {
 	cfgPath := fs.String("config", "", "path to config yaml/json")
 	_ = fs.Parse(args)
 
-	cfg, resolved, err := config.Load(*cfgPath)
+	cfg, resolved, warnings, err := config.LoadDetailed(*cfgPath)
 	if err != nil {
 		return err
 	}
+	for _, warning := range warnings {
+		fmt.Fprintf(os.Stderr, "persona-asset-kernel: warning: %s\n", warning)
+	}
+	// Read-only git root precheck for every repo_ref (writable and read-only
+	// handles). Errors are sanitized: they name the handle and a stable code
+	// but never the host absolute path.
+	if err := cfg.Domains.ValidateRepoRefGitRoots(); err != nil {
+		return err
+	}
 	summary := map[string]any{
-		"ok":                       true,
-		"config_path":              resolved,
-		"server_version":           mcp.ServerVersion,
-		"l1_tools":                 mcp.SidecarL1Tools,
-		"controlled_hosts":         len(cfg.Domains.ControlledHosts),
-		"controlled_paths":         len(cfg.Domains.ControlledPaths),
-		"repo_refs":                len(cfg.Domains.RepoRefs),
-		"doc_refs":                 len(cfg.Domains.DocRefs),
-		"inner_llm_pools":          len(cfg.InnerLLM.Pools),
-		"require_audit":            cfg.InnerLLM.RequireAudit,
-		"doc_provider_set":         cfg.Providers.Doc.Command != "",
+		"ok":                          true,
+		"config_path":                 resolved,
+		"server_version":              mcp.ServerVersion,
+		"l1_tools":                    mcp.SidecarL1Tools,
+		"controlled_hosts":            len(cfg.Domains.ControlledHosts),
+		"controlled_paths":            len(cfg.Domains.ControlledPaths),
+		"repo_refs":                   len(cfg.Domains.RepoRefs),
+		"repo_ref_git_root_check":     "ok",
+		"doc_refs":                    len(cfg.Domains.DocRefs),
+		"inner_llm_pools":             len(cfg.InnerLLM.Pools),
+		"require_audit":               cfg.InnerLLM.RequireAudit,
+		"doc_provider_set":            cfg.Providers.Doc.Command != "",
 		"sidecar_max_worker_calls":    cfg.Sidecar.MaxWorkerCalls,
 		"sidecar_rewrite_tokens":      cfg.Sidecar.RewriteMaxTokens,
 		"sidecar_strict_legacy_slash": cfg.Sidecar.StrictLegacySlash,
+		"deprecation_warnings":        warnings,
 	}
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
@@ -190,6 +217,19 @@ func resolveBindings(f serveFlags, lookupEnv func(string) string) ([]socketBindi
 	return out, nil
 }
 
+// defaultMCPServeMemoryLimit is a Go heap soft limit for the resident MCP
+// process. It does not cap RSS or force a hard allocation failure; it only
+// makes the runtime GC more aggressively near the target. An operator-set
+// GOMEMLIMIT (including "off") always wins.
+const defaultMCPServeMemoryLimit int64 = 600 << 20
+
+func applyMCPServeMemoryLimit(lookupEnv func(string) (string, bool), setLimit func(int64) int64) {
+	if _, explicitlySet := lookupEnv("GOMEMLIMIT"); explicitlySet {
+		return
+	}
+	setLimit(defaultMCPServeMemoryLimit)
+}
+
 // applyDefaultServeTempRoot defaults cfg.Sidecar.TempRoot inside the private
 // 0700 socket directory (normalized to an absolute path so relative
 // --runtime-dir flags work reliably) when neither sidecar.temp_root nor
@@ -210,6 +250,7 @@ func applyDefaultServeTempRoot(bindings []socketBinding, cfg *config.Config, loo
 }
 
 func runMCPServe(args []string) error {
+	applyMCPServeMemoryLimit(os.LookupEnv, debug.SetMemoryLimit)
 	fs := flag.NewFlagSet("mcp-serve", flag.ExitOnError)
 	cfgPath := fs.String("config", "", "path to config yaml/json")
 	var f serveFlags
@@ -230,9 +271,12 @@ func runMCPServe(args []string) error {
 		return err
 	}
 
-	cfg, _, err := config.Load(*cfgPath)
+	cfg, _, warnings, err := config.LoadDetailed(*cfgPath)
 	if err != nil {
 		return err
+	}
+	for _, warning := range warnings {
+		fmt.Fprintf(os.Stderr, "persona-asset-kernel: warning: %s\n", warning)
 	}
 	if cfg.InnerLLM.RequireAudit {
 		if err := llm.CheckAudit(); err != nil {
@@ -243,15 +287,48 @@ func runMCPServe(args []string) error {
 		return err
 	}
 
+	securityPath := strings.TrimSpace(cfg.Audit.SecurityLog)
+	if securityPath == "" {
+		securityPath = strings.TrimSpace(os.Getenv("ASSET_KERNEL_SECURITY_LOG"))
+	}
+	securityLog, err := auditlog.New(securityPath)
+	if err != nil {
+		return fmt.Errorf("initialize security log %s: %w", securityPath, err)
+	}
+
 	llmRouter := llm.NewRouter(cfg.InnerLLM)
 	docProvider := dockernel.NewCommandDocProvider(cfg.Providers.Doc)
 	docK := dockernel.New(cfg, docProvider, llmRouter)
 	repoK := repokernel.New(cfg, llmRouter)
 	worker := sidecar.NewWorker(cfg, docK, repoK, llmRouter, nil)
+	worker.Security = securityLog
 	srv := mcp.NewServer(cfg, docK, repoK, worker)
+	srv.SetSecurityLogger(securityLog)
+
+	// F3 boundary statement: the worker-call guardrail is an in-process,
+	// per-bridge-instance counter. It survives reconnects of one instance but
+	// is intentionally not persisted and resets when this daemon restarts.
+	fmt.Fprintf(os.Stderr, "persona-asset-kernel: worker_budget scope=%s (per bridge instance; reset on daemon restart)\n", mcp.BudgetScopeDaemonProcess)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	// Reclaim isolated code copies left behind by crashed/aborted sessions:
+	// one startup sweep plus a periodic janitor, both TTL- and flock-gated.
+	// Copies live in the private L2 temp root; os.TempDir() still holds copies
+	// made before the temp root existed.
+	sweepRoots := []string{os.TempDir()}
+	if l2Root, rootErr := config.EnsureL2TempRoot(cfg.Sidecar.TempRoot, cfg.Domains.ControlledPaths); rootErr == nil && l2Root != filepath.Clean(os.TempDir()) {
+		sweepRoots = append(sweepRoots, l2Root)
+	}
+	for _, root := range sweepRoots {
+		if sweep, sweepErr := repokernel.SweepStaleCodeCopies(root, repokernel.DefaultCodeCopyTTL, time.Now()); sweepErr == nil {
+			if n := len(sweep.RemovedDirs) + len(sweep.RemovedLocks); n > 0 {
+				fmt.Fprintf(os.Stderr, "persona-asset-kernel: reclaimed %d expired stale code-copy entr(y/ies)\n", n)
+			}
+		}
+	}
+	go repokernel.RunCodeCopyJanitor(ctx, repokernel.DefaultCodeCopyTTL, repokernel.DefaultCodeCopySweepInterval, sweepRoots...)
 
 	if len(bindings) == 0 {
 		return srv.ServeStdio(ctx, stdioTier, os.Stdin, os.Stdout)
@@ -412,10 +489,11 @@ func runDocCheck(args []string, out io.Writer) error {
 	fs.SetOutput(io.Discard)
 	dir := fs.String("dir", ".", "isolated doc workspace directory containing _doc_meta.json and sections/")
 	minCards := fs.Int("min-cards", 0, "optional override for minimum required visual cards")
+	enforceCraft := fs.Bool("enforce-craft", false, "treat doc-craft style findings as hard failures (default: advisory warnings only)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	res, err := dockernel.CheckWorkspaceDir(*dir, *minCards)
+	res, err := dockernel.CheckWorkspaceDir(*dir, *minCards, *enforceCraft)
 	if err != nil {
 		return err
 	}

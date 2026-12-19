@@ -5,11 +5,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"os"
-	"path/filepath"
 	"strings"
-	"syscall"
+
+	"github.com/always-day-1/persona-asset-kernel/internal/privatefile"
 )
 
 const TraceFileEnv = "ASSET_KERNEL_LLM_TRACE_FILE"
@@ -28,15 +27,6 @@ func newAuditID() (string, error) {
 	return hex.EncodeToString(id[:]), nil
 }
 
-func AuditFailureCode(err error) string {
-	for _, failure := range []error{ErrTraceRequired, ErrWitnessRequired, ErrTraceWrite} {
-		if errors.Is(err, failure) {
-			return failure.Error()
-		}
-	}
-	return ""
-}
-
 func CheckAudit() error {
 	path := strings.TrimSpace(os.Getenv(TraceFileEnv))
 	if path == "" {
@@ -51,79 +41,20 @@ func CheckAudit() error {
 	return appendTrace(path, nil)
 }
 
-func openPrivate(path string, flags int) (*os.File, error) {
-	file, err := os.OpenFile(path, flags|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	info, err := file.Stat()
-	if err != nil {
-		_ = file.Close()
-		return nil, err
-	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || int(stat.Uid) != os.Geteuid() || (flags != os.O_RDONLY && stat.Nlink != 1) || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
-		_ = file.Close()
-		return nil, errors.New("audit files must be private regular files with mode 0600")
-	}
-	return file, nil
-}
+// The 0600/O_NOFOLLOW/flock primitives live in internal/privatefile so the
+// security event JSONL uses the exact same hardening. These small wrappers keep
+// the trace/witness call sites in this package unchanged.
 
 func readPrivate(path string) ([]byte, error) {
-	file, err := openPrivate(path, os.O_RDONLY)
-	if err != nil {
-		return nil, err
-	}
-	data, err := io.ReadAll(file)
-	return data, errors.Join(err, file.Close())
+	return privatefile.Read(path)
 }
 
 func syncDirectory(dir string) error {
-	handle, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	return errors.Join(handle.Sync(), handle.Close())
-}
-
-func lockTrace(path string) (*os.File, error) {
-	lock, err := openPrivate(path+".lock", os.O_CREATE|os.O_RDWR)
-	if err != nil {
-		return nil, err
-	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
-		_ = lock.Close()
-		return nil, err
-	}
-	return lock, nil
+	return privatefile.SyncDir(dir)
 }
 
 func appendTrace(path string, line []byte) error {
-	lock, err := lockTrace(path)
-	if err != nil {
-		return fmt.Errorf("%w: %w", ErrTraceWrite, err)
-	}
-	defer lock.Close()
-	return appendTraceLocked(path, line)
-}
-
-// appendTraceLocked appends one complete line; the caller holds the trace lock.
-func appendTraceLocked(path string, line []byte) error {
-	file, err := openPrivate(path, os.O_CREATE|os.O_RDWR|os.O_APPEND)
-	if err != nil {
-		return fmt.Errorf("%w: %w", ErrTraceWrite, err)
-	}
-	info, err := file.Stat()
-	if err == nil && info.Size() > 0 {
-		var tail [1]byte
-		if _, err = file.ReadAt(tail[:], info.Size()-1); err == nil && tail[0] != '\n' {
-			err = errors.New("incomplete trace line")
-		}
-	}
-	if err == nil && len(line) != 0 {
-		_, err = file.Write(line)
-	}
-	if err = errors.Join(err, file.Sync(), file.Close(), syncDirectory(filepath.Dir(path))); err != nil {
+	if err := privatefile.Append(path, line); err != nil {
 		return fmt.Errorf("%w: %w", ErrTraceWrite, err)
 	}
 	return nil

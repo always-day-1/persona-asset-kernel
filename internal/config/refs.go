@@ -1,13 +1,17 @@
 package config
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"time"
+	"unicode/utf8"
 )
 
 // Logical handles are the only asset identifiers the L1 transport accepts or
@@ -15,7 +19,6 @@ import (
 // structural path below it; a doc_ref names one controlled document.
 var (
 	refName = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,47}$`)
-	refPath = regexp.MustCompile(`^\.?[A-Za-z0-9_][A-Za-z0-9_.@+-]*(?:/\.?[A-Za-z0-9_][A-Za-z0-9_.@+-]*)*$`)
 	host    = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,62}\.)+[a-z]{2,63}$`)
 )
 
@@ -71,7 +74,7 @@ func (d *DomainsConfig) validateRefs() error {
 		}
 		seen[id] = true
 	}
-	return nil
+	return d.validateAssetHints()
 }
 
 func (d DomainsConfig) Writable(ref string) bool {
@@ -128,29 +131,51 @@ func (d DomainsConfig) IsReadOnlyTarget(ref string, targetPaths ...string) bool 
 	return false
 }
 
-// RepoPath resolves "<ref>" or "<ref>/<relative/path>" to an absolute path.
-func (d DomainsConfig) RepoPath(ref string) (string, bool) {
-	name, rel, nested := strings.Cut(ref, "/")
-	rel = strings.TrimSuffix(rel, "/")
-	root, ok := d.RepoRefs[name]
-	if !ok || !refName.MatchString(name) || nested && !refPath.MatchString(rel) {
-		return "", false
-	}
-	if !nested {
-		return root, true
-	}
-	for _, part := range strings.Split(rel, "/") {
-		if strings.EqualFold(part, ".git") {
-			return "", false
+// validateAssetHints bounds operator-authored selection hints and binds them
+// to a registered ref. Hints are free text but must stay short and single-line;
+// the outbound redaction gate re-checks them before they reach L1.
+func (d *DomainsConfig) validateAssetHints() error {
+	for ref, hint := range d.AssetHints {
+		if d.RepoRefs[ref] == "" && d.DocRefs[ref] == "" {
+			return fmt.Errorf("domains.asset_hints.%s must reference a registered repo_ref or doc_ref", ref)
 		}
+		desc := strings.TrimSpace(hint.Description)
+		if desc == "" {
+			// An empty description is harmless; keep the trimmed value.
+			hint.Description = ""
+		} else {
+			if strings.ContainsAny(desc, "\x00\r\n") {
+				return fmt.Errorf("domains.asset_hints.%s.description must be a single line", ref)
+			}
+			if utf8.RuneCountInString(desc) > MaxAssetHintDescriptionRunes {
+				return fmt.Errorf("domains.asset_hints.%s.description exceeds %d runes", ref, MaxAssetHintDescriptionRunes)
+			}
+			hint.Description = desc
+		}
+		keywords := make([]string, 0, len(hint.Keywords))
+		seenKW := map[string]bool{}
+		for _, raw := range hint.Keywords {
+			kw := strings.TrimSpace(raw)
+			if kw == "" {
+				continue
+			}
+			if strings.ContainsAny(kw, "\x00\r\n\t /\\:@") || utf8.RuneCountInString(kw) > MaxAssetHintKeywordRunes {
+				return fmt.Errorf("domains.asset_hints.%s.keywords entries must be short single tokens without paths or separators", ref)
+			}
+			key := strings.ToLower(kw)
+			if seenKW[key] {
+				continue
+			}
+			seenKW[key] = true
+			keywords = append(keywords, kw)
+		}
+		if len(keywords) > MaxAssetHintKeywords {
+			return fmt.Errorf("domains.asset_hints.%s.keywords exceeds %d entries", ref, MaxAssetHintKeywords)
+		}
+		hint.Keywords = keywords
+		d.AssetHints[ref] = hint
 	}
-	return filepath.Join(root, filepath.FromSlash(rel)), true
-}
-
-// DocID resolves a doc_ref to its controlled document ID.
-func (d DomainsConfig) DocID(ref string) (string, bool) {
-	id, ok := d.DocRefs[ref]
-	return id, ok && refName.MatchString(ref)
+	return nil
 }
 
 // Secrets lists configured raw identifiers that must never cross to L1:
@@ -316,4 +341,198 @@ func pathsOverlapCheck(a, b string) (bool, error) {
 func pathsOverlap(a, b string) bool {
 	overlap, err := pathsOverlapCheck(a, b)
 	return err != nil || overlap
+}
+
+// Git root precheck error codes. They are stable machine-readable tokens and
+// deliberately carry no host paths: validation output must never reveal the
+// operator's real absolute directory layout to L1 or logs that leave the host.
+const (
+	RepoRefNotDirectory = "REPO_REF_NOT_DIRECTORY"
+	RepoRefNotGitRepo   = "REPO_REF_NOT_GIT_REPO"
+	RepoRefContainerDir = "REPO_REF_CONTAINER_DIR"
+	RepoRefGitRootCheck = "REPO_REF_GIT_ROOT_CHECK_FAILED"
+)
+
+// RepoRefGitRootIssue is one invalid repo_ref git-root handle. It carries only
+// the logical handle and a stable code — never the host absolute path.
+type RepoRefGitRootIssue struct {
+	Handle string `json:"handle"`
+	Code   string `json:"code"`
+}
+
+// Error renders the same sanitized, handle/code-only sentence used by
+// validate-config and doctor.
+func (i RepoRefGitRootIssue) Error() string {
+	switch i.Code {
+	case RepoRefNotDirectory:
+		return fmt.Sprintf("domains.repo_refs.%s invalid (%s): configured path is not an accessible directory", i.Handle, i.Code)
+	case RepoRefNotGitRepo:
+		return fmt.Sprintf("domains.repo_refs.%s invalid (%s): configured path is not backed by a git repository", i.Handle, i.Code)
+	case RepoRefContainerDir:
+		return fmt.Sprintf("domains.repo_refs.%s invalid (%s): handle points at a nested/container directory whose git root is an ancestor; point the ref at the specific git worktree root", i.Handle, i.Code)
+	default:
+		return fmt.Sprintf("domains.repo_refs.%s invalid (%s): configured directory does not match its git worktree root", i.Handle, RepoRefGitRootCheck)
+	}
+}
+
+// RepoRefGitRootError wraps one issue as an error so errors.Is/As and
+// errors.Join keep the typed handle/code available.
+type RepoRefGitRootError struct {
+	Issue RepoRefGitRootIssue
+}
+
+func (e *RepoRefGitRootError) Error() string { return e.Issue.Error() }
+
+// RepoRefGitRootIssues checks EVERY registered repo_ref and returns all
+// invalid handles (sorted by handle). Callers that need per-handle diagnostics
+// (doctor) use this instead of the first-error Validate helper.
+func (d DomainsConfig) RepoRefGitRootIssues() []RepoRefGitRootIssue {
+	var issues []RepoRefGitRootIssue
+	for _, err := range d.repoRefGitRootErrors() {
+		issues = append(issues, err.Issue)
+	}
+	return issues
+}
+
+func (d DomainsConfig) repoRefGitRootErrors() []*RepoRefGitRootError {
+	names := make([]string, 0, len(d.RepoRefs))
+	for name := range d.RepoRefs {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	var errs []*RepoRefGitRootError
+	for _, name := range names {
+		raw := strings.TrimSpace(d.RepoRefs[name])
+		clean := filepath.Clean(expandHome(raw))
+		if issue := validateOneRepoRefGitRoot(name, clean); issue != nil {
+			errs = append(errs, &RepoRefGitRootError{Issue: *issue})
+		}
+	}
+	return errs
+}
+
+// ValidateRepoRefGitRoots performs a READ-ONLY git root check for every
+// registered repo_ref (the map covers both writable handles and handles listed
+// in read_only_refs, since every read-only repo handle must name a repo_ref).
+//
+// A repo_ref must itself be the git top-level (a real repository or linked
+// worktree root). A handle pointing at a container directory whose git top
+// level is an ancestor (for example a parent folder holding many task
+// worktrees) is rejected, because the kernel would authorize and publish into
+// the wrong tree. Error text names only the logical handle and a stable code;
+// it never includes the host absolute path. All invalid handles are joined so
+// validate-config reports every startup blocker in one pass.
+func (d DomainsConfig) ValidateRepoRefGitRoots() error {
+	errs := make([]error, 0)
+	for _, e := range d.repoRefGitRootErrors() {
+		errs = append(errs, e)
+	}
+	return errors.Join(errs...)
+}
+
+func validateOneRepoRefGitRoot(name, dir string) *RepoRefGitRootIssue {
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() {
+		return &RepoRefGitRootIssue{Handle: name, Code: RepoRefNotDirectory}
+	}
+	top, err := gitShowToplevel(dir)
+	if err != nil {
+		return &RepoRefGitRootIssue{Handle: name, Code: RepoRefNotGitRepo}
+	}
+	if sameConfigPath(dir, top) {
+		return nil
+	}
+	// The git top level is an ancestor of the configured directory: the handle
+	// points inside a larger tree (a container of worktrees), not at a root.
+	if hasPathPrefix(dir, top) {
+		return &RepoRefGitRootIssue{Handle: name, Code: RepoRefContainerDir}
+	}
+	return &RepoRefGitRootIssue{Handle: name, Code: RepoRefGitRootCheck}
+}
+
+// gitShowToplevel runs a read-only `git rev-parse --show-toplevel`. It never
+// surfaces git's stderr (which may embed absolute paths) in the returned error.
+func gitShowToplevel(dir string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		return "", err
+	}
+	cmd := exec.CommandContext(ctx, gitBin, "-C", dir, "-c", "core.fsmonitor=false", "rev-parse", "--show-toplevel")
+	cmd.Env = []string{
+		"PATH=" + filepath.Dir(gitBin) + ":/usr/bin:/bin",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_OPTIONAL_LOCKS=0",
+		"GIT_TERMINAL_PROMPT=0",
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func sameConfigPath(a, b string) bool {
+	if filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	ra, errA := filepath.EvalSymlinks(a)
+	rb, errB := filepath.EvalSymlinks(b)
+	return errA == nil && errB == nil && filepath.Clean(ra) == filepath.Clean(rb)
+}
+
+func hasPathPrefix(target, prefix string) bool {
+	t := filepath.Clean(target)
+	p := filepath.Clean(prefix)
+	return t == p || strings.HasPrefix(t, p+string(filepath.Separator))
+}
+
+// RefOverlap describes two registered repo handles whose roots overlap.
+type RefOverlap struct {
+	FirstHandle  string `json:"first_handle"`
+	SecondHandle string `json:"second_handle"`
+	FirstPath    string `json:"first_path"`
+	SecondPath   string `json:"second_path"`
+	// Kind is "writable_readonly" (must fix), "writable_writable" or
+	// "readonly_readonly" (nested handles are usually harmless).
+	Kind string `json:"kind"`
+}
+
+// RefOverlaps returns every overlapping pair of registered repo_refs. It is
+// used by the read-only doctor command so the operator sees both logical
+// handles and the two roots even when strict validation rejects the config.
+func (d DomainsConfig) RefOverlaps() []RefOverlap {
+	names := make([]string, 0, len(d.RepoRefs))
+	for name := range d.RepoRefs {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	readOnly := func(name string) bool { return slices.Contains(d.ReadOnlyRefs, name) }
+	var out []RefOverlap
+	for i := 0; i < len(names); i++ {
+		for j := i + 1; j < len(names); j++ {
+			a, b := names[i], names[j]
+			pa, pb := d.RepoRefs[a], d.RepoRefs[b]
+			if !pathsOverlap(pa, pb) {
+				continue
+			}
+			kind := "writable_writable"
+			switch {
+			case !readOnly(a) && readOnly(b):
+				kind = "writable_readonly"
+			case readOnly(a) && !readOnly(b):
+				kind = "writable_readonly"
+				a, b = b, a
+				pa, pb = pb, pa
+			case readOnly(a) && readOnly(b):
+				kind = "readonly_readonly"
+			}
+			out = append(out, RefOverlap{
+				FirstHandle: a, SecondHandle: b, FirstPath: pa, SecondPath: pb, Kind: kind,
+			})
+		}
+	}
+	return out
 }

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
 )
@@ -63,11 +64,23 @@ func (k *Kernel) MaterializeIsolatedCopy(ctx context.Context, targetPath string)
 		tempRoot = k.cfg.Sidecar.TempRoot
 		ctrlPaths = k.cfg.Domains.ControlledPaths
 	}
-	copyDir, err := config.MkdirTempL2(tempRoot, ctrlPaths, "asset-kernel-code-copy-")
+	copyDir, err := config.MkdirTempL2(tempRoot, ctrlPaths, CodeCopyPrefix)
 	if err != nil {
 		return nil, "", nil, err
 	}
-	cleanup := func() { _ = forceRemoveAll(copyDir) }
+	lockFile, lockErr := acquireCopyLock(copyDir)
+	cleanup := func() {
+		if lockFile != nil {
+			_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+			_ = lockFile.Close()
+		}
+		_ = forceRemoveAll(copyDir)
+		_ = os.Remove(copyDir + ".lock")
+	}
+	if lockErr != nil {
+		cleanup()
+		return nil, "", nil, lockErr
+	}
 	if err := snap.materialize(copyDir); err != nil {
 		cleanup()
 		return nil, "", nil, err
@@ -75,9 +88,123 @@ func (k *Kernel) MaterializeIsolatedCopy(ctx context.Context, targetPath string)
 	return snap, copyDir, cleanup, nil
 }
 
-// HarvestWorktreeFromCopy runs harvestAgentWithDeps on editedCopy against base,
-// enforces allowedPaths and strips dependency/cache byproducts, and atomically
-// publishes ONLY the in-scope delta to the target worktree root.
+// CopyHarvestPlan is the gate-safe result of harvesting an isolated copy:
+// the scoped delta, its content-free receipt, and everything needed to
+// publish it atomically after an outbound gate has passed. Constructing a
+// plan never mutates the target worktree.
+type CopyHarvestPlan struct {
+	kernel      *Kernel
+	base        *wtSnapshot
+	view        repoSnapshotView
+	changes     []fileChange
+	result      HarvestScopeResult
+	allowedNorm []string
+	// assetRef/targetPath let PublishCopyPlan revalidate read-only policy and
+	// target identity under the publish lock.
+	assetRef   string
+	targetPath string
+}
+
+// Result returns the content-free harvest receipt (modified paths, counts,
+// diffstat, stripped artifacts).
+func (p *CopyHarvestPlan) Result() HarvestScopeResult {
+	if p == nil {
+		return HarvestScopeResult{}
+	}
+	return p.result
+}
+
+// PlanCopyHarvest runs harvestAgentWithDeps on editedCopy against base,
+// enforces allowedPaths and strips dependency/cache byproducts, and computes
+// the path-scoped delta WITHOUT touching base.root. The returned plan can be
+// published later via PublishCopyPlan, typically only after the outbound gate
+// passes.
+func (k *Kernel) PlanCopyHarvest(
+	ctx context.Context,
+	base *wtSnapshot,
+	editedCopy string,
+	allowedPaths []string,
+	depDirs []string,
+) (*CopyHarvestPlan, error) {
+	return k.PlanCopyHarvestForTarget(ctx, base, editedCopy, allowedPaths, depDirs, "", "")
+}
+
+// PlanCopyHarvestForTarget is PlanCopyHarvest bound to the registered asset
+// handle and target path, which PublishCopyPlan revalidates before writing.
+func (k *Kernel) PlanCopyHarvestForTarget(
+	ctx context.Context,
+	base *wtSnapshot,
+	editedCopy string,
+	allowedPaths []string,
+	depDirs []string,
+	assetRef string,
+	targetPath string,
+) (*CopyHarvestPlan, error) {
+	if base == nil {
+		return nil, errors.New("INVALID_BASE_SNAPSHOT")
+	}
+	allowedNorm, err := normalizeAllowedPaths(allowedPaths)
+	if err != nil {
+		return nil, err
+	}
+	turn, err := k.harvestAgentWithDeps(editedCopy, base, allowedNorm, depDirs)
+	if err != nil {
+		return nil, err
+	}
+	view := repoSnapshotView{before: base, after: turn.next}
+	changes := view.changes()
+	modified := make([]string, 0, len(changes))
+	for _, ch := range changes {
+		modified = append(modified, ch.Path)
+	}
+	sort.Strings(modified)
+	sort.Strings(turn.strippedArtifacts)
+	return &CopyHarvestPlan{
+		kernel:      k,
+		base:        base,
+		view:        view,
+		changes:     changes,
+		allowedNorm: allowedNorm,
+		assetRef:    assetRef,
+		targetPath:  targetPath,
+		result: HarvestScopeResult{
+			ModifiedFiles:     modified,
+			RevertedCount:     turn.reverted,
+			StrippedCount:     turn.strippedByproducts,
+			AllowedPaths:      allowedNorm,
+			StrippedArtifacts: turn.strippedArtifacts,
+			DiffStat:          diffStatOf(changes),
+		},
+	}, nil
+}
+
+// PublishCopyPlan performs the path-level CAS publish of a previously planned
+// delta. It serializes on the worktree root in-process and via flock, rejects
+// HEAD/branch drift and same-file conflicts, and rolls back on failure. A
+// rollback that cannot restore the tree returns REPO_STATE_UNCERTAIN.
+func (p *CopyHarvestPlan) PublishCopyPlan(ctx context.Context) error {
+	if p == nil || p.kernel == nil || p.base == nil {
+		return errors.New("INVALID_HARVEST_PLAN")
+	}
+	unlock, err := p.kernel.acquirePublishLock(p.base.root)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	seal := func() error {
+		return p.kernel.revalidatePublishTargetLocked(ctx, p.base, p.assetRef, p.targetPath)
+	}
+	if err := seal(); err != nil {
+		return err
+	}
+	if len(p.changes) == 0 {
+		return nil
+	}
+	return p.view.publish(ctx, p.changes, seal)
+}
+
+// HarvestWorktreeFromCopy plans and publishes the in-scope delta of
+// editedCopy to base.root in one call.
 func (k *Kernel) HarvestWorktreeFromCopy(
 	ctx context.Context,
 	base *wtSnapshot,
@@ -88,10 +215,8 @@ func (k *Kernel) HarvestWorktreeFromCopy(
 	return k.HarvestCopyResult(ctx, base, editedCopy, allowedPaths, depDirs, true)
 }
 
-// HarvestCopyResult runs harvestAgentWithDeps on editedCopy against base,
-// enforces allowedPaths and strips dependency/cache byproducts. When publish is
-// true, ONLY the in-scope delta is atomically published to base.root; when
-// publish is false, base.root stays untouched (zero-mutation isolated mode).
+// HarvestCopyResult plans the in-scope delta and, when publish is true,
+// publishes it; publish=false leaves base.root untouched.
 func (k *Kernel) HarvestCopyResult(
 	ctx context.Context,
 	base *wtSnapshot,
@@ -103,10 +228,9 @@ func (k *Kernel) HarvestCopyResult(
 	return k.HarvestCopyResultForTarget(ctx, base, editedCopy, allowedPaths, depDirs, publish, "", "")
 }
 
-// HarvestCopyResultForTarget runs harvestAgentWithDeps on editedCopy against
-// base and, when publish is true, acquires the worktree lock and revalidates
-// read-only policy and target/snapshot directory identity immediately before
-// (and as the seal guard of) publication.
+// HarvestCopyResultForTarget is HarvestCopyResult with the publish target
+// revalidated (read-only policy and os.SameFile identity) under the publish
+// lock immediately before, and as the seal guard of, publication.
 func (k *Kernel) HarvestCopyResultForTarget(
 	ctx context.Context,
 	base *wtSnapshot,
@@ -117,51 +241,20 @@ func (k *Kernel) HarvestCopyResultForTarget(
 	assetRef string,
 	targetPath string,
 ) (HarvestScopeResult, error) {
-	if base == nil {
-		return HarvestScopeResult{}, errors.New("INVALID_BASE_SNAPSHOT")
-	}
-	allowedNorm, err := normalizeAllowedPaths(allowedPaths)
+	plan, err := k.PlanCopyHarvestForTarget(ctx, base, editedCopy, allowedPaths, depDirs, assetRef, targetPath)
 	if err != nil {
 		return HarvestScopeResult{}, err
 	}
-	turn, err := k.harvestAgentWithDeps(editedCopy, base, allowedNorm, depDirs)
-	if err != nil {
-		return HarvestScopeResult{}, err
-	}
-	view := repoSnapshotView{before: base, after: turn.next}
-	changes := view.changes()
 	if publish {
-		unlock := k.lockWorktree(base.root)
-		defer unlock()
-		if err := k.revalidatePublishTargetLocked(ctx, base, assetRef, targetPath); err != nil {
+		if err := plan.PublishCopyPlan(ctx); err != nil {
 			return HarvestScopeResult{}, err
 		}
-		if len(changes) > 0 {
-			seal := func() error {
-				return k.revalidatePublishTargetLocked(ctx, base, assetRef, targetPath)
-			}
-			if err := view.publish(ctx, changes, seal); err != nil {
-				return HarvestScopeResult{}, err
-			}
-		}
 	}
-	modified := make([]string, 0, len(changes))
-	for _, ch := range changes {
-		modified = append(modified, ch.Path)
-	}
-	sort.Strings(modified)
-	sort.Strings(turn.strippedArtifacts)
-	return HarvestScopeResult{
-		ModifiedFiles:     modified,
-		RevertedCount:     turn.reverted,
-		StrippedCount:     turn.strippedByproducts,
-		AllowedPaths:      allowedNorm,
-		StrippedArtifacts: turn.strippedArtifacts,
-		DiffStat:          diffStatOf(changes),
-	}, nil
+	return plan.Result(), nil
 }
 
-// revalidatePublishTargetLocked must be called while holding lockWorktree(base.root).
+// revalidatePublishTargetLocked must be called while holding lockWorktree(base.root)
+// (PublishCopyPlan holds it through acquirePublishLock).
 // It verifies that base.root still has the same directory identity as when
 // snapshotted, remains authorized and non-read-only, and (when targetPath is
 // provided) that targetPath still resolves to the exact same authorized git
@@ -219,7 +312,26 @@ func (k *Kernel) HarvestWorktreeInPlace(
 	allowedPaths []string,
 	depDirsOverride []string,
 ) (HarvestScopeResult, error) {
-	return k.HarvestWorktreeInPlaceForTarget(ctx, worktree, baseCommit, allowedPaths, depDirsOverride, "", "", nil)
+	// Explicit operator/CLI harvest keeps the historical authoritative
+	// restore semantics; worker callers use HarvestWorktreeInPlaceGuarded.
+	return k.harvestWorktreeInPlace(ctx, worktree, baseCommit, allowedPaths, depDirsOverride, nil, "", "", nil)
+}
+
+// HarvestWorktreeInPlaceGuarded behaves like HarvestWorktreeInPlace but refuses
+// to overwrite or delete changes that already existed in the tree at baseline
+// capture time (the caller snapshots before the executor runs). This protects
+// pre-existing user dirty work from blind HEAD checkout/reset or untracked
+// removal. The whole harvest fails closed with REPO_PREEXISTING_DIRTY before any
+// mutation when the destructive set intersects the baseline dirt.
+func (k *Kernel) HarvestWorktreeInPlaceGuarded(
+	ctx context.Context,
+	worktree string,
+	baseCommit string,
+	allowedPaths []string,
+	depDirsOverride []string,
+	baseline *InPlaceBaseline,
+) (HarvestScopeResult, error) {
+	return k.harvestWorktreeInPlace(ctx, worktree, baseCommit, allowedPaths, depDirsOverride, baseline, "", "", nil)
 }
 
 // HarvestWorktreeInPlaceForTarget enforces allowed_paths and dependency/byproduct
@@ -233,6 +345,36 @@ func (k *Kernel) HarvestWorktreeInPlaceForTarget(
 	baseCommit string,
 	allowedPaths []string,
 	depDirsOverride []string,
+	assetRef string,
+	expectedRoot string,
+	expectedInfo os.FileInfo,
+) (HarvestScopeResult, error) {
+	return k.harvestWorktreeInPlace(ctx, worktree, baseCommit, allowedPaths, depDirsOverride, nil, assetRef, expectedRoot, expectedInfo)
+}
+
+// HarvestWorktreeInPlaceGuardedForTarget combines the pre-existing-dirt
+// guard with the target revalidation of HarvestWorktreeInPlaceForTarget.
+func (k *Kernel) HarvestWorktreeInPlaceGuardedForTarget(
+	ctx context.Context,
+	worktree string,
+	baseCommit string,
+	allowedPaths []string,
+	depDirsOverride []string,
+	baseline *InPlaceBaseline,
+	assetRef string,
+	expectedRoot string,
+	expectedInfo os.FileInfo,
+) (HarvestScopeResult, error) {
+	return k.harvestWorktreeInPlace(ctx, worktree, baseCommit, allowedPaths, depDirsOverride, baseline, assetRef, expectedRoot, expectedInfo)
+}
+
+func (k *Kernel) harvestWorktreeInPlace(
+	ctx context.Context,
+	worktree string,
+	baseCommit string,
+	allowedPaths []string,
+	depDirsOverride []string,
+	baseline *InPlaceBaseline,
 	assetRef string,
 	expectedRoot string,
 	expectedInfo os.FileInfo,
@@ -300,7 +442,7 @@ func (k *Kernel) HarvestWorktreeInPlaceForTarget(
 	depDirs := k.effectiveDepDirs(depDirsOverride)
 
 	// 1. Query tracked files at baseCommit so we know what existed originally.
-	trackedOut, err := k.gitCommand(ctx, root, "ls-tree", "-r", "-z", "--name-only", baseCommit).Output()
+	trackedOut, err := k.gitOutputCapped(ctx, root, maxGitNameOutput, "ls-tree", "-r", "-z", "--name-only", baseCommit)
 	if err != nil {
 		return HarvestScopeResult{}, fmt.Errorf("list baseCommit tree: %w", err)
 	}
@@ -393,16 +535,9 @@ func (k *Kernel) HarvestWorktreeInPlaceForTarget(
 		return HarvestScopeResult{}, err
 	}
 
-	for _, rel := range removeTargets {
-		target := filepath.Join(root, filepath.FromSlash(rel))
-		if err := os.RemoveAll(target); err != nil {
-			return HarvestScopeResult{}, fmt.Errorf("remove out-of-scope %s: %w", rel, err)
-		}
-	}
-
 	// 3. Inspect tracked changes relative to baseCommit; restore any tracked
 	//    file modified or deleted outside allowedPaths.
-	diffOut, err := k.gitCommand(ctx, root, "diff", "--name-only", "-z", baseCommit, "--").Output()
+	diffOut, err := k.gitOutputCapped(ctx, root, maxGitNameOutput, "diff", "--name-only", "-z", baseCommit, "--")
 	if err != nil {
 		return HarvestScopeResult{}, fmt.Errorf("git diff against baseCommit: %w", err)
 	}
@@ -422,6 +557,22 @@ func (k *Kernel) HarvestWorktreeInPlaceForTarget(
 			noteReverted(rel)
 		}
 	}
+
+	// 3b. Pre-existing dirty protection: fail closed BEFORE any destructive
+	//     operation when the revert/removal set intersects changes that were
+	//     already present before the executor session started.
+	if err := baseline.checkDestructiveSet(restoreTracked, removeTargets); err != nil {
+		return HarvestScopeResult{}, err
+	}
+
+	// 3c. Remove untracked out-of-scope targets only after the guard passes.
+	for _, rel := range removeTargets {
+		target := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.RemoveAll(target); err != nil {
+			return HarvestScopeResult{}, fmt.Errorf("remove out-of-scope %s: %w", rel, err)
+		}
+	}
+
 	if len(restoreTracked) > 0 {
 		args := append([]string{"checkout", baseCommit, "--"}, restoreTracked...)
 		if out, err := k.gitCommand(ctx, root, args...).CombinedOutput(); err != nil {
@@ -433,7 +584,7 @@ func (k *Kernel) HarvestWorktreeInPlaceForTarget(
 	if out, err := k.gitCommand(ctx, root, "add", "-A", "-f").CombinedOutput(); err != nil {
 		return HarvestScopeResult{}, fmt.Errorf("stage clean diff: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
-	finalOut, err := k.gitCommand(ctx, root, "diff", "--cached", "--name-only", "-z", baseCommit).Output()
+	finalOut, err := k.gitOutputCapped(ctx, root, maxGitNameOutput, "diff", "--cached", "--name-only", "-z", baseCommit)
 	_ = k.gitCommand(ctx, root, "reset", "-q", "HEAD").Run()
 	if err != nil {
 		return HarvestScopeResult{}, fmt.Errorf("collect clean diff names: %w", err)
@@ -468,7 +619,7 @@ func normalizeAllowedPaths(paths []string) ([]string, error) {
 			continue
 		}
 		if strings.HasPrefix(trimmed, "/") || strings.Contains(trimmed, "..") || strings.ContainsAny(trimmed, "\\\x00\r\n") {
-			return nil, fmt.Errorf("PATH_TRAVERSAL_DENIED: invalid allowed path %q", raw)
+			return nil, WrapHarvestError("allowed_paths", raw, errScope)
 		}
 		norm := normalizeRelPath(trimmed)
 		if norm == "" {

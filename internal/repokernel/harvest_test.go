@@ -148,10 +148,14 @@ func TestHarvestWorktreeFromCopyStripsNodeModulesEvenWithoutExplicitAllowedPaths
 		t.Fatal(err)
 	}
 
-	res, err := k.HarvestWorktreeFromCopy(context.Background(), snap, copyDir, nil, nil)
+	plan, err := k.PlanCopyHarvest(context.Background(), snap, copyDir, nil, nil)
 	if err != nil {
-		t.Fatalf("HarvestWorktreeFromCopy: %v", err)
+		t.Fatalf("PlanCopyHarvest: %v", err)
 	}
+	if err := plan.PublishCopyPlan(context.Background()); err != nil {
+		t.Fatalf("PublishCopyPlan: %v", err)
+	}
+	res := plan.Result()
 	if !slices.Equal(res.ModifiedFiles, []string{"scripts/shot.mjs"}) {
 		t.Fatalf("unexpected modified files: %+v", res)
 	}
@@ -178,7 +182,7 @@ func TestValidateGitRepoAndZeroMutationIsolatedCopy(t *testing.T) {
 		t.Fatalf("expected valid git repo, got root=%q err=%v", root, err)
 	}
 
-	// MaterializeIsolatedCopy + HarvestCopyResult(publish=false) filters scope and leaves source untouched.
+	// PlanCopyHarvest without PublishCopyPlan filters scope and leaves source untouched.
 	base, copyDir, cleanup, err := k.MaterializeIsolatedCopy(context.Background(), dir)
 	if err != nil {
 		t.Fatalf("MaterializeIsolatedCopy: %v", err)
@@ -199,10 +203,11 @@ func TestValidateGitRepoAndZeroMutationIsolatedCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res, err := k.HarvestCopyResult(context.Background(), base, copyDir, []string{"scripts/"}, nil, false)
+	plan, err := k.PlanCopyHarvest(context.Background(), base, copyDir, []string{"scripts/"}, nil)
 	if err != nil {
-		t.Fatalf("HarvestCopyResult(publish=false): %v", err)
+		t.Fatalf("PlanCopyHarvest: %v", err)
 	}
+	res := plan.Result()
 	if !slices.Equal(res.ModifiedFiles, []string{"scripts/shot.mjs"}) {
 		t.Fatalf("expected only scripts/shot.mjs, got %+v", res)
 	}

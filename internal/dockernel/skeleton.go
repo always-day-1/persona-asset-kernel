@@ -12,6 +12,56 @@ import (
 // MaxSlotSections bounds the section reads behind one skeleton request.
 const MaxSlotSections = 64
 
+// MaxAssetOutlineSections is the wide cap on the non-slot document outline
+// returned by list_assets. Above it, high-level headings are preserved and the
+// outline is marked truncated so L1 knows to query the document further.
+const MaxAssetOutlineSections = 200
+
+// CapOutline bounds an outline for the list_assets decision card. When the
+// node count exceeds max it keeps every high-level heading (level <= 2) first,
+// then fills remaining slots in original order, always returning nodes in
+// original document order. The third return is the full pre-cap node count
+// and the fourth reports whether truncation happened.
+func CapOutline(nodes []SkeletonNode, max int) (kept []SkeletonNode, total int, truncated bool) {
+	total = len(nodes)
+	if max <= 0 {
+		max = MaxAssetOutlineSections
+	}
+	if total <= max {
+		return nodes, total, false
+	}
+	highLevel := make([]int, 0)
+	for i, node := range nodes {
+		if node.Level <= 2 {
+			highLevel = append(highLevel, i)
+		}
+	}
+	selected := make([]bool, total)
+	count := 0
+	for _, i := range highLevel {
+		if count >= max {
+			break
+		}
+		selected[i] = true
+		count++
+	}
+	if count < max {
+		for i := 0; i < total && count < max; i++ {
+			if !selected[i] {
+				selected[i] = true
+				count++
+			}
+		}
+	}
+	kept = make([]SkeletonNode, 0, count)
+	for i, node := range nodes {
+		if selected[i] {
+			kept = append(kept, node)
+		}
+	}
+	return kept, total, true
+}
+
 // SectionSlots are abstract dimensions of one section body: counts only.
 type SectionSlots struct {
 	Paragraphs        int `json:"paragraphs"`
@@ -136,6 +186,26 @@ func (k *Kernel) SkeletonSummary(ctx context.Context, docID string, slots bool) 
 			TotalSections: len(nodes),
 		}
 	}
+	// Bound-concurrent, order-preserving body reads for the slotted prefix.
+	slotLimit := len(nodes)
+	if !staged && slotLimit > MaxSlotSections {
+		slotLimit = MaxSlotSections
+	}
+	slotBodies := make([]string, slotLimit)
+	if slots && slotLimit > 0 {
+		slotIDs := make([]string, slotLimit)
+		for i := 0; i < slotLimit; i++ {
+			slotIDs[i] = nodes[i].SectionID
+		}
+		bodies, readErr := readOrdered(ctx, slotIDs, k.readConcurrency(), &k.providerReadCalls,
+			func(ctx context.Context, id string) (string, error) {
+				return k.provider.ReadSection(ctx, docID, id)
+			})
+		if readErr != nil {
+			return nil, nil, false, errors.New("DOC_SECTION_READ_FAILED")
+		}
+		copy(slotBodies, bodies)
+	}
 	for index, node := range nodes {
 		if seenTitles[node.Heading] {
 			uniqueTitles = false
@@ -157,11 +227,8 @@ func (k *Kernel) SkeletonSummary(ctx context.Context, docID string, slots bool) 
 				summary.EditableSections++
 			}
 		}
-		if slots && (staged || index < MaxSlotSections) {
-			body, readErr := k.provider.ReadSection(ctx, docID, node.SectionID)
-			if readErr != nil {
-				return nil, nil, false, errors.New("DOC_SECTION_READ_FAILED")
-			}
+		if slots && index < slotLimit {
+			body := slotBodies[index]
 			secSlots := sectionSlots(body)
 			view.Slots = secSlots
 			if !node.Protected {
@@ -310,9 +377,6 @@ func sectionSlots(body string) *SectionSlots {
 		}
 	}
 	outside := strings.Join(unfenced, "\n")
-	blockMatches := cardBlockMarkup.FindAllStringIndex(outside, -1)
-	slots.Cards += len(blockMatches)
-	remainder := cardBlockMarkup.ReplaceAllString(outside, "")
-	slots.Cards += len(inlineCardMarkup.FindAllStringIndex(remainder, -1))
+	slots.Cards += countUnfencedCards(outside)
 	return slots
 }

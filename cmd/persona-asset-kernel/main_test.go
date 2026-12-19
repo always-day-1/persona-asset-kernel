@@ -11,6 +11,29 @@ import (
 	"github.com/always-day-1/persona-asset-kernel/internal/tier"
 )
 
+func TestApplyMCPServeMemoryLimit(t *testing.T) {
+	t.Run("unset uses default", func(t *testing.T) {
+		var got int64
+		applyMCPServeMemoryLimit(func(string) (string, bool) { return "", false }, func(limit int64) int64 {
+			got = limit
+			return 0
+		})
+		if got != defaultMCPServeMemoryLimit {
+			t.Fatalf("limit=%d want %d", got, defaultMCPServeMemoryLimit)
+		}
+	})
+	t.Run("explicit value is preserved", func(t *testing.T) {
+		called := false
+		applyMCPServeMemoryLimit(func(string) (string, bool) { return "off", true }, func(int64) int64 {
+			called = true
+			return 0
+		})
+		if called {
+			t.Fatal("explicit GOMEMLIMIT must not be overridden")
+		}
+	})
+}
+
 func TestResolveBindings(t *testing.T) {
 	env := map[string]string{"RUNTIME_DIR": "/run/ak"}
 	get := func(k string) string { return env[k] }

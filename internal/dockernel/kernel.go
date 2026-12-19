@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
 	"github.com/always-day-1/persona-asset-kernel/internal/llm"
@@ -22,6 +23,11 @@ type Kernel struct {
 	provider DocProvider
 	llm      llm.Client
 	inFlight sync.Map
+	// commitLocks serializes workspace commits for one doc id so multi-section
+	// commits never interleave at the journal/write boundary.
+	commitLocks sync.Map
+	// providerReadCalls counts section-read provider calls (observability).
+	providerReadCalls atomic.Int64
 }
 
 func New(cfg *config.Config, provider DocProvider, llmClient llm.Client) *Kernel {
@@ -74,7 +80,10 @@ func (k *Kernel) Patch(ctx context.Context, req PatchRequest) (PatchResult, erro
 	}
 	meta, err := k.provider.Meta(ctx, req.DocID)
 	if err != nil {
-		return PatchResult{}, errors.New("DOC_META_FAILED")
+		// Preserve the cause (context deadline/cancel, ProviderCallError) so
+		// callers can classify timeout vs cancel instead of losing it to a
+		// bare head code.
+		return PatchResult{}, fmt.Errorf("%s: %w", CodeMetaFailed, err)
 	}
 	beforeWriteError := func(err error) (PatchResult, error) {
 		if meta.ConditionalWrite || !meta.RevisionCheckedWrite || meta.DocID != req.DocID {

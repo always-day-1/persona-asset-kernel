@@ -13,7 +13,6 @@ type mockDocProvider struct {
 	meta     DocMeta
 	outline  []OutlineNode
 	sections map[string]string
-	movedTo  string
 	patched  []PatchRequest
 }
 
@@ -22,10 +21,6 @@ func (m *mockDocProvider) Outline(ctx context.Context, docID string) ([]OutlineN
 }
 func (m *mockDocProvider) Meta(ctx context.Context, docID string) (DocMeta, error) {
 	return m.meta, nil
-}
-func (m *mockDocProvider) Move(ctx context.Context, docID, targetFolder string) (MoveResult, error) {
-	m.movedTo = targetFolder
-	return MoveResult{DocID: docID, TargetFolder: targetFolder, Moved: true, URL: m.meta.URL}, nil
 }
 func (m *mockDocProvider) Patch(ctx context.Context, req PatchRequest) (PatchResult, error) {
 	if req.ExpectedRevision != m.meta.Revision || req.OperationID == "" {

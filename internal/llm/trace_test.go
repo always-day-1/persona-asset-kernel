@@ -2,7 +2,6 @@ package llm
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -174,7 +173,7 @@ func TestTraceAuditContextPropagationAndArtifactBinding(t *testing.T) {
 	}
 
 	audit := BuildSliceAudit([]SliceAuditEntry{s1, s2}, false)
-	ctx := WithTraceAudit(context.Background(), audit)
+	ctx := context.WithValue(context.Background(), traceAuditKey{}, NormalizeTraceAudit(audit))
 	resp, err := router.Complete(ctx, CompletionRequest{SystemPrompt: "s", UserPrompt: "u", TraceTag: "review-1/synth"})
 	if err != nil {
 		t.Fatalf("Complete failed: %v", err)
@@ -188,30 +187,20 @@ func TestTraceAuditContextPropagationAndArtifactBinding(t *testing.T) {
 		t.Fatalf("second Complete failed: %v", err)
 	}
 
-	// Reject malformed artifact digest.
-	if err := BindTraceArtifact("review-1/synth", "not-a-sha256"); err == nil {
-		t.Fatalf("expected invalid artifact_sha256 error")
-	}
-	wantArtifact := hexSHA([]byte("final review output"))
-	if err := BindTraceArtifact("review-1/synth", wantArtifact); err != nil {
-		t.Fatalf("BindTraceArtifact failed: %v", err)
-	}
-
 	recs := readTraceLines(t, tracePath)
 	if len(recs) != 3 {
 		t.Fatalf("expected 3 trace lines (1 failed retry + 2 ok), got %d", len(recs))
 	}
-	// Failed attempt preserves slice audit, keeps empty artifact_sha256.
+	// Failed attempt preserves slice audit and keeps empty artifact_sha256.
 	if recs[0]["error"] == nil || recs[0]["slice_audit"] != SliceAuditAttached || recs[0]["artifact_sha256"] != "" {
 		t.Fatalf("failed attempt trace wrong: %v", recs[0])
 	}
-	// Successful retry attempt has both slice audit and bound artifact_sha256.
+	// Successful retry preserves the attached slice audit metadata.
 	if recs[1]["trace_tag"] != "review-1/synth" ||
 		recs[1]["slice_audit"] != SliceAuditAttached ||
 		recs[1]["slice_manifest_sha256"] != audit.SliceManifestSHA256 ||
 		recs[1]["slice_count"].(float64) != 2 ||
-		recs[1]["any_truncated"].(bool) != true ||
-		recs[1]["artifact_sha256"] != wantArtifact {
+		recs[1]["any_truncated"].(bool) != true {
 		t.Fatalf("successful attached trace wrong: %v", recs[1])
 	}
 	// Unrelated call stays not_applicable and unbound.
@@ -240,66 +229,17 @@ func TestNormalizeAndResolveTraceAuditEdgeCases(t *testing.T) {
 
 	// Request slice audit overrides context slice audit while inheriting context artifact_sha256.
 	art := hexSHA([]byte("artifact"))
-	ctx := WithTraceAudit(context.Background(), TraceAudit{
+	ctx := context.WithValue(context.Background(), traceAuditKey{}, NormalizeTraceAudit(TraceAudit{
 		SliceAudit:          SliceAuditAttached,
 		SliceManifestSHA256: hexSHA([]byte("ctx-manifest")),
 		SliceCount:          5,
 		AnyTruncated:        true,
 		ArtifactSHA256:      art,
-	})
+	}))
 	reqOverride := NotApplicableSliceAudit()
 	resolved := ResolveTraceAudit(ctx, CompletionRequest{TraceAudit: &reqOverride})
 	if resolved.SliceAudit != SliceAuditNotApplicable || resolved.SliceCount != 0 || resolved.AnyTruncated || resolved.ArtifactSHA256 != art {
 		t.Fatalf("unexpected resolved audit: %+v", resolved)
-	}
-}
-
-func TestBindTraceArtifactsConcurrentRace(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("x-request-id", "gw-conc")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"id":      "up-conc",
-			"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"content": "ok"}}},
-		})
-	}))
-	defer srv.Close()
-
-	tracePath := filepath.Join(t.TempDir(), "llm_trace.jsonl")
-	t.Setenv("ASSET_KERNEL_LLM_TRACE_FILE", tracePath)
-	router := NewRouter(config.InnerLLMConfig{
-		DefaultPool: "p",
-		Pools: map[string]config.LLMPoolConfig{
-			"p": {Kind: "openai_compatible", Endpoint: srv.URL, Model: "m", MaxTokens: 32, TimeoutSeconds: 10},
-		},
-	})
-
-	const workers = 8
-	var wg sync.WaitGroup
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			tag := "conc-task/" + string(rune('a'+idx))
-			if _, err := router.Complete(context.Background(), CompletionRequest{SystemPrompt: "s", UserPrompt: "u", TraceTag: tag}); err != nil {
-				t.Errorf("Complete %s: %v", tag, err)
-				return
-			}
-			if err := BindTraceArtifact(tag, hexSHA([]byte(tag))); err != nil {
-				t.Errorf("BindTraceArtifact %s: %v", tag, err)
-			}
-		}(i)
-	}
-	wg.Wait()
-
-	recs := readTraceLines(t, tracePath)
-	if len(recs) != workers {
-		t.Fatalf("expected %d trace lines, got %d", workers, len(recs))
-	}
-	for _, rec := range recs {
-		tag := rec["trace_tag"].(string)
-		if rec["artifact_sha256"] != hexSHA([]byte(tag)) {
-			t.Fatalf("artifact_sha256 mismatch for %s: %v", tag, rec)
-		}
 	}
 }
 
@@ -309,9 +249,17 @@ func readTraceLines(t *testing.T, path string) []map[string]any {
 	if err != nil {
 		t.Fatal(err)
 	}
-	recs, err := ResolveTraceRecords(raw)
-	if err != nil {
-		t.Fatalf("invalid trace: %v", err)
+	var recs []map[string]any
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("invalid trace line: %v", err)
+		}
+		recs = append(recs, rec)
 	}
 	return recs
 }
@@ -319,58 +267,4 @@ func readTraceLines(t *testing.T, path string) []map[string]any {
 func mustJSON(v any) []byte {
 	b, _ := json.Marshal(v)
 	return b
-}
-
-func TestBindTraceAppendOnly(t *testing.T) {
-	tracePath := filepath.Join(t.TempDir(), "trace.jsonl")
-	t.Setenv("ASSET_KERNEL_LLM_TRACE_FILE", tracePath)
-	t.Setenv(WitnessDirEnv, "")
-	var lines []string
-	for _, rec := range []map[string]any{
-		{"trace_tag": "a/turn-1", "attempt": 1, "attempt_status": AttemptStatusError, "error": "x", "artifact_sha256": ""},
-		{"trace_tag": "a/turn-1", "attempt": 2, "attempt_status": AttemptStatusOK, "artifact_sha256": ""},
-		{"trace_tag": "b/turn-1", "attempt": 1, "attempt_status": AttemptStatusOK, "artifact_sha256": ""},
-	} {
-		lines = append(lines, string(mustJSON(rec)))
-	}
-	original := []byte(strings.Join(lines, "\n") + "\n")
-	if err := os.WriteFile(tracePath, original, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	digest := strings.Repeat("ab", 32)
-	if err := BindTraceArtifacts([]string{"a/turn-1"}, digest); err != nil {
-		t.Fatal(err)
-	}
-	after, err := os.ReadFile(tracePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.HasPrefix(after, original) {
-		t.Fatal("binding rewrote existing trace lines")
-	}
-	appended := bytes.Split(bytes.TrimSuffix(after[len(original):], []byte("\n")), []byte("\n"))
-	var binding map[string]any
-	if len(appended) != 1 || json.Unmarshal(appended[0], &binding) != nil || binding["kind"] != TraceBindingKind ||
-		binding["artifact_sha256"] != digest || binding["attempt_status"] != nil || binding["trace_tag"] != nil {
-		t.Fatalf("expected one artifact_binding line, got %q", after[len(original):])
-	}
-	recs := readTraceLines(t, tracePath)
-	if len(recs) != 3 || recs[0]["artifact_sha256"] != "" || recs[1]["artifact_sha256"] != digest || recs[2]["artifact_sha256"] != "" {
-		t.Fatalf("binding resolved to wrong lines: %v", recs)
-	}
-	// Re-binding the same digest is a no-op; another digest never rebinds.
-	if err := BindTraceArtifacts([]string{"a/turn-1"}, digest); err != nil {
-		t.Fatal(err)
-	}
-	if again, _ := os.ReadFile(tracePath); !bytes.Equal(again, after) {
-		t.Fatal("idempotent binding appended a line")
-	}
-	if err := BindTraceArtifacts([]string{"a/turn-1"}, strings.Repeat("cd", 32)); err == nil {
-		t.Fatal("bound history was rebound to another digest")
-	}
-	// A binding line that references a later or missing line is corrupt.
-	forged := append(append([]byte{}, after...), []byte(`{"kind":"artifact_binding","artifact_sha256":"`+digest+`","trace_tags":["b/turn-1"],"lines":[9]}`+"\n")...)
-	if _, err := ParseTrace(forged); err == nil {
-		t.Fatal("dangling binding accepted")
-	}
 }

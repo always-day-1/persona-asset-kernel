@@ -29,10 +29,6 @@ func (k *Kernel) ReadOnlyAgentLauncher(work, workdir string) func(context.Contex
 	return k.agentLauncherWithMode(work, workdir, true)
 }
 
-func (k *Kernel) agentLauncher(work, workdir string) func(context.Context, []llm.AgentMount, []string, []string) (*exec.Cmd, error) {
-	return k.agentLauncherWithMode(work, workdir, false)
-}
-
 // HasBrowserConfigured reports whether a trusted host headless browser binary
 // is configured for read-only mounting inside L2 bwrap sandboxes.
 func (k *Kernel) HasBrowserConfigured() bool {
@@ -155,13 +151,6 @@ func (k *Kernel) effectiveDepDirs(override []string) []string {
 		return k.cfg.Sidecar.DependencyByproductDirs
 	}
 	return config.DefaultDependencyByproductDirs
-}
-
-// harvestAgent reads the session copy back. Changes inside allowed paths
-// become the delta; anything else, links, dependency byproducts and
-// non-regular files are dropped and counted.
-func (k *Kernel) harvestAgent(work string, base *wtSnapshot, allowed []string) (agentTurn, error) {
-	return k.harvestAgentWithDeps(work, base, allowed, nil)
 }
 
 func (k *Kernel) harvestAgentWithDeps(work string, base *wtSnapshot, allowed, depDirsOverride []string) (agentTurn, error) {

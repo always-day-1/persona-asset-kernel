@@ -45,9 +45,6 @@ func (d *adapterDoc) Meta(ctx context.Context, docID string) (DocMeta, error) {
 	defer d.mu.Unlock()
 	return DocMeta{DocID: docID, Revision: strconv.Itoa(d.patches + 1), ConditionalWrite: true, Title: "Harness", DocType: "docx", URL: "https://docs.internal.example.com/" + docID}, nil
 }
-func (d *adapterDoc) Move(ctx context.Context, docID, targetFolder string) (MoveResult, error) {
-	return MoveResult{DocID: docID, TargetFolder: targetFolder, Moved: true}, nil
-}
 func (d *adapterDoc) Patch(ctx context.Context, req PatchRequest) (PatchResult, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()

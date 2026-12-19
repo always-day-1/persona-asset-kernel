@@ -13,15 +13,30 @@ import (
 // ErrOutputLimit reports a helper that wrote more than its output cap.
 var ErrOutputLimit = errors.New("PROCESS_OUTPUT_LIMIT")
 
-var secretName = regexp.MustCompile(`(?i)API_?KEY|TOKEN|SECRET|PASSW(?:OR)?D|CREDENTIAL|COOKIE|PRIVATE_?KEY|AUTH`)
+// secretName matches credential-shaped environment variable names. Besides
+// the historical API/TOKEN/SECRET families it covers cloud access keys
+// (ACCESS_KEY_ID), DSNs and cache/database URLs named explicitly.
+var secretName = regexp.MustCompile(`(?i)API_?KEY|ACCESS_?KEY|TOKEN|SECRET|PASSW(?:OR)?D|CREDENTIAL|COOKIE|PRIVATE_?KEY|AUTH|DSN|REDIS_URL|DATABASE_URL|DB_URL|MONGO(?:DB)?_URL|POSTGRES(?:QL)?_URL|MYSQL_URL`)
+
+// embeddedCreds matches a URL carrying userinfo, e.g.
+// postgres://user:pass@host/db, redis://:secret@host:6379 or a bare token
+// such as https://token@host. Any variable
+// whose VALUE looks like that is scrubbed even when its name is generic
+// (for example a custom CONNECTION_URL).
+var embeddedCreds = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s@]+@`)
 
 // Scrubbed returns environ without variables whose name looks like a
-// credential. Helpers read their own credentials from their config files.
+// credential or whose value embeds userinfo. Helpers read their own
+// credentials from their config files; ordinary variables such as PATH and
+// HOME are always preserved.
 func Scrubbed(environ []string) []string {
 	out := make([]string, 0, len(environ))
 	for _, kv := range environ {
-		name, _, _ := strings.Cut(kv, "=")
-		if name == "" || secretName.MatchString(name) {
+		name, value, ok := strings.Cut(kv, "=")
+		if !ok || name == "" {
+			continue
+		}
+		if secretName.MatchString(name) || embeddedCreds.MatchString(value) {
 			continue
 		}
 		out = append(out, kv)

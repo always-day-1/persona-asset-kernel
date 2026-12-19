@@ -23,10 +23,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
+	"github.com/always-day-1/persona-asset-kernel/internal/procenv"
+	"github.com/always-day-1/persona-asset-kernel/internal/runid"
 )
 
 // Agent sandbox layout. The kernel binary relays model traffic from a
@@ -110,6 +111,8 @@ type AgentRun struct {
 	// StopReason names why the kernel ended the session early (idle_timeout,
 	// session_cap or deadline); empty when it finished on its own.
 	StopReason string
+	// Telemetry is the content-free per-session timing/token/tool bundle.
+	Telemetry *AgentTelemetry
 }
 
 // agentStream is one session's NDJSON stdout reduced to counters. Completed
@@ -127,6 +130,9 @@ type agentStream struct {
 	AssistantTexts []string
 	ToolNotes      []string
 	TestRuns       []TestRunSummary
+	// ThinkingChars counts reasoning/thinking runes without retaining the text.
+	ThinkingChars int
+	tel           *toolTelemetryAccumulator
 }
 
 func (stream *agentStream) note(model string) {
@@ -134,6 +140,46 @@ func (stream *agentStream) note(model string) {
 		return
 	}
 	stream.Models = append(stream.Models, model)
+}
+
+// normalizeModelUsageKey strips the context-window variant suffix that newer
+// Claude Code builds append to modelUsage statistics keys (for example
+// "claude-sonnet-4-5[1m]" -> "claude-sonnet-4-5"). The suffix marks a context
+// window tier, not a distinct model, so the stats key must match the exact
+// whitelisted model name. This normalization applies ONLY to modelUsage keys:
+// the HTTP relay's exact head.Model whitelist is never relaxed. When no
+// non-empty model prefix remains, the original key is returned instead of "":
+// stream.note ignores empty names, which would silently drop a malformed bare
+// "[1m]" key from the every-model policy check.
+func normalizeModelUsageKey(model string) string {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return ""
+	}
+	open := strings.LastIndex(model, "[")
+	if open < 0 || !strings.HasSuffix(model, "]") {
+		return model
+	}
+	suffix := model[open+1 : len(model)-1]
+	if len(suffix) < 2 || suffix[len(suffix)-1] != 'm' {
+		return model
+	}
+	digits := suffix[:len(suffix)-1]
+	allDigits := digits != ""
+	for _, r := range digits {
+		if r < '0' || r > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if !allDigits {
+		return model
+	}
+	base := strings.TrimSpace(model[:open])
+	if base == "" {
+		return model
+	}
+	return base
 }
 
 // parseAgentStream reads the event stream and captures bounded in-domain
@@ -146,6 +192,7 @@ func parseAgentStream(raw []byte) agentStream {
 
 func parseAgentStreamWithWorkDir(raw []byte, workDir string) agentStream {
 	var stream agentStream
+	stream.tel = newToolTelemetryAccumulator()
 	toolLabels := make(map[string]string)
 	testCommands := make(map[string]string)
 	editTools := make(map[string]bool)
@@ -178,6 +225,7 @@ func parseAgentStreamWithWorkDir(raw []byte, workDir string) agentStream {
 				Content []struct {
 					Type      string          `json:"type"`
 					Text      string          `json:"text"`
+					Thinking  string          `json:"thinking"`
 					ID        string          `json:"id"`
 					Name      string          `json:"name"`
 					Input     json.RawMessage `json:"input"`
@@ -220,8 +268,12 @@ func parseAgentStreamWithWorkDir(raw []byte, workDir string) agentStream {
 							stream.AssistantTexts = stream.AssistantTexts[len(stream.AssistantTexts)-16:]
 						}
 					}
+				case "thinking", "redacted_thinking":
+					// Count only; thinking text is never retained or logged.
+					stream.ThinkingChars += runeLen(blk.Thinking)
 				case "tool_use":
 					label := summarizeToolUse(blk.Name, blk.Input, workPrefix)
+					stream.tel.noteToolUse(blk.ID, blk.Name)
 					if blk.ID != "" {
 						toolLabels[blk.ID] = label
 						if category := bashTestCategory(blk.Name, blk.Input); category != "" {
@@ -243,6 +295,7 @@ func parseAgentStreamWithWorkDir(raw []byte, workDir string) agentStream {
 					label = "Tool"
 				}
 				full := extractToolResultText(blk.Content)
+				stream.tel.noteResult(blk.ToolUseID, "", full)
 				if editTools[blk.ToolUseID] && !blk.IsError {
 					for i := range stream.TestRuns {
 						stream.TestRuns[i].Stale = true
@@ -272,8 +325,10 @@ func parseAgentStreamWithWorkDir(raw []byte, workDir string) agentStream {
 			if final := event.Usage.tokens(); final.TotalTokens > 0 {
 				stream.Usage = final
 			}
+			// modelUsage keys may carry a context-window suffix ([1m]);
+			// normalize only these statistics keys before whitelist matching.
 			for model := range event.ModelUsage {
-				stream.note(model)
+				stream.note(normalizeModelUsageKey(model))
 			}
 		}
 	}
@@ -447,6 +502,15 @@ func (b *cappedBuffer) Write(p []byte) (int, error) {
 	return b.Buffer.Write(p)
 }
 
+// messageNoticeKey identifies one message occurrence in a request history.
+// The position disambiguates byte-identical repeated messages (four identical
+// user turns must not share one notice slot), and the hash guards against
+// replaying a stale notice onto a position whose content changed.
+type messageNoticeKey struct {
+	position int
+	hash     string
+}
+
 // modelRelay forwards sandbox model calls to the configured gateway. Only the
 // Messages API paths and whitelisted models pass; the credential is added
 // here and never enters the sandbox.
@@ -460,17 +524,72 @@ type modelRelay struct {
 	startedAt      time.Time
 	sessionTimeout time.Duration
 	thinking       map[string]any
+	// toolResultMaxChars enables deterministic per-result head/tail budgeting
+	// of tool_result text on forwarded /v1/messages bodies; 0 disables it.
+	toolResultMaxChars int
 	// watch, when set, records every request and response chunk as session
 	// progress for the idle watchdog.
 	watch *activityWatch
 
-	mu              sync.Mutex
-	requests        int
-	msgTurns        int
-	softNoticedTurn int
-	maxReqDur       time.Duration
-	violations      int
-	usage           TokenUsage
+	mu sync.Mutex
+	// requests counts every accepted relay POST (messages + count_tokens +
+	// any other accepted path). messageRequests/countTokenRequests are the
+	// reconciled split used for model_requests and the per-request metrics.
+	requests           int
+	messageRequests    int
+	countTokenRequests int
+	msgTurns           int
+	softNoticedTurn    int
+	maxReqDur          time.Duration
+	violations         int
+	usage              TokenUsage
+	metrics            []RequestMetric
+	metricsTotal       int
+	resultBudgetReport ToolResultBudgetReport
+	// Prefix state compares successive generation requests. Only fixed-size
+	// hashes are retained; message bodies are never stored here.
+	prevRawPrefix       bodyFingerprint
+	prevForwardedPrefix bodyFingerprint
+	hasRawPrefix        bool
+	hasForwardedPrefix  bool
+	// Previous observed upstream prompt for cache_miss_extra. A request with
+	// unknown usage marks the chain stale rather than inventing a zero.
+	prevPromptTokens int
+	hasPrevPrompt    bool
+	prevPromptStale  bool
+	// noticesByMessage replays an already injected budget notice when the CLI
+	// resends its own history without kernel-injected blocks. Without replay the
+	// notice would vanish from the old prefix on the next turn and itself cause
+	// a cache break. Keys identify one occurrence: the message position is
+	// stable across the append-only history of a session, while the raw
+	// canonical hash distinguishes that position's content (compaction/edits)
+	// and keeps identical repeated messages at different positions apart.
+	noticesByMessage map[messageNoticeKey]string
+	// lastTransient records the most recent transient upstream status observed
+	// by the relay (and its Retry-After), so a zero-turn early failure can be
+	// classified for a safe pool switch.
+	lastTransientStatus int
+	lastRetryAfter      time.Duration
+	sawTransient        bool
+}
+
+// noteUpstreamTransient records a transient upstream response status.
+func (r *modelRelay) noteUpstreamTransient(status int, retryAfter time.Duration) {
+	if !transientStatuses[status] {
+		return
+	}
+	r.mu.Lock()
+	r.sawTransient = true
+	r.lastTransientStatus = status
+	r.lastRetryAfter = retryAfter
+	r.mu.Unlock()
+}
+
+// transientUpstream returns the recorded transient signal, if any.
+func (r *modelRelay) transientUpstream() (int, time.Duration, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.lastTransientStatus, r.lastRetryAfter, r.sawTransient
 }
 
 func addTokenUsage(dst *TokenUsage, u TokenUsage) {
@@ -493,6 +612,7 @@ type relayUsageTap struct {
 	jsonBuf  bytes.Buffer
 	jsonOver bool
 	usage    anthropicUsage
+	known    bool
 }
 
 const (
@@ -591,9 +711,11 @@ func (t *relayUsageTap) consumeSSELine(line []byte) {
 	case "message_start":
 		if ev.Message != nil {
 			u = ev.Message.Usage
+			t.known = true
 		}
 	case "message_delta":
 		u = ev.Usage
+		t.known = true
 	default:
 		return
 	}
@@ -603,27 +725,30 @@ func (t *relayUsageTap) consumeSSELine(line []byte) {
 	t.usage.CacheCreation = max(t.usage.CacheCreation, u.CacheCreation)
 }
 
-func (t *relayUsageTap) Finish() TokenUsage {
+// Finish returns the observed usage and whether a usage object was actually
+// seen. Missing usage stays unknown in cache-miss attribution rather than
+// becoming a misleading zero.
+func (t *relayUsageTap) Finish() (TokenUsage, bool) {
 	if !t.decided {
-		return TokenUsage{}
+		return TokenUsage{}, false
 	}
 	if t.sse {
 		if !t.lineDrop && len(t.lineBuf) > 0 {
 			t.consumeSSELine(t.lineBuf)
 			t.lineBuf = t.lineBuf[:0]
 		}
-		return t.usage.tokens()
+		return t.usage.tokens(), t.known
 	}
 	if t.jsonOver || t.jsonBuf.Len() == 0 {
-		return TokenUsage{}
+		return TokenUsage{}, false
 	}
 	var parsed struct {
-		Usage anthropicUsage `json:"usage"`
+		Usage *anthropicUsage `json:"usage"`
 	}
-	if json.Unmarshal(t.jsonBuf.Bytes(), &parsed) != nil {
-		return TokenUsage{}
+	if json.Unmarshal(t.jsonBuf.Bytes(), &parsed) != nil || parsed.Usage == nil {
+		return TokenUsage{}, false
 	}
-	return parsed.Usage.tokens()
+	return parsed.Usage.tokens(), true
 }
 
 func (relay *modelRelay) deny(w http.ResponseWriter, status int) {
@@ -696,23 +821,27 @@ func buildRelayBudgetNotice(msgTurn, maxTurns int, elapsed, timeout, maxReqDur t
 	return "", softNoticedTurn
 }
 
-// appendUserBudgetNotice appends notice to the trailing user message of an
-// Anthropic /v1/messages payload without altering earlier turns (preserving
-// prompt-cache prefixes and tool_use/tool_result pairing). On any unexpected
-// structure it returns body unchanged.
-func appendUserBudgetNotice(body []byte, notice string) []byte {
-	return transformRelayMessagesBody(body, notice, nil)
-}
-
 // transformRelayMessagesBody applies optional turn/wall-clock budget notices
 // and explicit pool.Thinking overrides to a /v1/messages request body. When
 // thinking is nil it leaves the CLI's thinking field untouched; when set it
 // enforces the pool's configured thinking policy (e.g. disabled or bounded
 // budget_tokens) even when the agent CLI defaults to adaptive thinking.
-func transformRelayMessagesBody(body []byte, notice string, thinking map[string]any) []byte {
+// replay[i], when non-empty, is the exact notice previously appended to
+// message i; because the CLI resends its own history without kernel-injected
+// blocks, those notices must be appended again byte-for-byte so the cached
+// prefix stays stable. notice applies to the final message only when replay
+// has no entry there.
+func transformRelayMessagesBody(body []byte, notice string, thinking map[string]any, replay []string) []byte {
 	wantNotice := strings.TrimSpace(notice) != ""
 	wantThinking := thinking != nil
-	if (!wantNotice && !wantThinking) || len(body) == 0 {
+	wantReplay := false
+	for _, n := range replay {
+		if n != "" {
+			wantReplay = true
+			break
+		}
+	}
+	if (!wantNotice && !wantThinking && !wantReplay) || len(body) == 0 {
 		return body
 	}
 	var doc map[string]any
@@ -726,19 +855,27 @@ func transformRelayMessagesBody(body []byte, notice string, thinking map[string]
 		doc["thinking"] = thinking
 		changed = true
 	}
-	if wantNotice {
-		if msgs, ok := doc["messages"].([]any); ok && len(msgs) > 0 {
-			if last, ok := msgs[len(msgs)-1].(map[string]any); ok {
-				if role, _ := last["role"].(string); role == "user" {
-					switch content := last["content"].(type) {
-					case string:
-						last["content"] = content + "\n\n" + notice
-						changed = true
-					case []any:
-						last["content"] = append(content, map[string]any{"type": "text", "text": notice})
-						changed = true
-					}
-				}
+	if msgs, ok := doc["messages"].([]any); ok && len(msgs) > 0 {
+		for i, rawMsg := range msgs {
+			n := ""
+			if i == len(msgs)-1 {
+				n = notice
+			}
+			if i < len(replay) && replay[i] != "" {
+				n = replay[i]
+			}
+			if strings.TrimSpace(n) == "" {
+				continue
+			}
+			msg, ok := rawMsg.(map[string]any)
+			if !ok {
+				continue
+			}
+			if role, _ := msg["role"].(string); role != "user" {
+				continue
+			}
+			if appendNoticeToMessage(msg, n) {
+				changed = true
 			}
 		}
 	}
@@ -752,6 +889,32 @@ func transformRelayMessagesBody(body []byte, notice string, thinking map[string]
 		return body
 	}
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+}
+
+// appendNoticeToMessage appends one text block (or a string suffix) and reports
+// whether the message changed. Exact duplicate prevention makes a retried body
+// idempotent and avoids stacking notices on the same raw message.
+func appendNoticeToMessage(msg map[string]any, notice string) bool {
+	switch content := msg["content"].(type) {
+	case string:
+		if strings.HasSuffix(content, "\n\n"+notice) {
+			return false
+		}
+		msg["content"] = content + "\n\n" + notice
+		return true
+	case []any:
+		for _, raw := range content {
+			if block, ok := raw.(map[string]any); ok && block["type"] == "text" {
+				if text, _ := block["text"].(string); text == notice {
+					return false
+				}
+			}
+		}
+		msg["content"] = append(content, map[string]any{"type": "text", "text": notice})
+		return true
+	default:
+		return false
+	}
 }
 
 func (relay *modelRelay) validSessionToken(r *http.Request) bool {
@@ -812,10 +975,29 @@ func (relay *modelRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		relay.watch.begin()
 		defer relay.watch.end()
 	}
+	isMessages := r.URL.Path == "/v1/messages"
+	isCountTokens := r.URL.Path == "/v1/messages/count_tokens"
+	var rawPrefix bodyFingerprint
+	if isMessages {
+		rawPrefix = fingerprintRequestBody(body)
+	}
+	// Deterministic per-result budget runs before any notice injection so the
+	// forwarded body carries bounded tool results and the marker survives.
+	var budgetReport ToolResultBudgetReport
+	if isMessages && relay.toolResultMaxChars > 0 {
+		body, budgetReport = ApplyToolResultBudget(body, relay.toolResultMaxChars)
+	}
 	relay.mu.Lock()
 	relay.requests++
+	if isMessages {
+		relay.messageRequests++
+		relay.resultBudgetReport.Add(budgetReport)
+	} else if isCountTokens {
+		relay.countTokenRequests++
+	}
 	var notice string
-	if r.URL.Path == "/v1/messages" {
+	var noticeReplay []string
+	if isMessages {
 		relay.msgTurns++
 		if relay.maxTurns >= 4 {
 			elapsed := time.Duration(0)
@@ -824,19 +1006,102 @@ func (relay *modelRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			notice, relay.softNoticedTurn = buildRelayBudgetNotice(relay.msgTurns, relay.maxTurns, elapsed, relay.sessionTimeout, relay.maxReqDur, relay.softNoticedTurn)
 		}
+		if rawPrefix.valid && len(rawPrefix.messageHashes) > 0 {
+			if relay.noticesByMessage == nil {
+				relay.noticesByMessage = make(map[messageNoticeKey]string)
+			}
+			noticeReplay = make([]string, len(rawPrefix.messageHashes))
+			last := len(rawPrefix.messageHashes) - 1
+			for i, hash := range rawPrefix.messageHashes {
+				// Only messages that are already history are replayed. The
+				// trailing message belongs to this request and must still
+				// escalate turn/wall warnings.
+				if i < last {
+					noticeReplay[i] = relay.noticesByMessage[messageNoticeKey{position: i, hash: hash}]
+				}
+			}
+			if notice != "" {
+				relay.noticesByMessage[messageNoticeKey{position: last, hash: rawPrefix.messageHashes[last]}] = notice
+				noticeReplay[last] = notice
+			}
+		}
 	}
 	relay.mu.Unlock()
-	if r.URL.Path == "/v1/messages" && (notice != "" || relay.thinking != nil) {
-		body = transformRelayMessagesBody(body, notice, relay.thinking)
+	if isMessages {
+		body = transformRelayMessagesBody(body, notice, relay.thinking, noticeReplay)
+	}
+	var requestPrefix *RequestPrefix
+	if isMessages {
+		forwardedPrefix := fingerprintRequestBody(body)
+		relay.mu.Lock()
+		rawDiff := diffPrefixFingerprint(relay.prevRawPrefix, rawPrefix, relay.hasRawPrefix)
+		forwardedDiff := diffPrefixFingerprint(relay.prevForwardedPrefix, forwardedPrefix, relay.hasForwardedPrefix)
+		if rawPrefix.valid {
+			relay.prevRawPrefix = rawPrefix
+			relay.hasRawPrefix = true
+		}
+		if forwardedPrefix.valid {
+			relay.prevForwardedPrefix = forwardedPrefix
+			relay.hasForwardedPrefix = true
+		}
+		requestPrefix = &RequestPrefix{
+			Raw:         rawDiff,
+			Forwarded:   forwardedDiff,
+			KernelBreak: forwardedDiff.CacheBreak && !rawDiff.CacheBreak,
+		}
+		relay.mu.Unlock()
 	}
 	reqStart := time.Now()
-	if r.URL.Path == "/v1/messages" {
+	upstreamStart := time.Now()
+	var (
+		ttfbMs          int64
+		metricStatus    int
+		outTokens       int
+		usageStatus     string
+		inputTokens     int
+		cacheReadTokens int
+		cacheCreation   int
+		promptTokens    int
+		cacheMissExtra  *int
+		cacheMissStatus string
+	)
+	if isMessages {
 		defer func() {
 			dur := time.Since(reqStart)
+			if usageStatus == "" {
+				if metricStatus >= 200 && metricStatus < 300 {
+					usageStatus = "unknown"
+					cacheMissStatus = "unknown"
+				} else {
+					usageStatus = "not_applicable"
+				}
+			}
 			relay.mu.Lock()
 			if dur > relay.maxReqDur {
 				relay.maxReqDur = dur
 			}
+			m := RequestMetric{
+				WallMs:              dur.Milliseconds(),
+				TTFBMs:              ttfbMs,
+				Status:              metricStatus,
+				OutputTokens:        outTokens,
+				InputTokens:         inputTokens,
+				CacheReadTokens:     cacheReadTokens,
+				CacheCreationTokens: cacheCreation,
+				PromptTokens:        promptTokens,
+				UsageStatus:         usageStatus,
+				CacheMissExtra:      cacheMissExtra,
+				CacheMissStatus:     cacheMissStatus,
+				Prefix:              requestPrefix,
+			}
+			if relay.toolResultMaxChars > 0 {
+				br := budgetReport
+				br.Enabled = true
+				br.MaxChars = relay.toolResultMaxChars
+				m.Budget = &br
+			}
+			relay.metrics = recordRequestMetric(relay.metrics, m)
+			relay.metricsTotal++
 			relay.mu.Unlock()
 		}()
 	}
@@ -859,10 +1124,17 @@ func (relay *modelRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := relay.client.Do(out)
 	if err != nil {
+		if r.Context().Err() == nil {
+			relay.noteUpstreamTransient(http.StatusBadGateway, 0)
+		}
 		http.Error(w, "bad gateway", http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
+	metricStatus = resp.StatusCode
+	if transientStatuses[resp.StatusCode] {
+		relay.noteUpstreamTransient(resp.StatusCode, parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()))
+	}
 	for _, name := range []string{"Content-Type", "Request-Id", "Retry-After"} {
 		if value := resp.Header.Get(name); value != "" {
 			w.Header().Set(name, value)
@@ -870,14 +1142,46 @@ func (relay *modelRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(resp.StatusCode)
 	var usageTap *relayUsageTap
-	if r.URL.Path == "/v1/messages" && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+	if isMessages && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		usageTap = newRelayUsageTap(resp.Header.Get("Content-Type"))
 		defer func() {
-			if used := usageTap.Finish(); used.TotalTokens > 0 {
+			used, known := usageTap.Finish()
+			outTokens = used.CompletionTokens
+			if !known {
+				usageStatus = "unknown"
+				cacheMissStatus = "unknown"
 				relay.mu.Lock()
-				addTokenUsage(&relay.usage, used)
+				if relay.hasPrevPrompt {
+					// The next request cannot be compared to an unobserved
+					// prompt as if the chain were intact.
+					relay.prevPromptStale = true
+				}
 				relay.mu.Unlock()
+				return
 			}
+			usageStatus = "known"
+			inputTokens = used.PromptTokens
+			cacheReadTokens = used.CacheReadTokens
+			cacheCreation = used.CacheCreationTokens
+			promptTokens = used.PromptTokens + used.CacheReadTokens + used.CacheCreationTokens
+			relay.mu.Lock()
+			if used.TotalTokens > 0 {
+				addTokenUsage(&relay.usage, used)
+			}
+			switch {
+			case !relay.hasPrevPrompt:
+				cacheMissStatus = "no_previous"
+			case relay.prevPromptStale:
+				cacheMissStatus = "previous_unknown"
+			default:
+				miss := max(0, relay.prevPromptTokens-used.CacheReadTokens)
+				cacheMissExtra = &miss
+				cacheMissStatus = "known"
+			}
+			relay.prevPromptTokens = promptTokens
+			relay.hasPrevPrompt = true
+			relay.prevPromptStale = false
+			relay.mu.Unlock()
 		}()
 	}
 	flusher, _ := w.(http.Flusher)
@@ -885,6 +1189,9 @@ func (relay *modelRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for {
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
+			if ttfbMs == 0 {
+				ttfbMs = time.Since(upstreamStart).Milliseconds()
+			}
 			if relay.watch != nil {
 				relay.watch.touch()
 			}
@@ -1099,14 +1406,15 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 		}
 	}
 	relay := &modelRelay{
-		upstream:       upstream,
-		key:            key,
-		models:         models,
-		expectedToken:  sessionToken,
-		maxTurns:       maxTurns,
-		startedAt:      time.Now(),
-		sessionTimeout: sessionTimeout,
-		thinking:       pool.Thinking,
+		upstream:           upstream,
+		key:                key,
+		models:             models,
+		expectedToken:      sessionToken,
+		maxTurns:           maxTurns,
+		startedAt:          time.Now(),
+		sessionTimeout:     sessionTimeout,
+		thinking:           pool.Thinking,
+		toolResultMaxChars: pool.AgentToolResultMaxChars,
 		client: &http.Client{
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
@@ -1157,23 +1465,21 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 	}
 	prompt := req.SystemPrompt + "\n\n" + req.UserPrompt
 	audit := auditFrom(ctx)
-	audit.RequestSHA256 = sha256Hex([]byte(prompt))
+	audit.RequestSHA256 = SHA256Hex([]byte(prompt))
 	stdout, stderr := &cappedBuffer{limit: agentMaxStdout}, &cappedBuffer{limit: agentMaxStderr}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = strings.NewReader(prompt), io.Writer(stdout), stderr
 	if relay.watch != nil {
 		cmd.Stdout = activityWriter{w: stdout, watch: relay.watch}
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// The group is killed outright on the deadline: a background process in a
 	// non-interactive shell ignores SIGINT, so a graceful signal would let it
 	// outlive the session. Nothing is lost by this now, because the streaming
 	// output has already written each turn as it happened.
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
-	cmd.WaitDelay = 2 * time.Second
+	procenv.ConfigureProcessGroup(cmd)
+	sessionStart := time.Now()
 	runErr := cmd.Run()
-	if cmd.Process != nil {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
+	sessionWallMs := time.Since(sessionStart).Milliseconds()
+	procenv.KillProcessGroup(cmd)
 	// Let any in-flight relay ServeHTTP defer finish recording usage before
 	// reading relay counters, while bounding shutdown so a stalled upstream
 	// never delays return.
@@ -1182,13 +1488,19 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 	shutdownCancel()
 	_ = server.Close()
 	raw := stdout.Bytes()
-	audit.ResponseSHA256 = sha256Hex(raw)
+	audit.ResponseSHA256 = SHA256Hex(raw)
 	audit.ResponseBytes = int64(len(raw))
 	if cmd.ProcessState != nil {
 		resp.ExitCode = cmd.ProcessState.ExitCode()
 	}
 	relay.mu.Lock()
-	requests, violations, relayUsage := relay.requests, relay.violations, relay.usage
+	messageRequests := relay.messageRequests
+	countTokenRequests := relay.countTokenRequests
+	violations, relayUsage := relay.violations, relay.usage
+	relayMetrics := slices.Clone(relay.metrics)
+	relayMetricsTotal := relay.metricsTotal
+	budgetReport := relay.resultBudgetReport
+	budgetMaxChars := relay.toolResultMaxChars
 	relay.mu.Unlock()
 	stream := parseAgentStreamWithWorkDir(raw, req.Agent.WorkDir)
 	// Partial counters and in-domain assistant notes are attached before any
@@ -1200,7 +1512,13 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 	if (!stream.Completed || resp.Usage.TotalTokens == 0) && relayUsage.TotalTokens > resp.Usage.TotalTokens {
 		resp.Usage = relayUsage
 	}
-	resp.Agent = &AgentRun{Turns: stream.Turns, ModelRequests: requests, Subtype: stream.Subtype}
+	telemetry := buildAgentTelemetry(messageRequests, countTokenRequests, stream, relayMetrics, resp.Usage, budgetReport, budgetMaxChars)
+	telemetry.SessionWallMs = sessionWallMs
+	telemetry.RequestMetricsTotal = relayMetricsTotal
+	if id := runid.FromContext(ctx); id != "" {
+		telemetry.WorkerRunID = id
+	}
+	resp.Agent = &AgentRun{Turns: stream.Turns, ModelRequests: messageRequests, Subtype: stream.Subtype, Telemetry: telemetry}
 	stopErr := agentStopError(ctx, sessionCtx, idleMode)
 	if stopErr != nil && !stream.Completed {
 		resp.Agent.StopReason = agentStopReason(stopErr, idleMode)
@@ -1224,9 +1542,18 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 		if stopErr != nil {
 			return resp, stopErr
 		}
+		// A transient upstream failure before the agent completed any turn is
+		// the only agent failure eligible for a pool switch; a session that
+		// already produced turns is never replayed wholesale.
+		if status, retryAfter, saw := relay.transientUpstream(); saw && stream.Turns == 0 {
+			return resp, fmt.Errorf("inner agent early upstream transient: %w", &UpstreamHTTPError{
+				Status:     status,
+				RetryAfter: retryAfter,
+			})
+		}
 		return resp, errors.New("inner agent execution failed")
 	}
-	if len(stream.Models) == 0 || requests == 0 {
+	if len(stream.Models) == 0 || messageRequests == 0 {
 		return resp, errors.New("POLICY_DENIED: agent reported no whitelisted model")
 	}
 	audit.HTTPStatus = http.StatusOK

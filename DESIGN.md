@@ -69,7 +69,7 @@ flowchart TB
 |---|---|---|---|
 | `list_assets` | 全部已注册资产 | 只读；自动脱敏文档标题数字/路径/链接 | `assets[]`, `max_worker_calls` |
 | `l2_worker_run` (`research`) | `repo`（含只读仓） | 路由 `mode_pools.research` 或 `default_pool`；`pool` 覆写受 `mode_allowed_pools.research` 约束 | `findings[]`, `redaction_gate` |
-| `l2_worker_run` (`doc`) | `doc`（`controlled_docs` 内） | 路由 `mode_pools.doc` 或 `doc_pool`；脱敏拦截时按 `mode_fallback_pools.doc` 换池重跑 1 次 | `verification.doc_gate`（`passed`, `revision`, `protected_intact`, `readback_ok`, `craft_passed`, `card_count`） |
+| `l2_worker_run` (`doc`) | `doc`（`controlled_docs` 内） | 路由 `mode_pools.doc` 或 `doc_pool`；写入前脱敏拦截时按 `mode_fallback_pools.doc` 换池重跑 1 次；同 doc 提交进程内排队 | `verification.doc_gate`（`committed`, `passed` 仅完整性，`revision`, `changed_sections`, `protected_intact`, `readback_ok`, `warnings[]`；对账回执另含 `reconcile_required`, `failure_stage`, `applied_count`, `write_unknown`, `commit_code`；零写入冲突以 `DOC_BASE_CHANGED` 错误携带 `current_revision`, `conflict_sections`；`craft_passed`/`card_count` 默认 advisory，`doc_craft_enforce=true` 才硬门禁） |
 | `l2_worker_run` (`code`) | 可写 `repo`（排除 `read_only_refs`） | 路由 `mode_pools.code` 或 `default_pool`；`mode_allowed_pools.code` 锁定可选池；注入 `repo_allowed_paths` | `verification`（`modified_files`, `reverted_count`, `stripped_count`, `harvest_applied`, `diff_stat`, `test_run_summary`, `stripped_artifacts`） |
 
 ### 外部配置结构（`config.yaml`）
@@ -113,7 +113,7 @@ sequenceDiagram
 
 *图 2：Persona 与 BotMux 复用同一常驻 `l1.sock` 协议面，宿主本体无需改动代码。*
 
-- **Persona 扩展**：[persona-extension.json](persona-extension.json)（`0.3.6`）直接声明 `persona-asset-kernel mcp-bridge --socket-env ASSET_KERNEL_L1_SOCKET` 与 `allow: ["list_assets", "l2_worker_run"]`，通过 [prompts/instructions.md](prompts/instructions.md) 与 [skills/asset-kernel/SKILL.md](skills/asset-kernel/SKILL.md) 约束调用习惯。
+- **Persona 扩展**：[persona-extension.json](persona-extension.json)（版本与 `internal/version` 单一来源一致）直接声明 `persona-asset-kernel mcp-bridge --socket-env ASSET_KERNEL_L1_SOCKET` 与 `allow: ["list_assets", "l2_worker_run"]`，通过 [prompts/instructions.md](prompts/instructions.md) 与 [skills/asset-kernel/SKILL.md](skills/asset-kernel/SKILL.md) 约束调用习惯。
 - **BotMux 插件**：[integrations/botmux/index.mjs](integrations/botmux/index.mjs) 在 `beforeAgentSpawn` 中为 `claude-code`、`codex`、`antigravity`、`pi` 构造精准遮罩——Linux 使用 `bwrap --dev-bind / / --unshare-pid --proc /proc --die-with-parent`，macOS 使用 `/usr/bin/sandbox-exec` Seatbelt Profile（隐藏受控路径、受控凭据、受控环境变量、插件配置与 `l2.sock`，仅开放 `l1.sock`），并保留全部 BotMux PR #5143 护栏（`PROTECTED_BOTMUX_ENV_KEYS`、内容寻址快照校验与宿主冲突 fail-closed 自检）。
 
 ## macOS（Darwin）原生适配

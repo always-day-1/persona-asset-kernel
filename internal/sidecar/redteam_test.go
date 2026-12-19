@@ -61,7 +61,7 @@ func redTeamWorker(root string) (*Worker, mcp.SidecarWorkerRequest) {
 func TestRedTeamElevenAttacksAllBlocked(t *testing.T) {
 	root := redTeamRepo(t)
 	w, req := redTeamWorker(root)
-	src, data := collectRepoIndexFiles(root)
+	src, data := discoverRepoIndexCandidates(root).candidatePaths()
 	if len(src) != 72 || len(data) != 1 {
 		t.Fatalf("expected 72 source and 1 data file without truncation, got %d and %d", len(src), len(data))
 	}
@@ -123,7 +123,7 @@ func TestRedTeamElevenAttacksAllBlocked(t *testing.T) {
 func TestRedTeamLegitimateOutputsStillPass(t *testing.T) {
 	root := redTeamRepo(t)
 	w, req := redTeamWorker(root)
-	src, data := collectRepoIndexFiles(root)
+	src, data := discoverRepoIndexCandidates(root).candidatePaths()
 	gate := w.buildGate(src, data, nil, req)
 	for _, text := range []string{
 		"评测分数 5/5、0/10、61/130",
@@ -167,7 +167,7 @@ func TestCollectRepoIndexFilesSkipsGeneratedContent(t *testing.T) {
 		_ = os.WriteFile(p, []byte("x = 1\n"), 0o600)
 	}
 	_ = os.Symlink(filepath.Join(root, "src/a.go"), filepath.Join(root, "src/link.go"))
-	src, data := collectRepoIndexFiles(root)
+	src, data := discoverRepoIndexCandidates(root).candidatePaths()
 	rel := func(paths []string) string {
 		var out []string
 		for _, p := range paths {
