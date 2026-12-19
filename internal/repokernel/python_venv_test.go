@@ -15,22 +15,171 @@ import (
 	"testing"
 )
 
-// findHostPythonForVenv picks a real host python3 executable suitable for
-// creating a clean `python3 -m venv --without-pip` without user-HOME wrapper
-// symlinks that do not exist inside a Linux bwrap mount namespace.
+func isUnsupportedXcodePythonPath(p string) bool {
+	if runtime.GOOS != "darwin" || p == "" {
+		return false
+	}
+	lower := strings.ToLower(filepath.Clean(p))
+	return lower == "/applications" || strings.HasPrefix(lower, "/applications/")
+}
+
+func resolvedPythonExecutableAndBase(py string) (realExec, realBase string, ok bool) {
+	// Query os.path.realpath(sys.executable) and os.path.realpath(sys.base_prefix)
+	// so Apple's /usr/bin/python3 xcrun shim reports whether it delegates into
+	// /Applications/Xcode.app or /Library/Developer/CommandLineTools, and broken
+	// or unconfigured shims are rejected cleanly.
+	out, err := exec.Command(py, "-c", "import os, sys; print(os.path.realpath(sys.executable)); print(os.path.realpath(sys.base_prefix))").Output()
+	if err != nil {
+		return "", "", false
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(lines) < 2 {
+		return "", "", false
+	}
+	realExec = strings.TrimSpace(lines[0])
+	realBase = strings.TrimSpace(lines[1])
+	return realExec, realBase, realExec != "" && realBase != ""
+}
+
+func parsePython3MinorInt(s string) (int, bool) {
+	if len(s) == 0 || len(s) > 3 {
+		return 0, false
+	}
+	n := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+		n = n*10 + int(s[i]-'0')
+	}
+	return n, true
+}
+
+func darwinVersionedPythonCandidates(dir string) []string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	type verCand struct {
+		minor int
+		path  string
+	}
+	var found []verCand
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, "python3.") {
+			continue
+		}
+		minor, ok := parsePython3MinorInt(strings.TrimPrefix(name, "python3."))
+		if !ok {
+			continue
+		}
+		found = append(found, verCand{minor: minor, path: filepath.Join(dir, name)})
+	}
+	slices.SortFunc(found, func(a, b verCand) int {
+		if a.minor != b.minor {
+			return b.minor - a.minor
+		}
+		return strings.Compare(a.path, b.path)
+	})
+	out := make([]string, 0, len(found))
+	for _, f := range found {
+		out = append(out, f.path)
+	}
+	return out
+}
+
+func darwinFrameworkPythonCandidates() []string {
+	const versionsDir = "/Library/Frameworks/Python.framework/Versions"
+	entries, err := os.ReadDir(versionsDir)
+	if err != nil {
+		return nil
+	}
+	type verCand struct {
+		minor int
+		path  string
+	}
+	var found []verCand
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, "3.") {
+			continue
+		}
+		minor, ok := parsePython3MinorInt(strings.TrimPrefix(name, "3."))
+		if !ok {
+			continue
+		}
+		found = append(found, verCand{minor: minor, path: filepath.Join(versionsDir, name, "bin", "python3")})
+	}
+	slices.SortFunc(found, func(a, b verCand) int {
+		if a.minor != b.minor {
+			return b.minor - a.minor
+		}
+		return strings.Compare(a.path, b.path)
+	})
+	out := make([]string, 0, len(found))
+	for _, f := range found {
+		out = append(out, f.path)
+	}
+	return out
+}
+
+// findHostPythonForVenv picks a real, explicitly supported host python3
+// executable suitable for creating a clean `python3 -m venv --without-pip`.
+// On Linux it prefers /usr/bin/python3 (avoiding user-HOME wrapper symlinks
+// outside the bwrap mount namespace). On Darwin it prefers explicitly supported
+// installs (Homebrew, Python.org framework, /usr/local, CommandLineTools) and
+// skips any interpreter (such as /usr/bin/python3 when xcode-select points to
+// Xcode.app) whose resolved executable traverses group-writable /Applications.
 func findHostPythonForVenv(t *testing.T) string {
 	t.Helper()
-	if _, err := os.Stat("/usr/bin/python3"); err == nil {
-		return "/usr/bin/python3"
+	if runtime.GOOS != "darwin" {
+		if _, err := os.Stat("/usr/bin/python3"); err == nil {
+			return "/usr/bin/python3"
+		}
+		p, err := exec.LookPath("python3")
+		if err != nil {
+			t.Skip("python3 unavailable on host")
+		}
+		if real, err := filepath.EvalSymlinks(p); err == nil {
+			return real
+		}
+		return p
 	}
-	p, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 unavailable on host")
+
+	var candidates []string
+	add := func(paths ...string) {
+		for _, p := range paths {
+			if p == "" || slices.Contains(candidates, p) {
+				continue
+			}
+			candidates = append(candidates, p)
+		}
 	}
-	if real, err := filepath.EvalSymlinks(p); err == nil {
-		return real
+	add("/opt/homebrew/bin/python3")
+	add(darwinVersionedPythonCandidates("/opt/homebrew/bin")...)
+	add(darwinFrameworkPythonCandidates()...)
+	add("/usr/local/bin/python3")
+	add(darwinVersionedPythonCandidates("/usr/local/bin")...)
+	add("/Library/Developer/CommandLineTools/usr/bin/python3")
+	if p, err := exec.LookPath("python3"); err == nil {
+		add(p)
 	}
-	return p
+	add("/usr/bin/python3")
+
+	for _, cand := range candidates {
+		info, err := os.Stat(cand)
+		if err != nil || info.IsDir() || info.Mode().Perm()&0o111 == 0 {
+			continue
+		}
+		realExec, realBase, ok := resolvedPythonExecutableAndBase(cand)
+		if !ok || isUnsupportedXcodePythonPath(realExec) || isUnsupportedXcodePythonPath(realBase) {
+			continue
+		}
+		return cand
+	}
+	t.Skip("no supported host python3 available outside unsupported /Applications (Xcode.app) layout")
+	return ""
 }
 
 func requireSandboxBinary(t *testing.T, k *Kernel) {
@@ -87,6 +236,7 @@ func assertNoPythonVenvLeakInCmd(t *testing.T, cmd *exec.Cmd, realVenv string) {
 
 func TestAgentSandboxMountsPythonVenvReadOnlyOffline(t *testing.T) {
 	pyHost := findHostPythonForVenv(t)
+	t.Logf("using supported host python3: %s", pyHost)
 	dir := initTempGitGoRepo(t, "")
 	realCtrl, err := canonicalDir(dir)
 	if err != nil {

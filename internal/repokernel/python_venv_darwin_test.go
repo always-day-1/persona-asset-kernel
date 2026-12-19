@@ -334,3 +334,81 @@ func TestDarwinPythonVenvVirtualEnvPreservedWithMatchingMountPrefix(t *testing.T
 		t.Fatalf("prefix-overlapping extra_ro_mounts /opt/python was clobbered: got %q, want %q", got, wantParent)
 	}
 }
+
+func TestDarwinPythonVenvRejectsXcodeLayoutBeforeSandboxLaunch(t *testing.T) {
+	// Verify helper classification of unsupported /Applications (Xcode.app) paths
+	// vs supported macOS Python installations.
+	for _, unsupported := range []string{
+		"/Applications/Xcode.app/Contents/Developer/usr/bin/python3",
+		"/applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/bin/python3.9",
+	} {
+		if !isUnsupportedXcodePythonPath(unsupported) {
+			t.Fatalf("expected %q to be classified as unsupported Xcode path", unsupported)
+		}
+	}
+	for _, supported := range []string{
+		"/opt/homebrew/Cellar/python-3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/bin/python3.14",
+		"/Library/Frameworks/Python.framework/Versions/3.12/bin/python3.12",
+		"/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/bin/python3.9",
+	} {
+		if isUnsupportedXcodePythonPath(supported) {
+			t.Fatalf("expected %q to be classified as supported macOS Python path", supported)
+		}
+	}
+
+	ctrlDir := initTempGitGoRepo(t, "")
+	base := t.TempDir()
+	realBase, err := canonicalDir(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	appsDir := filepath.Join(realBase, "Applications")
+	xcodeRoot := filepath.Join(appsDir, "Xcode.app", "Contents", "Developer")
+	xcodeUsrBin := filepath.Join(xcodeRoot, "usr", "bin")
+	xcodeFwVer := filepath.Join(xcodeRoot, "Library", "Frameworks", "Python3.framework", "Versions", "3.9")
+	xcodeFwBin := filepath.Join(xcodeFwVer, "bin")
+	for _, d := range []string{xcodeUsrBin, xcodeFwBin, filepath.Join(xcodeFwVer, "lib", "python3.9")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(xcodeFwBin, "python3.9"), []byte("#!/bin/sh\necho xcode\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../Library/Frameworks/Python3.framework/Versions/3.9/bin/python3.9", filepath.Join(xcodeUsrBin, "python3")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(appsDir, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(appsDir, 0o755) })
+
+	xcodeVenv := filepath.Join(realBase, "xcode-venv")
+	if err := os.MkdirAll(filepath.Join(xcodeVenv, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(xcodeUsrBin, "python3"), filepath.Join(xcodeVenv, "bin", "python3")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(xcodeVenv, "pyvenv.cfg"), []byte("home = "+xcodeUsrBin+"\nversion = 3.9.6\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := repoTestConfig(ctrlDir)
+	cfg.Gates.PythonVenv = xcodeVenv
+	k := New(cfg, nil)
+	requireSandboxBinary(t, k)
+	if k.HasPythonVenvConfigured() {
+		t.Fatal("HasPythonVenvConfigured() must be false for Xcode layout under 0775 Applications")
+	}
+
+	work := t.TempDir()
+	cmd, err := k.AgentLauncher(work, "")(context.Background(), nil, []string{"/bin/true"}, nil)
+	if err == nil {
+		t.Fatalf("expected SANDBOX_FAILED for Xcode layout, got cmd=%v", cmd.Args)
+	}
+	if !strings.Contains(err.Error(), "SANDBOX_FAILED") || !strings.Contains(err.Error(), "traverses group- or world-writable directory") {
+		t.Fatalf("unexpected Xcode layout launch error: %v", err)
+	}
+}
