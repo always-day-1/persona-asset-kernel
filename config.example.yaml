@@ -293,6 +293,12 @@ gates:
   # relying on host-path shebangs inside venv/bin/. For `--copies` virtualenvs backed
   # by a custom non-/usr Python, create the venv from the canonical `<prefix>/bin/python3`
   # path so `pyvenv.cfg` `home` remains resolvable inside the Linux sandbox.
+  # On macOS, supported base interpreters are Homebrew (/opt/homebrew, /usr/local),
+  # Python.org (/Library/Frameworks/Python.framework/Versions/3.*), Apple
+  # CommandLineTools (/Library/Developer/CommandLineTools), and non-group-writable
+  # custom prefixes; Xcode.app-bundled Python under group-writable /Applications
+  # (0775 root:admin, including /usr/bin/python3 when xcode-select points to
+  # Xcode.app) is intentionally rejected by directory trust rules.
   # python_venv: "/opt/venvs/project-offline"
   # Optional extra read-only runtime mounts (sandbox_target: host_source).
   # extra_ro_mounts:
