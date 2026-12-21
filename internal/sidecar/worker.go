@@ -4731,6 +4731,9 @@ func (e *defaultSessionExecutor) runCodeAgentInCopy(ctx context.Context, req mcp
 	if e.repo != nil && e.repo.HasRustConfigured() {
 		browserNote += " A read-only Rust toolchain is on PATH (cargo, rustc) with the host crate caches; CARGO_HOME and the build target directory are sandbox-temporary, so run cargo build and cargo test directly."
 	}
+	if e.repo != nil && e.repo.HasPythonVenvConfigured() {
+		browserNote += " A read-only offline Python virtualenv is on PATH (python3, VIRTUAL_ENV set, PIP_NO_INDEX=1); run Python tests directly with python3 -m pytest or python3 -m unittest without installing packages."
+	}
 
 	sandboxKind := "bwrap sandbox"
 	if runtime.GOOS == "darwin" {
