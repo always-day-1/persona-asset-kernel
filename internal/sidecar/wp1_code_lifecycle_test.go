@@ -64,19 +64,10 @@ func TestWP1CodeHarvestPublishAfterShortBudget(t *testing.T) {
 			if req.Agent != nil {
 				// Model work outlasts the short entry budget.
 				time.Sleep(700 * time.Millisecond)
-				cmd, err := req.Agent.Launch(context.Background(), nil, []string{"/bin/true"}, nil)
-				if err != nil {
+				copyPath = copyPathFromLaunch(t, req.Agent)
+				if err := os.WriteFile(filepath.Join(copyPath, "scripts", "shot.mjs"),
+					[]byte("export const wait = true;\n"), 0o644); err != nil {
 					t.Fatal(err)
-				}
-				for i := 0; i+2 < len(cmd.Args); i++ {
-					if cmd.Args[i] == "--bind" && cmd.Args[i+2] == "/work" {
-						copyPath = cmd.Args[i+1]
-						break
-					}
-				}
-				if copyPath != "" {
-					_ = os.WriteFile(filepath.Join(copyPath, "scripts", "shot.mjs"),
-						[]byte("export const wait = true;\n"), 0o644)
 				}
 				return llm.CompletionResponse{
 					Agent:      &llm.AgentRun{Turns: 3, ModelRequests: 3},

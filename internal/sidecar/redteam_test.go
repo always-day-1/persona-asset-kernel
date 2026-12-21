@@ -167,12 +167,13 @@ func TestCollectRepoIndexFilesSkipsGeneratedContent(t *testing.T) {
 		_ = os.WriteFile(p, []byte("x = 1\n"), 0o600)
 	}
 	_ = os.Symlink(filepath.Join(root, "src/a.go"), filepath.Join(root, "src/link.go"))
-	src, data := discoverRepoIndexCandidates(root).candidatePaths()
+	disc := discoverRepoIndexCandidates(root)
+	src, data := disc.candidatePaths()
 	rel := func(paths []string) string {
 		var out []string
 		for _, p := range paths {
-			r, _ := filepath.Rel(root, p)
-			out = append(out, r)
+			r, _ := filepath.Rel(disc.Root, p)
+			out = append(out, filepath.ToSlash(r))
 		}
 		return strings.Join(out, ",")
 	}

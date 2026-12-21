@@ -12,7 +12,7 @@ import (
 // worker_budget shown by list_assets must read that shared budget rather than
 // the per-connection counter, including after a reconnect.
 func TestOpusListAssetsBudgetReflectsInstanceBudget(t *testing.T) {
-	sockPath := filepath.Join(t.TempDir(), "run", "l1.sock")
+	sockPath := filepath.Join(shortSocketDir(t), "run", "l1.sock")
 	_, stopSrv, srvDone := startTestL1Server(t, sockPath, t.TempDir())
 	defer func() { stopSrv(); <-srvDone }()
 
