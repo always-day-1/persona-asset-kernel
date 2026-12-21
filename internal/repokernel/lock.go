@@ -26,7 +26,13 @@ func (k *Kernel) acquirePublishLock(root string) (func(), error) {
 		unlockMu()
 		return nil, err
 	}
-	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+	for {
+		err = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX)
+		if err != syscall.EINTR {
+			break
+		}
+	}
+	if err != nil {
 		_ = lockFile.Close()
 		unlockMu()
 		return nil, err

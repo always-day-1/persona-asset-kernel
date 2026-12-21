@@ -56,6 +56,10 @@ func TestPublishConfinementAndRollbackUnderConcurrentDirectorySwap(t *testing.T)
 			}
 		}
 	}()
+	defer func() {
+		stop.Store(true)
+		wg.Wait()
+	}()
 
 	rootInfo, err := os.Lstat(realRoot)
 	if err != nil {
