@@ -1,6 +1,6 @@
-import { accessSync, closeSync, constants as fsConstants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { accessSync, closeSync, constants as fsConstants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_CALL_TIMEOUT_MS, inspectKernel, instructionsFingerprint, preflightPolicy } from './mcp.mjs';
 
@@ -115,6 +115,98 @@ function isDarwinSystemAlias(path, real) {
     && (path === '/var' || path.startsWith('/var/')
       || path === '/tmp' || path.startsWith('/tmp/')
       || path === '/etc' || path.startsWith('/etc/'));
+}
+
+const MAX_TRUSTED_SYMLINK_HOPS = 16;
+
+/**
+ * Reports whether one ancestor symlink entry is strictly system-managed:
+ * the symlink itself is owned by root (uid 0) and resides inside a real
+ * directory owned by root with no group or world write bits (0o022), so a
+ * non-root user or same-UID L1 session cannot create, retarget, or rename it.
+ */
+export function isTrustedRootSymlinkEntry(linkInfo, parentInfo) {
+  if (!linkInfo || !parentInfo) return false;
+  return Boolean(
+    linkInfo.isSymbolicLink()
+    && linkInfo.uid === 0
+    && parentInfo.isDirectory()
+    && parentInfo.uid === 0
+    && (parentInfo.mode & 0o022) === 0,
+  );
+}
+
+/**
+ * Walks every path segment of dirPath left-to-right and verifies that every
+ * symlink traversed (including chained symlink targets) satisfies
+ * isTrustedRootSymlinkEntry. Returns the canonical real directory path when
+ * dirPath resolves cleanly to an existing directory through trusted root
+ * symlinks only; returns undefined otherwise.
+ */
+function resolveTrustedRootSymlinkDir(dirPath) {
+  if (typeof dirPath !== 'string' || !isAbsolute(dirPath) || hasNul(dirPath) || dirPath === sep) {
+    return undefined;
+  }
+  const queue = dirPath.split(sep).filter(Boolean);
+  let cur = sep;
+  let hops = 0;
+  while (queue.length > 0) {
+    const seg = queue.shift();
+    if (seg === '.') continue;
+    if (seg === '..') return undefined;
+    const next = join(cur, seg);
+    let info;
+    try {
+      info = lstatSync(next);
+    } catch {
+      return undefined;
+    }
+    if (info.isSymbolicLink()) {
+      let parentInfo;
+      try {
+        parentInfo = lstatSync(cur);
+      } catch {
+        return undefined;
+      }
+      if (!isTrustedRootSymlinkEntry(info, parentInfo)) {
+        return undefined;
+      }
+      hops++;
+      if (hops > MAX_TRUSTED_SYMLINK_HOPS) return undefined;
+      let rawTarget;
+      try {
+        rawTarget = readlinkSync(next);
+      } catch {
+        return undefined;
+      }
+      const targetPath = isAbsolute(rawTarget) ? rawTarget : resolve(cur, rawTarget);
+      if (hasNul(targetPath)) return undefined;
+      const expanded = targetPath.split(sep).filter(Boolean);
+      queue.unshift(...expanded);
+      cur = sep;
+      continue;
+    }
+    if (!info.isDirectory()) return undefined;
+    cur = next;
+  }
+  try {
+    const real = canonicalRealpath(dirPath);
+    return lstatSync(real).isDirectory() ? real : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Reports whether targetPath resolves to real traversing ONLY trusted system
+ * symlinks in its ancestors (Darwin /var|/tmp|/etc aliases or Linux root-owned
+ * system symlinks such as /home/<user> -> /srv/home/<user>). The leaf
+ * targetPath itself must already be verified non-symlink via O_DIRECTORY|O_NOFOLLOW.
+ */
+function hasOnlyTrustedSystemSymlinkAncestors(targetPath, real) {
+  if (real === targetPath || isDarwinSystemAlias(targetPath, real)) return true;
+  const parentReal = resolveTrustedRootSymlinkDir(dirname(targetPath));
+  return parentReal !== undefined && join(parentReal, basename(targetPath)) === real;
 }
 
 function checkedCanonicalPath(path, errMessage) {
@@ -742,7 +834,8 @@ function defaultL2TempRoots(config, home, rawEnv, shortL2TempRoot) {
   const envTemp = typeof rawEnv?.ASSET_KERNEL_L2_TEMP_ROOT === 'string' ? rawEnv.ASSET_KERNEL_L2_TEMP_ROOT.trim() : '';
   if (envTemp) roots.push({ path: envTemp, required: true });
   if (home && isAbsolute(home)) {
-    roots.push({ path: join(home, '.cache', 'persona-asset-kernel', 'l2-tmp'), required: true });
+    const trustedHome = resolveTrustedRootSymlinkDir(home) ?? home;
+    roots.push({ path: join(trustedHome, '.cache', 'persona-asset-kernel', 'l2-tmp'), required: true });
   }
   if (shortL2TempRoot) {
     roots.push({ path: shortL2TempRoot, required: true });
@@ -760,7 +853,7 @@ function defaultL2TempRoots(config, home, rawEnv, shortL2TempRoot) {
  * and fstatSync without mutating permissions: must be a real directory (not a
  * symlink or regular file), owned by the current user, with exact mode 0700
  * (rejecting both overly permissive modes such as 0755 and restrictive modes
- * such as 0500/0600).
+ * such as 0500/0600), and free of any non-system symlink ancestors.
  */
 export function verifyExistingSecureL2TempDir(targetPath) {
   if (typeof targetPath !== 'string' || !isAbsolute(targetPath) || hasNul(targetPath) || targetPath === sep) {
@@ -783,14 +876,18 @@ export function verifyExistingSecureL2TempDir(targetPath) {
     if ((st.mode & 0o777) !== 0o700) {
       throw Error('L2 temp root must have mode 0700');
     }
+    const real = canonicalRealpath(targetPath);
+    const realSt = lstatSync(real);
+    if (realSt.dev !== st.dev || realSt.ino !== st.ino) {
+      throw Error('L2 temp root identity changed during verification');
+    }
+    if (!hasOnlyTrustedSystemSymlinkAncestors(targetPath, real)) {
+      throw Error('L2 temp root must not traverse symlinks');
+    }
+    return real;
   } finally {
     closeSync(fd);
   }
-  const real = canonicalRealpath(targetPath);
-  if (real !== targetPath && !isDarwinSystemAlias(targetPath, real)) {
-    throw Error('L2 temp root must not traverse symlinks');
-  }
-  return real;
 }
 
 /**
@@ -800,10 +897,11 @@ export function verifyExistingSecureL2TempDir(targetPath) {
  * temp root fails closed immediately on launch.
  */
 function validateMandatoryL2TempRoots(l2TempRoots, home) {
+  const expandHome = resolveTrustedRootSymlinkDir(home) ?? home;
   for (const item of l2TempRoots) {
     const rawPath = typeof item === 'string' ? item : item?.path;
     if (!rawPath) continue;
-    const expanded = expand(rawPath, home);
+    const expanded = expand(rawPath, expandHome);
     if (!isAbsolute(expanded) || hasNul(expanded) || expanded === sep) {
       throw Error('L2 temp root unavailable; launch denied');
     }
@@ -824,7 +922,7 @@ function validateMandatoryL2TempRoots(l2TempRoots, home) {
       }
     } else {
       try {
-        resolveBoundaryPath(rawPath, home);
+        resolveBoundaryPath(rawPath, expandHome);
       } catch (err) {
         throw Error('L2 temp root unavailable; launch denied', { cause: err });
       }
@@ -857,7 +955,21 @@ export function ensureSecureL2TempDir(targetPath) {
       cur = parent;
     }
   }
-  const ancInfo = lstatSync(cur);
+  let ancInfo = lstatSync(cur);
+  if (missing.length === 0 && ancInfo.isSymbolicLink()) {
+    throw Error('L2 temp root must be a real directory, not a symlink or file');
+  }
+  if (missing.length > 0) {
+    const curReal = canonicalRealpath(cur);
+    if (curReal !== cur && !isDarwinSystemAlias(cur, curReal)) {
+      const trustedAnc = resolveTrustedRootSymlinkDir(cur);
+      if (!trustedAnc) {
+        throw Error('L2 temp root ancestor must be a real directory');
+      }
+      cur = trustedAnc;
+      ancInfo = lstatSync(cur);
+    }
+  }
   if (ancInfo.isSymbolicLink() || !ancInfo.isDirectory()) {
     throw Error('L2 temp root ancestor must be a real directory');
   }
@@ -889,14 +1001,18 @@ export function ensureSecureL2TempDir(targetPath) {
     if ((st.mode & 0o777) !== 0o700) {
       throw Error('L2 temp root must have mode 0700');
     }
+    const real = canonicalRealpath(targetPath);
+    const realSt = lstatSync(real);
+    if (realSt.dev !== st.dev || realSt.ino !== st.ino) {
+      throw Error('L2 temp root identity changed during creation');
+    }
+    if (!hasOnlyTrustedSystemSymlinkAncestors(targetPath, real)) {
+      throw Error('L2 temp root path changed during creation');
+    }
+    return real;
   } finally {
     closeSync(fd);
   }
-  const real = canonicalRealpath(targetPath);
-  if (real !== targetPath && !isDarwinSystemAlias(targetPath, real)) {
-    throw Error('L2 temp root path changed during creation');
-  }
-  return real;
 }
 
 /**
