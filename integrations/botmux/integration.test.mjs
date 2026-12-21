@@ -110,7 +110,7 @@ function startKernel(path, { serverName = 'persona-asset-kernel', tools = EXPECT
 }
 
 function shortTmpBase() {
-  return isDarwin && tmpdir().length > 40 ? '/private/tmp' : tmpdir();
+  return isDarwin ? '/private/tmp' : tmpdir();
 }
 
 function fixture() {
