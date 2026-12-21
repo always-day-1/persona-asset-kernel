@@ -29,10 +29,12 @@ func (w *stubSidecarWorker) Run(_ context.Context, req SidecarWorkerRequest) (Si
 	if w.fn != nil {
 		return w.fn(req)
 	}
+	// The production worker pre-normalizes CJK-glued slash prose, so the
+	// stub returns the legacy-wire-clean form it would deliver.
 	return SidecarWorkerResult{
 		Payload: map[string]any{
 			"status":  "OK",
-			"summary": "核实完成，策略/capture/fail 正常放行。",
+			"summary": "核实完成，策略、capture、fail 正常放行。",
 		},
 	}, nil
 }
@@ -174,6 +176,47 @@ func TestSidecarBudgetRoutingPermissionsAndCJKSlashPass(t *testing.T) {
 	assertToolErrorCode(t, sixth, "WORKER_CALL_BUDGET_EXCEEDED")
 }
 
+// TestSidecarFinalGateStrictByDefaultForCJKSlash pins the production default:
+// with strict_legacy_slash unset, a raw CJK-glued slash term that the legacy
+// wire auditor rejects never reaches L1 (the mcp_final gate fails closed),
+// while the context-free L1 backstop still does not treat it as a host path.
+// Only an explicitly non-strict gate lets it through.
+func TestSidecarFinalGateStrictByDefaultForCJKSlash(t *testing.T) {
+	raw := "核实完成，策略/capture/fail 正常放行。"
+	if !redaction.HasLeadingSlashPath(raw) {
+		t.Fatal("precondition: the legacy wire rule must hit the raw value")
+	}
+	cfg := newSidecarTestConfig()
+	if cfg.Sidecar.StrictLegacySlash {
+		t.Fatal("precondition: the test config must leave strict_legacy_slash unset")
+	}
+	worker := &stubSidecarWorker{fn: func(SidecarWorkerRequest) (SidecarWorkerResult, error) {
+		return SidecarWorkerResult{Payload: map[string]any{"status": "OK", "summary": raw}}, nil
+	}}
+	run := func(srv *Server) *rpcResponse {
+		msg, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+			"params": map[string]any{
+				"name":      "l2_worker_run",
+				"arguments": map[string]any{"mode": "research", "asset_ref": "repo_main", "task_brief": "inspect"},
+			},
+		})
+		return srv.HandleMessage(withSession(context.Background()), tier.L1, msg)
+	}
+	srv := NewServer(cfg, nil, nil, worker)
+	if srv.leaksToL1([]byte(`{"summary":"` + raw + `"}`)) {
+		t.Fatal("the L1 backstop must not classify CJK-glued prose as a host path")
+	}
+	assertToolErrorCode(t, run(srv), redaction.CodeBlocked)
+
+	loose := NewServer(cfg, nil, nil, worker)
+	loose.SetSidecarGate(redaction.New(redaction.Config{}))
+	resp := run(loose)
+	if resp == nil || resp.Error != nil || resp.Result.(map[string]any)["isError"] == true {
+		t.Fatalf("an explicitly non-strict gate is the documented looser baseline, got %+v", resp)
+	}
+}
+
 func TestSidecarOutboundGateBackstopBlocksLeakedWorkerPayload(t *testing.T) {
 	cfg := newSidecarTestConfig()
 	leakingWorker := &stubSidecarWorker{
@@ -297,7 +340,7 @@ func TestInitializeInstructionsCoverageFirstAndGapTargetedScheduling(t *testing.
 	}
 }
 
-func TestModeMaxWorkerCallsOnlyLowersSharedCap(t *testing.T) {
+func TestModeMaxWorkerCallsTracksEachModeIndependently(t *testing.T) {
 	s := &Server{cfg: &config.Config{Sidecar: config.SidecarConfig{
 		MaxWorkerCalls: 5,
 		ModeMaxWorkerCalls: map[string]int{
@@ -314,5 +357,31 @@ func TestModeMaxWorkerCallsOnlyLowersSharedCap(t *testing.T) {
 	budget := s.currentBudget(context.Background())
 	if budget.Max != 5 || budget.ModeMaxWorkerCalls["code"] != 3 || budget.ModeMaxWorkerCalls["doc"] != 2 {
 		t.Fatalf("unexpected mode budget: %+v", budget)
+	}
+
+	ctx := withSession(context.Background())
+	for i := 0; i < 3; i++ {
+		if _, ok := reserveWorkerCallForMode(ctx, 8, "research", 5); !ok {
+			t.Fatalf("research reservation %d failed", i+1)
+		}
+	}
+	if _, ok := reserveWorkerCallForMode(ctx, 8, "code", 3); !ok {
+		t.Fatal("code must not inherit research reservations")
+	}
+	if _, ok := reserveWorkerCallForMode(ctx, 8, "code", 3); !ok {
+		t.Fatal("second code reservation failed")
+	}
+	if _, ok := reserveWorkerCallForMode(ctx, 8, "code", 3); !ok {
+		t.Fatal("third code reservation failed")
+	}
+	if _, ok := reserveWorkerCallForMode(ctx, 8, "code", 3); ok {
+		t.Fatal("fourth code reservation must hit the code-only cap")
+	}
+	if got := currentWorkerCalls(ctx); got != 6 {
+		t.Fatalf("total used=%d want 6", got)
+	}
+	got := currentWorkerCallsByMode(ctx)
+	if got["research"] != 3 || got["code"] != 3 {
+		t.Fatalf("mode counts=%v want research=3 code=3", got)
 	}
 }

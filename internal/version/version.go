@@ -5,4 +5,4 @@
 package version
 
 // Version is the semantic version reported by the kernel and its bridge.
-const Version = "0.3.13"
+const Version = "0.3.14"

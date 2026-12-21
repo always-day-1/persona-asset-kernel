@@ -137,8 +137,10 @@ exit 0`
 	}
 	t.Setenv("SECRET", "host-only")
 	out, err := cmd.CombinedOutput()
-	if err != nil || strings.TrimSpace(string(out)) != "" {
-		t.Fatalf("sandbox escaped: %v %s", err, out)
+	// The host network is shared; the controlled tree, host home, capabilities
+	// and host environment are not.
+	if err != nil || strings.TrimSpace(string(out)) != "network-open" {
+		t.Fatalf("sandbox boundary drifted: %v %s", err, out)
 	}
 	if data, err := os.ReadFile(filepath.Join(work, "written")); err != nil || string(data) != "ok\n" {
 		t.Fatal("work copy is not writable")

@@ -156,8 +156,8 @@ func TestIdleModeBoundsBashBelowIdleLimit(t *testing.T) {
 	if got := envOf(pool, false); !strings.Contains(got, "BASH_MAX_TIMEOUT_MS=270000") || !strings.Contains(got, "BASH_DEFAULT_TIMEOUT_MS=120000") {
 		t.Fatalf("writable idle session lacks the Bash bound:\n%s", got)
 	}
-	if got := envOf(pool, true); strings.Contains(got, "BASH_MAX_TIMEOUT_MS") {
-		t.Fatal("read-only session got a Bash bound it cannot use")
+	if got := envOf(pool, true); !strings.Contains(got, "BASH_MAX_TIMEOUT_MS=270000") {
+		t.Fatalf("read-only idle session runs Bash too and needs the bound:\n%s", got)
 	}
 	pool.AgentTimeoutMode = config.AgentTimeoutModeWall
 	if got := envOf(pool, false); strings.Contains(got, "BASH_MAX_TIMEOUT_MS") {

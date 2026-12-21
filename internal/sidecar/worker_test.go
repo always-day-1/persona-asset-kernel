@@ -738,9 +738,15 @@ func TestWorkerCodeTimeoutHarvestsCopyBeforeCleanupAndStrictLegacySlash(t *testi
 	if !slices.Equal(ver["modified_files"].([]string), []string{"scripts/shot.mjs"}) || ver["timed_out"] != true || ver["synthesized"] != true {
 		t.Fatalf("expected harvested modified_files + timed_out + synthesized, got %+v", ver)
 	}
+	// WP1 stage 2: in strict mode the CJK-glued slash prose is normalized
+	// before the first inspection, so the run no longer spends a model rewrite
+	// round on it, and the delivered summary satisfies the legacy wire rule.
 	rg := res.Payload["redaction_gate"].(map[string]any)
-	if rg["rewrites"] != 1 {
-		t.Fatalf("expected StrictLegacySlash to trigger 1 self-healing rewrite, got %+v", rg)
+	if rg["rewrites"] != 0 {
+		t.Fatalf("expected strict pre-normalization to avoid the rewrite round, got %+v", rg)
+	}
+	if summary, _ := res.Payload["summary"].(string); legacyWireSlashRX.MatchString(summary) || !strings.Contains(summary, "策略、capture、fail") {
+		t.Fatalf("expected normalized legacy-clean summary, got %q", summary)
 	}
 	// Verify in-scope edit was actually published to repoDir BEFORE cleanup()!
 	got, _ := os.ReadFile(filepath.Join(repoDir, "scripts", "shot.mjs"))

@@ -52,7 +52,35 @@ const (
 		"ZERO raw JSON/YAML/CSV/log/trace records or literal key-value sequences copied from data or trace files, ZERO copied sentences from docs or markdown files, " +
 		"ZERO labeled entity IDs (tool/profile/session/trace/user/order IDs) or bare 12+ digit numbers, ZERO versioned resource keys (dotted name with version suffix), ZERO secret-like or canary tokens, ZERO long raw hex IDs (replace entities with anonymous labels such as tool A or item_01), " +
 		"ZERO host/sandbox absolute paths, ZERO URLs, ZERO internal hostnames, ZERO IPv4 addresses, ZERO emails, ZERO credentials. " +
-		"Avoid slash-joined prose words (use '、', commas, or spaces instead of '/') and write route prefixes without leading slashes (e.g. '@fs route' instead of '/@fs/'), keeping '/' ONLY inside clean repo-relative file paths."
+		"Avoid slash-joined prose words (use '、', commas, or spaces instead of '/') and write route prefixes without leading slashes (e.g. '@fs route' instead of '/@fs/'), keeping '/' ONLY inside clean repo-relative file paths. " +
+		"CROSS-FIELD DISCIPLINE: the gate also scans fields joined together, so keep summary to at most 3 sentences of conclusions and counts without strings of source identifiers, field names or call sequences; " +
+		"never repeat the same group of source field names or the same call sequence across summary and several findings; each finding puts at most one core anchor symbol, only in its symbol field, and its claim describes the mechanism in natural language."
+
+	// l2EvidenceAnchorDiscipline is the cross-task evidence contract shared by
+	// the built-in worker prompts. The host re-checks every anchor, so the
+	// worker cannot raise a verification status by assertion.
+	l2EvidenceAnchorDiscipline = "HOST EVIDENCE CHECK: the host re-checks each finding anchor (repo-relative path plus narrow line range, or section_id/source_ref) at this revision and downgrades any it cannot confirm (verified=false, no P0). " +
+		"Cite only anchors you actually read. If a conclusion depends on a predicate, branch or caller you did not read, mark it unverified and name that branch in gaps instead of concluding. " +
+		"Add permission-scoping or numeric default thresholds only when the request concerns permissions, deployment, concurrency or capacity. " +
+		"Tests that skip or return early for a missing database do not verify database behavior."
+
+	// l2ConditionalGuidance holds the cross-task rules that apply only when
+	// the request concerns them; none is a global template or length cap.
+	l2ConditionalGuidance = "CONDITIONAL RULES (apply only when the task concerns them): " +
+		"reviews label P0 only for a falsifiable blocking defect (data corruption, security or permission bypass, broken core contract, silent wrong result) and keep hardening as P1/P2, yet still report every question-required risk, as unverified when unproven, never dropping it; " +
+		"permission designs separate the current state from the least-privilege target and keep credentials and execution rights on the controlled side; " +
+		"incident handoffs mask sensitive identifiers, never invent contacts and route per the task's own constraints; proposals add a brief trade-off and minimal re-check steps. " +
+		"Lead with the conclusion and its anchors; skip repeated background."
+
+	// l2DocFindingsContract is the doc-mode findings shape the host
+	// docAnchorChecker verifies; a bare path is no doc anchor.
+	l2DocFindingsContract = "findings (array of {section_id, source_ref, claim, verified}; each finding carries at least one of section_id (a section_id from the inventory) or source_ref (a registered asset handle); a path alone is never a doc anchor; " +
+		"source_ref holds only a registered asset_ref copied verbatim (otherwise omit it), and local revision, block or history marks go into section_id or claim)"
+
+	// l2CoverageContract is the single per-question coverage shape every L2
+	// prompt asks for; the host reconcileCoverage merges entries by q.
+	l2CoverageContract = "When focus_questions are present, include a coverage array with one entry per question: {q: 1-based integer index into focus_questions (1..N; never omitted, never defaulted to 1), status: answered|partial|unverified, finding: 1-based findings index (omit when none)}. " +
+		"Each focus question is one atomic required item (an enumerated rule, handoff element, required branch or early-return path, or prohibition): mark it answered only with an evidence-backed finding and keep a real gap partial or unverified; the host downgrades an OK report that leaves any question without an entry to PARTIAL."
 )
 
 // SessionExecutor executes a single L2 worker session for research, doc, or code
@@ -71,6 +99,9 @@ type SessionOutput struct {
 	Agent       *llm.AgentRun
 	Synthesized bool
 	TimedOut    bool
+	// GitSummaryCommits counts the commits of the host git_summary injected
+	// into a read-only research session (0 when none was injected).
+	GitSummaryCommits int
 }
 
 // Worker implements mcp.SidecarWorker by combining:
@@ -89,7 +120,9 @@ type Worker struct {
 	customExec bool
 	// MinDocCards sets the minimum required self-contained visual cards for doc mode.
 	MinDocCards int
-	// StrictLegacySlash enables dual-check compatibility with legacy non-CJK-aware slash rules.
+	// StrictLegacySlash enables dual-check compatibility with legacy non-CJK-aware
+	// slash rules. NewWorker always enables it (redaction.StrictLegacySlashDefault);
+	// both the request gate and the pre-gate path policy read this one field.
 	StrictLegacySlash bool
 	// AuditLog receives one sanitized JSON line per pool fallback (default stderr).
 	AuditLog io.Writer
@@ -138,6 +171,9 @@ type gateBlockedError struct {
 	gate    *redaction.Gate
 	verdict redaction.Verdict
 	pool    string
+	// diag is the content-free fail-closed diagnostic (closed reasons, rule
+	// codes, field paths, counts) rebuilt by the MCP layer's closed schema.
+	diag map[string]any
 }
 
 func (e *gateBlockedError) Error() string { return redaction.CodeBlocked }
@@ -147,6 +183,10 @@ func (e *gateBlockedError) Error() string { return redaction.CodeBlocked }
 // only the report while the dirty section bodies persist would be unsafe.
 type docUpdatesBlockedError struct {
 	verdict redaction.Verdict
+	// sectionIDs are the blocked outline section ids; healAttempts counts
+	// the write-boundary self-heal rewrites tried (0 or 1).
+	sectionIDs   []string
+	healAttempts int
 }
 
 func (e *docUpdatesBlockedError) Error() string { return redaction.CodeBlocked }
@@ -228,9 +268,13 @@ func NewWorker(cfg *config.Config, docs *dockernel.Kernel, repo *repokernel.Kern
 		AuditLog:   os.Stderr,
 		now:        time.Now,
 		indexCache: newRepoIndexCache(),
+		// The outer legacy wire auditor always applies its slash rule, so the
+		// production worker is strict even when the host config leaves
+		// strict_legacy_slash unset.
+		StrictLegacySlash: redaction.EffectiveStrictLegacySlash(false),
 	}
 	if cfg != nil {
-		w.StrictLegacySlash = cfg.Sidecar.StrictLegacySlash
+		w.StrictLegacySlash = redaction.EffectiveStrictLegacySlash(cfg.Sidecar.StrictLegacySlash)
 		w.MinDocCards = cfg.Sidecar.MinDocCards
 		w.queueTimeout = time.Duration(cfg.Sidecar.WorkerQueueTimeoutSeconds) * time.Second
 		w.modelBudget = time.Duration(cfg.Sidecar.ModelPhaseBudgetSeconds) * time.Second
@@ -610,6 +654,10 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest, lc *
 		// paths observed during this run. They let the pre-gate normalizer
 		// collapse only known checkout prefixes, never arbitrary host trees.
 		runtimeRepoRoots []string
+		// evidence carries the host facts for the evidence_verify primitive:
+		// the tree findings' relative paths resolve against, the observed test
+		// receipts and the doc snapshot/preview of this exact revision.
+		evidence = evidenceInputs{mode: req.Mode, questions: len(req.FocusQuestions)}
 	)
 
 	if req.TargetPath != "" {
@@ -647,6 +695,7 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest, lc *
 		if err != nil {
 			return mcp.SidecarWorkerResult{}, err
 		}
+		evidence.codeRoot = req.TargetPath
 		recordAgentSessionTiming(&timing, out.Agent)
 		deterministicMeta = map[string]any{
 			"read_only_sandbox": true,
@@ -667,6 +716,9 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest, lc *
 			if out.Agent != nil && out.Agent.StopReason != "" {
 				deterministicMeta["stop_reason"] = out.Agent.StopReason
 			}
+		}
+		if out.GitSummaryCommits > 0 {
+			deterministicMeta["git_summary_commits"] = out.GitSummaryCommits
 		}
 	case "doc":
 		if w.docs == nil {
@@ -699,6 +751,10 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest, lc *
 			return mcp.SidecarWorkerResult{}, previewErr
 		}
 		docPreview = &preview
+		evidence.docSnap, evidence.docPreview, evidence.docUpdates = docSnap, docPreview, out.DocUpdates
+		if w.cfg != nil {
+			evidence.registered = registeredAssetRefs(w.cfg.Domains.RepoRefs, w.cfg.Domains.DocRefs)
+		}
 		deterministicMeta = buildDocGateMeta(preview, out)
 		markDocPrecheck(deterministicMeta, preview, w.MinDocCards)
 	case "code":
@@ -849,6 +905,11 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest, lc *
 				"executor":        "worktree_agent",
 			}
 			addCodeReceipt(deterministicMeta, harvestRes, resp.AgentTestRuns)
+			// The session total counts this call's delta only when it will
+			// be published; a discarded delta never accumulates.
+			if cum := plan.CumulativeDiffStat(ctx, publish); cum != nil {
+				deterministicMeta["cumulative_diff_stat"] = cum
+			}
 			if out.Agent != nil {
 				deterministicMeta["agent_turns"] = out.Agent.Turns
 				deterministicMeta["model_requests"] = out.Agent.ModelRequests
@@ -875,6 +936,9 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest, lc *
 			deterministicMeta["closure_ready"] = closureReady
 			closureEval = evaluateCodeClosure(harvestRes, resp.AgentTestRuns, synthesized, timedOut)
 			applyCodeClosureReceipt(deterministicMeta, closureEval)
+			evidence.codeRoot = workCopy
+			evidence.testRuns = resp.AgentTestRuns
+			evidence.hasTests = true
 		} else {
 			// Legacy in-place executor (HTTP/custom): the executor writes the
 			// target tree directly, so capture the pre-session dirt baseline
@@ -917,6 +981,9 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest, lc *
 				"delivery":        "published",
 			}
 			addCodeReceipt(deterministicMeta, harvestRes, nil)
+			if cum := w.repo.CumulativeDiffStat(ctx, validatedRoot); cum != nil {
+				deterministicMeta["cumulative_diff_stat"] = cum
+			}
 			if out.Executor != "" {
 				deterministicMeta["executor"] = out.Executor
 			}
@@ -924,6 +991,7 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest, lc *
 			// sequence, so a changed tree without runs is a missing-test blocker.
 			closureEval = evaluateCodeClosure(harvestRes, nil, out.Synthesized, out.TimedOut)
 			applyCodeClosureReceipt(deterministicMeta, closureEval)
+			evidence.codeRoot = req.TargetPath
 		}
 	default:
 		return mcp.SidecarWorkerResult{}, errors.New("UNSUPPORTED_MODE")
@@ -947,7 +1015,37 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest, lc *
 		// checked copy is what commitDoc sends to the provider.
 		writeGate := w.buildDocWriteGate(req, *docSnap)
 		if verdict := inspectDocUpdates(writeGate, out.DocUpdates); !verdict.Passed {
-			return mcp.SidecarWorkerResult{}, &docUpdatesBlockedError{verdict: verdict}
+			// At most one targeted rewrite of the blocked section bodies,
+			// re-inspected by the same write gate; protected-section checks
+			// and the atomic commit below are unchanged.
+			heal := w.healDocUpdates(ctx, req, docSnap.Sections, writeGate, out.DocUpdates, verdict)
+			w.emitGateAudit(req, redaction.SelfHealOutcome{AuditTrail: []map[string]any{{
+				"attempt":          heal.attempts,
+				"is_rewrite":       heal.attempts > 0,
+				"passed":           heal.healed,
+				"doc_updates_heal": heal.outcome,
+				"violation_count":  len(heal.verdict.Violations),
+				"decided_at":       time.Now().UTC().Format(time.RFC3339Nano),
+			}}})
+			if !heal.healed {
+				return mcp.SidecarWorkerResult{}, &docUpdatesBlockedError{
+					verdict:      heal.verdict,
+					sectionIDs:   blockedDocSections(heal.verdict, heal.checked, docSnap.Sections),
+					healAttempts: heal.attempts,
+				}
+			}
+			previewCtx, cancelPreview := lc.previewContext()
+			healedPreview, previewErr := w.docs.PreviewWorkspaceUpdates(previewCtx, *docSnap, heal.updates, w.MinDocCards)
+			cancelPreview()
+			if previewErr != nil {
+				return mcp.SidecarWorkerResult{}, previewErr
+			}
+			out.DocUpdates = heal.updates
+			docPreview = &healedPreview
+			evidence.docPreview, evidence.docUpdates = docPreview, out.DocUpdates
+			deterministicMeta = buildDocGateMeta(healedPreview, out)
+			markDocPrecheck(deterministicMeta, healedPreview, w.MinDocCards)
+			deterministicMeta["doc_gate"].(map[string]any)["write_gate_self_healed"] = true
 		}
 		values := make(map[string]string, len(out.DocUpdates))
 		for id, body := range out.DocUpdates {
@@ -1014,6 +1112,7 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest, lc *
 		w.cfg.Sidecar.TempRoot,
 		out.Executor == "worktree_agent",
 	)
+	pathPolicy.strictLegacySlash = w.StrictLegacySlash
 	if deterministicMeta != nil {
 		auditRecorder.addPathStats(pathPolicy.normalizePayload(gate, deterministicMeta))
 	}
@@ -1025,6 +1124,15 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest, lc *
 	// second source-index pass, and the MCP leaksToL1 backstop still runs.
 	candidate := buildCandidate(out.Payload, req, deterministicMeta)
 	auditRecorder.addPathStats(pathPolicy.normalizePayload(gate, candidate))
+	// Host mechanical verification on the normalized draft, before the full
+	// gate inspection: findings get closed host_check verdicts (monotonic
+	// downgrades only) and the receipt gains pure-integer counters.
+	if deterministicMeta != nil {
+		applyEvidenceVerify(candidate, deterministicMeta, evidence)
+	}
+	anchorStats := normalizeAnchoredFindingBoundaries(gate, candidate, pathPolicy)
+	auditRecorder.addPathStats(anchorStats)
+	ctx = withRuntimePathPolicy(ctx, pathPolicy)
 
 	maxRetries := w.cfg.Sidecar.MaxRedactionRetries
 	if maxRetries <= 0 {
@@ -1062,6 +1170,9 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest, lc *
 		// deterministic cleanup before the gate rechecks the whole payload.
 		auditRecorder.addPathStats(pathPolicy.normalizePayload(gate, rewritten))
 	}
+	// outboundSlim prunes a deep copy exactly as the post-gate slimming does,
+	// so the forwarded L1 predicate scans what can actually reach L1.
+	outboundSlim := func(view map[string]any) { slimCandidateReceipt(view, req, deterministicMeta) }
 	enforceStart := time.Now()
 	outcome := gate.EnforceWithRewrite(
 		candidate,
@@ -1070,6 +1181,12 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest, lc *
 		rewriteFn,
 		preserveCandidate,
 	)
+	if outcome.Passed {
+		// The frozen gate passed; apply the outer L1 unsafe-metadata predicate
+		// here so a hit is repaired (one bounded rewrite) instead of being
+		// rejected later without attribution.
+		w.healUnsafeMetadata(gate, &outcome, rewriteFn, preserveCandidate, rewriteMaxTokens, outboundSlim)
+	}
 	timing.GateEnforceMs = time.Since(enforceStart).Milliseconds()
 	timing.GateMs = timing.GateBuildMs + timing.GateEnforceMs
 	// Refresh the final timing into the gated receipt regardless of whether
@@ -1079,6 +1196,8 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest, lc *
 	}
 	w.emitGateAudit(req, outcome)
 	fallbackRepairUsed := false
+	quarantined := 0
+	summaryQuarantined := false
 	if !outcome.Passed {
 		// M3 cost fix: a gate block must NOT cold-start the whole research
 		// agent on another pool. Allow at most one tool-free draft repair on
@@ -1116,15 +1235,53 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest, lc *
 			if attempted {
 				w.auditFallback(req, fallbackPool, redaction.CodeBlocked, errors.New(redaction.CodeBlocked))
 			}
-			blockedErr := &gateBlockedError{
-				result:  mcp.SidecarWorkerResult{GateAttempts: outcome.Attempts, GateRewrites: outcome.Rewrites},
-				draft:   repairDraft,
-				gate:    gate,
-				verdict: outcome.LastVerdict,
-				pool:    req.Pool,
+			// Restricted monotonic quarantine: whole non-credential findings
+			// only, bounded share, forced PARTIAL and a complete re-run of the
+			// frozen gate. Anything else fails closed with a diagnostic.
+			q := quarantineFindings(func(p map[string]any) redaction.Verdict {
+				return inspectOutboundView(gate, p, outboundSlim)
+			}, req.Mode, repairDraft)
+			outcome.Attempts += q.attempts
+			w.emitGateAudit(req, redaction.SelfHealOutcome{AuditTrail: []map[string]any{{
+				"attempt":             outcome.Attempts,
+				"passed":              q.ok,
+				"quarantine":          true,
+				"quarantine_deny":     q.deny,
+				"findings_blocked":    q.blocked,
+				"summary_quarantined": q.summaryOnly,
+				"gate_deny_tier":      q.tier,
+				"violation_count":     len(q.verdict.Violations),
+				"decided_at":          time.Now().UTC().Format(time.RFC3339Nano),
+			}}})
+			if !q.ok {
+				verdict := q.verdict
+				if len(verdict.Violations) == 0 {
+					verdict = outcome.LastVerdict
+				}
+				blockedErr := &gateBlockedError{
+					result:  mcp.SidecarWorkerResult{GateAttempts: outcome.Attempts, GateRewrites: outcome.Rewrites},
+					draft:   repairDraft,
+					gate:    gate,
+					verdict: verdict,
+					pool:    req.Pool,
+					diag:    gateDiagnostic(q.reason, q.deny, verdict, q.total, q.blocked),
+				}
+				return mcp.SidecarWorkerResult{GateAttempts: outcome.Attempts, GateRewrites: outcome.Rewrites}, blockedErr
 			}
-			return mcp.SidecarWorkerResult{GateAttempts: outcome.Attempts, GateRewrites: outcome.Rewrites}, blockedErr
+			outcome.Passed = true
+			outcome.Payload = q.payload
+			outcome.FailClosed = false
+			quarantined = q.blocked
+			summaryQuarantined = q.summaryOnly
 		}
+	}
+	// Final host reconciliation on the gated payload: a rewrite cannot
+	// re-promote a finding the host refuted, and the counters describe the
+	// findings actually delivered. Only closed enums and integers change.
+	if verification, ok := outcome.Payload["verification"].(map[string]any); ok {
+		applyEvidenceVerify(outcome.Payload, verification, evidence)
+	} else {
+		applyEvidenceVerify(outcome.Payload, nil, evidence)
 	}
 	// Gate passed on the complete draft; now prune unrequested receipt sections
 	// (the final outbound shape matches the historical slimmed receipt).
@@ -1144,6 +1301,16 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest, lc *
 		// The publish writes uncommitted changes into the target tree; the
 		// clean snapshot is stale from this moment on. Drop it immediately.
 		w.invalidateRepoIndex(req.TargetPath)
+		// A synthesized-recovery receipt carries the pre-publish projection,
+		// which a size or LCS bound can make approximate; once the delta is
+		// on disk, rebind the session total to git's own numstat.
+		if out.Synthesized {
+			if verification, _ := outcome.Payload["verification"].(map[string]any); verification != nil {
+				if cum := w.repo.CumulativeDiffStat(writeCtx, req.TargetPath); cum != nil {
+					verification["cumulative_diff_stat"] = cum
+				}
+			}
+		}
 	}
 	if codePlan != nil {
 		// Reconcile the authoritative delivery receipt on the FINAL gated
@@ -1174,6 +1341,12 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest, lc *
 		"passed":   true,
 		"attempts": outcome.Attempts,
 		"rewrites": outcome.Rewrites,
+	}
+	if quarantined > 0 {
+		outcome.Payload["redaction_gate"].(map[string]any)["quarantined_findings"] = quarantined
+	}
+	if summaryQuarantined {
+		outcome.Payload["redaction_gate"].(map[string]any)["summary_quarantined"] = true
 	}
 	result = mcp.SidecarWorkerResult{Payload: outcome.Payload}
 	if docPreview != nil {
@@ -1215,7 +1388,7 @@ func (w *Worker) emitGateAudit(req mcp.SidecarWorkerRequest, outcome redaction.S
 		if ref := mcp.SafeAuditAssetRef(w.cfg, req.AssetRef); ref != "" {
 			ev["asset_ref"] = ref
 		}
-		for _, key := range []string{"attempt", "is_rewrite", "passed", "violation_count", "rules", "categories", "payload_sha256", "rewrite_error", "format_error", "format_reason", "truncated", "unchanged_rewrite", "fallback_repair", "pool", "decided_at"} {
+		for _, key := range []string{"attempt", "is_rewrite", "passed", "violation_count", "rules", "categories", "payload_sha256", "rewrite_error", "format_error", "format_reason", "truncated", "unchanged_rewrite", "fallback_repair", "pool", "decided_at", "unsafe_metadata", "quarantine", "quarantine_deny", "findings_blocked", "summary_quarantined", "gate_deny_tier", "doc_updates_heal"} {
 			if v, ok := entry[key]; ok {
 				ev[key] = v
 			}
@@ -1330,6 +1503,11 @@ func (w *Worker) commitDoc(ctx context.Context, req mcp.SidecarWorkerRequest, sn
 	}
 	meta := buildDocGateMeta(res, out)
 	meta["doc_gate"].(map[string]any)["committed"] = true
+	if prev, ok := payload["verification"].(map[string]any); ok {
+		if pg, ok := prev["doc_gate"].(map[string]any); ok && pg["write_gate_self_healed"] == true {
+			meta["doc_gate"].(map[string]any)["write_gate_self_healed"] = true
+		}
+	}
 	if res.RevisionRefreshes > 0 {
 		meta["doc_gate"].(map[string]any)["revision_refreshes"] = res.RevisionRefreshes
 	}
@@ -1432,7 +1610,12 @@ func addCodeReceipt(meta map[string]any, harvest repokernel.HarvestScopeResult, 
 		meta["stripped_artifacts"] = harvest.StrippedArtifacts
 	}
 	if len(runs) > 0 {
-		meta["test_run_summary"] = selectAuthoritativeTestRun(runs)
+		// Structured runs come only from the isolated-copy sandbox, which has
+		// no external database or replay environment.
+		auth := selectAuthoritativeTestRun(runs)
+		auth.EnvScope = testEnvSandboxIsolated
+		auth.HeadlineUnit = llm.HeadlineUnitOf(auth)
+		meta["test_run_summary"] = auth
 		meta["test_runs_observed"] = len(runs)
 		if len(runs) > 1 {
 			start := len(runs) - maxRecentTestRuns
@@ -1445,6 +1628,9 @@ func addCodeReceipt(meta map[string]any, harvest repokernel.HarvestScopeResult, 
 		}
 	}
 }
+
+// testEnvSandboxIsolated labels counts observed inside the isolated L2 copy.
+const testEnvSandboxIsolated = "sandbox_isolated"
 
 // codeClosureReady reports, from machine evidence only, that a code session
 // needs no separate verification-closure call: it finished on its own (not
@@ -1733,6 +1919,9 @@ func buildDocGateMeta(commitRes dockernel.WorkspaceCommitResult, out SessionOutp
 			"sections":         commitRes.Sections,
 			"warnings":         warnings,
 			"provider_reads":   commitRes.ProviderReadCalls,
+			// Pure-integer craft metrics of the changed sections, measured
+			// from the updates this verdict covers.
+			"doc_craft_metrics": dockernel.DocCraftMetricsFor(commitRes.ChangedSections, out.DocUpdates),
 		},
 	}
 	if commitRes.CommitCode != "" {
@@ -2453,8 +2642,12 @@ func applyLegacySlashNormalization(draft map[string]any, feedback []redaction.Re
 		if !ok {
 			continue
 		}
-		normalized, didChange := redaction.NormalizeLegacyProsePaths(raw)
-		if !didChange || normalized == raw {
+		// Same rewrite as the pre-gate normalizer, so a field the gate flags
+		// (summary included) gets the bare-route cleanup too. Host paths are
+		// already relativized by the caller where possible; residual ones stay
+		// for the gate because the rewrite never introduces a new host shape.
+		normalized, n := rewriteLegacyProseSlash(raw)
+		if n == 0 || normalized == raw {
 			continue
 		}
 		if setJSONFieldString(cloned, path, normalized) {
@@ -2477,8 +2670,8 @@ func applyDeterministicFeedbackRepairs(draft map[string]any, feedback []redactio
 // absolute paths (using g's registered repository-relative paths) before the
 // legacy slash normalization, so a host root can never be disguised as
 // '、'-joined prose.
-func applyDeterministicFeedbackRepairsWithGate(g *redaction.Gate, draft map[string]any, feedback []redaction.RewriteFeedbackItem) (map[string]any, bool) {
-	if relativized, ok := applyHostPathRelativization(g, draft, feedback); ok {
+func applyDeterministicFeedbackRepairsWithGate(g *redaction.Gate, draft map[string]any, feedback []redaction.RewriteFeedbackItem, policies ...*runtimePathPolicy) (map[string]any, bool) {
+	if relativized, ok := applyHostPathRelativization(g, draft, feedback, policies...); ok {
 		if more, ok := applyDeterministicFeedbackRepairs(relativized, feedback); ok {
 			return more, true
 		}
@@ -2608,11 +2801,56 @@ func directFieldPatches(parsed map[string]any, requested map[string]string) (map
 	return patches, len(patches) > 0
 }
 
+// rewriteCrossFieldDeCollisionRule replaces the keep-symbol-names boundary
+// when the gate matched source tokens across fields or as a token sequence:
+// keeping identifier runs in prose fields is what recombines into the match.
+const rewriteCrossFieldDeCollisionRule = "CROSS-FIELD DE-COLLISION RULE: this block happened because identifiers repeated across several fields (summary, claims, symbols) " +
+	"recombine into a consecutive protected source token sequence; deleting one field never fixes it. " +
+	"In every violating field rewrite embedded English source identifiers, struct or field names and call sequences as plain natural-language descriptions of the mechanism and its roles. " +
+	"Anchors already live in each finding's own path, lines and symbol fields: keep at most one core symbol there and never spell identifiers again in summary or claim text. Keep every conclusion and count."
+
+// rewriteCrossFieldEscalation is the final-attempt form of the de-collision
+// rule.
+const rewriteCrossFieldEscalation = "CROSS-FIELD ESCALATION: strip every English identifier string and field-name sequence from summary and claim text; " +
+	"keep only natural-language causal conclusions and numeric counts there."
+
+// hasCrossFieldOrTokenSmuggleFeedback reports whether any feedback item is a
+// cross-field recombination (boundary attribution, container or root path of
+// a source, data or document match) or a token-sequence smuggle match.
+// Credential items are excluded (they are deleted, never paraphrased), and so
+// are doc_updates section bodies, which carry no anchor fields.
+func hasCrossFieldOrTokenSmuggleFeedback(feedback []redaction.RewriteFeedbackItem) bool {
+	if pathOnlyCrossFieldFeedback(feedback) {
+		return false
+	}
+	for _, item := range feedback {
+		path := strings.TrimPrefix(strings.TrimSpace(item.FieldPath), "$.")
+		if item.Category == "credential" || path == "doc_updates" || strings.HasPrefix(path, "doc_updates.") || strings.HasPrefix(path, "doc_updates[") {
+			continue
+		}
+		rule := strings.ToUpper(item.RuleID)
+		if len(item.BoundaryFields) > 0 || strings.Contains(rule, "TOKEN_SMUGGLE") ||
+			strings.Contains(rule, "PROSE_SMUGGLE") || strings.Contains(rule, "ANCHOR_SEQUENCE") {
+			return true
+		}
+		switch denyTierOfPath(item.FieldPath, false) {
+		case denyTierCrossField:
+			return true
+		case denyTierRoot:
+			switch item.Category {
+			case "raw_source", "raw_trace", "doc_body":
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (w *Worker) rewriteBlockedPayload(ctx context.Context, pool string, rw redaction.RewriteRequest) (map[string]any, error) {
 	// Deterministic local repair is best-effort per field. A partial candidate
 	// is re-gated in full by EnforceWithRewrite; residual violations remain
 	// visible and drive the next patch/full-draft or cross-pool repair.
-	if repaired, ok := applyDeterministicFeedbackRepairsWithGate(rw.Gate, rw.Draft, rw.Feedback); ok {
+	if repaired, ok := applyDeterministicFeedbackRepairsWithGate(rw.Gate, rw.Draft, rw.Feedback, runtimePathPolicyFromContext(ctx)); ok {
 		return repaired, nil
 	}
 	patchFields, usePatchMode := collectPatchableFields(rw.Draft, rw.Feedback)
@@ -2629,38 +2867,268 @@ func (w *Worker) rewriteBlockedPayload(ctx context.Context, pool string, rw reda
 		"replace '/' between words with '、' or spaces and write route names without leading or trailing slashes (e.g. '@fs route', 'api route'), keeping '/' ONLY inside clean repo-relative file paths."
 	system += " TARGETED RULE BRIEF: rule_category_brief groups the violations by rule category with the exact field paths and a remediation for that category. " +
 		"Apply each category's remediation to exactly its listed fields, remove every reported occurrence (occurrences counts the matches inside a field, so fix all of them, not only the first), " +
-		"and never reintroduce removed content elsewhere. " +
-		"BOUNDARY: KEEP abstract architecture and mechanism conclusions (which module or symbol does what, call order, state transitions, causal chains, risks and decisions), " +
-		"repo-relative paths, symbol names, metrics, counts, rates and verification results, because none of them is protected content. " +
-		"REMOVE only the matched material: verbatim source lines or statements, raw trace or data records and their key-value sequences, copied document sentences, " +
+		"and never reintroduce removed content elsewhere. "
+	crossField := hasCrossFieldOrTokenSmuggleFeedback(rw.Feedback)
+	if crossField {
+		system += "BOUNDARY: KEEP abstract architecture and mechanism conclusions (which module does what, state transitions, causal chains, risks and decisions), " +
+			"repo-relative paths, line numbers, metrics, counts, rates and verification results. "
+	} else {
+		system += "BOUNDARY: KEEP abstract architecture and mechanism conclusions (which module or symbol does what, call order, state transitions, causal chains, risks and decisions), " +
+			"repo-relative paths, symbol names, metrics, counts, rates and verification results, because none of them is protected content. "
+	}
+	system += "REMOVE only the matched material: verbatim source lines or statements, raw trace or data records and their key-value sequences, copied document sentences, " +
 		"business or entity IDs, versioned resource keys, secret-like tokens and host-registered internal names (replace these with anonymous labels such as tool A or item_01). " +
 		"Replace the offending span inside a finding instead of deleting the finding, and never drop a verified conclusion because it describes a sensitive mechanism."
+	if crossField {
+		system += " " + rewriteCrossFieldDeCollisionRule
+	}
+	withMode := func(mode string) string {
+		out := system + mode
+		if rw.Round > 1 {
+			out += " RETRY ESCALATION (FINAL ATTEMPT): Your previous rewrite STILL triggered the listed violation(s). " +
+				"For EVERY remaining listed field_path, aggressively condense the value into ONE concise plain-language sentence (<= 120 chars) " +
+				"with ZERO code syntax (no =, :=, =>, (), {}, ;), ZERO backticks, ZERO quotes/excerpts, ZERO leading slashes, ZERO slash-joined prose words, " +
+				"ZERO long digit runs, ZERO hostnames, and ZERO literal source phrasing."
+			if crossField {
+				out += " " + rewriteCrossFieldEscalation
+			}
+		}
+		if note := strings.TrimSpace(rw.SystemNote); note != "" {
+			out += " " + note
+		}
+		return out
+	}
 
+	// A structural cross-field block is formed by joining several findings
+	// strings; the gate's boundary attribution names only leaves that also
+	// match on their own. Patching that partial set leaves the other
+	// contributors verbatim, so the seam survives every round. Rewrite the
+	// whole draft at once instead, degrading to a complete findings-leaf
+	// patch only when the draft cannot fit one completion.
+	if pathOnlyCrossFieldFeedback(rw.Feedback) {
+		if indexes := localizePathSeamFindings(rw.Gate, rw.Draft, rw.Feedback); len(indexes) > 0 {
+			fields := pathSeamFields(rw.Draft, indexes)
+			if len(indexes) <= 3 && len(fields) > 0 && len(fields) <= 6 {
+				return w.rewriteFieldPatchesWith(ctx, pool, rw,
+					withMode(rewritePathSeamMode),
+					fields,
+					patchRepairOptions{strict: true, maxCalls: 1, mode: rewriteModePatchPathSeam})
+			}
+		}
+		if scope, ok := crossFieldRewriteScopeOf(rw.Feedback); ok {
+			return w.rewriteCrossFieldDraft(ctx, pool, rw, scope,
+				func(mode string) string {
+					return withMode(mode + rewritePathSeamMode)
+				})
+		}
+	}
+	if scope, ok := crossFieldRewriteScopeOf(rw.Feedback); ok {
+		return w.rewriteCrossFieldDraft(ctx, pool, rw, scope, withMode)
+	}
 	if usePatchMode {
-		system += " FIELD PATCH OUTPUT MODE (CRITICAL): Only the fields in violating_fields failed the gate; all other fields already passed and will be preserved verbatim by the host. " +
-			"Return ONLY a compact JSON object of the form {\"patches\": {\"<exact_field_path>\": \"<clean rewritten string>\"}} containing EVERY key in violating_fields and NO other top-level keys. " +
-			"Every patch value MUST be a JSON string, never an object, array, number or null; properly escape quotes and newlines."
-	} else {
-		system += " FULL DRAFT MODE: Leave unlisted fields unchanged and return the complete repaired JSON object."
+		return w.rewriteFieldPatches(ctx, pool, rw, withMode(rewriteFieldPatchMode), patchFields)
 	}
-	if rw.Round > 1 {
-		system += " RETRY ESCALATION (FINAL ATTEMPT): Your previous rewrite STILL triggered the listed violation(s). " +
-			"For EVERY remaining listed field_path, aggressively condense the value into ONE concise plain-language sentence (<= 120 chars) " +
-			"with ZERO code syntax (no =, :=, =>, (), {}, ;), ZERO backticks, ZERO quotes/excerpts, ZERO leading slashes, ZERO slash-joined prose words, " +
-			"ZERO long digit runs, ZERO hostnames, and ZERO literal source phrasing."
+	recordRewriteMode(ctx, rewriteModeFullDraft, pool, rw.Round, len(draftOriginals(rw.Draft, rw.Feedback)), 0)
+	return w.rewriteFullDraft(ctx, pool, rw, withMode(rewriteFullDraftMode))
+}
+
+const rewriteFieldPatchMode = " FIELD PATCH OUTPUT MODE (CRITICAL): Only the fields in violating_fields failed the gate; all other fields already passed and will be preserved verbatim by the host. " +
+	"Return ONLY a compact JSON object of the form {\"patches\": {\"<exact_field_path>\": \"<clean rewritten string>\"}} containing EVERY key in violating_fields and NO other top-level keys. " +
+	"Every patch value MUST be a JSON string, never an object, array, number or null; properly escape quotes and newlines."
+
+const rewriteFullDraftMode = " FULL DRAFT MODE: Leave unlisted fields unchanged and return the complete repaired JSON object."
+
+// rewriteCrossFieldFullDraftMode replaces the full-draft mode text for a
+// structural cross-field block: the listed paths are only a partial
+// attribution of the joined match.
+const rewriteCrossFieldFullDraftMode = " CROSS-FIELD FULL DRAFT MODE: the block comes from text joined across several findings fields (and summary when listed), " +
+	"so the listed field paths are only a partial attribution of the match. Rewrite every narrative string inside findings (and summary when listed) together in one pass " +
+	"so no identifier or record run survives across field boundaries, and return the complete repaired JSON object. " +
+	"If you return {\"patches\": {...}} instead, include every findings string you changed. " +
+	"Never change status, mode, asset_ref, verification, or any finding's path, lines, verified flag or severity."
+
+// rewriteCrossFieldPatchMode is appended to the field-patch mode when the
+// cross-field draft is repaired leaf by leaf.
+const rewriteCrossFieldPatchMode = " CROSS-FIELD PATCH: violating_fields lists every findings string that joins into the blocked match; " +
+	"rewrite EACH of them and return every key with a changed value, even when a field looks harmless on its own."
+
+const rewritePathSeamMode = " PATH-SEAM REPAIR: the blocked text is a host-path boundary or an adjacent-finding seam. " +
+	"Rewrite only the requested non-anchor narrative leaves, remove unknown absolute-path fragments or add plain-language boundary punctuation, " +
+	"and never change path, lines, severity, verified, finding count or finding order. Do not repeat sensitive original text in the response, prompt, telemetry or logs."
+
+const rewriteModePatchPathSeam = "patch_path_seam"
+
+// crossFieldRewriteScope is the repair scope of a structural cross-field
+// block: every string leaf under findings, plus summary when a violation or
+// its boundary attribution names it.
+type crossFieldRewriteScope struct {
+	withSummary bool
+}
+
+// crossFieldLockedKeys are anchor, grading and status keys inside findings.
+// The widened scope never makes them writable; they stay writable only when
+// the gate attributed a violation to that exact leaf.
+var crossFieldLockedKeys = map[string]bool{
+	"path": true, "lines": true, "block_id": true, "section_id": true, "source_ref": true,
+	"verified": true, "severity": true, "priority": true, "level": true, "status": true,
+}
+
+func findingsScopePath(path string) bool {
+	return path == "findings" || jsonPathWithin("findings", path)
+}
+
+func summaryScopePath(path string) bool {
+	return path == "summary" || jsonPathWithin("summary", path)
+}
+
+// crossFieldRewriteScopeOf reports whether feedback is a structural
+// cross-field block over findings: a findings container or finding-object
+// hit, or a non-root hit carrying boundary attribution into findings. A root
+// item never triggers it on its own. Credential items (deleted, never
+// paraphrased) and doc_updates section bodies keep the historical repair.
+func crossFieldRewriteScopeOf(feedback []redaction.RewriteFeedbackItem) (crossFieldRewriteScope, bool) {
+	var scope crossFieldRewriteScope
+	hit := false
+	for _, item := range feedback {
+		path := normalizePatchPath(item.FieldPath)
+		if item.Category == "credential" || path == "doc_updates" || jsonPathWithin("doc_updates", path) {
+			return crossFieldRewriteScope{}, false
+		}
+		boundaryInFindings := false
+		for _, raw := range item.BoundaryFields {
+			bp := normalizePatchPath(raw)
+			if summaryScopePath(bp) {
+				scope.withSummary = true
+			}
+			if findingsScopePath(bp) {
+				boundaryInFindings = true
+			}
+		}
+		if path == "" || path == "$" {
+			continue
+		}
+		switch {
+		case denyTierOfPath(path, false) == denyTierCrossField:
+			hit = true
+		case len(item.BoundaryFields) > 0 && (findingsScopePath(path) || boundaryInFindings):
+			hit = true
+			if summaryScopePath(path) {
+				scope.withSummary = true
+			}
+		}
 	}
-	if note := strings.TrimSpace(rw.SystemNote); note != "" {
-		system += " " + note
+	return scope, hit
+}
+
+// leaves returns every writable string leaf of the scope in gate path
+// spelling, plus every leaf the gate attributed directly.
+func (s crossFieldRewriteScope) leaves(draft map[string]any, feedback []redaction.RewriteFeedbackItem) map[string]string {
+	out := map[string]string{}
+	normalized, err := cloneJSONMap(draft)
+	if err != nil || normalized == nil {
+		return out
 	}
-	if usePatchMode {
-		return w.rewriteFieldPatches(ctx, pool, rw, system, patchFields)
+	if findings, ok := normalized["findings"]; ok {
+		collectCrossFieldLeaves(findings, "findings", out)
 	}
-	return w.rewriteFullDraft(ctx, pool, rw, system)
+	if s.withSummary {
+		collectCrossFieldLeaves(normalized["summary"], "summary", out)
+	}
+	for _, item := range feedback {
+		for _, raw := range append([]string{item.FieldPath}, item.BoundaryFields...) {
+			path := normalizePatchPath(raw)
+			if path == "" || path == "$" || path == patchStatusPath {
+				continue
+			}
+			if val, ok := getJSONFieldString(normalized, path); ok {
+				out[path] = val
+			}
+		}
+	}
+	return out
+}
+
+func collectCrossFieldLeaves(node any, prefix string, out map[string]string) {
+	switch v := node.(type) {
+	case string:
+		out[prefix] = v
+	case map[string]any:
+		for k, child := range v {
+			if crossFieldLockedKeys[k] {
+				continue
+			}
+			collectCrossFieldLeaves(child, prefix+"."+k, out)
+		}
+	case []any:
+		for i, child := range v {
+			collectCrossFieldLeaves(child, prefix+"["+strconv.Itoa(i)+"]", out)
+		}
+	}
+}
+
+func pathSeamFields(draft map[string]any, indexes []int) map[string]string {
+	out := map[string]string{}
+	findings, ok := draft["findings"].([]any)
+	if !ok {
+		return out
+	}
+	for _, index := range indexes {
+		if index < 0 || index >= len(findings) {
+			continue
+		}
+		collectCrossFieldLeaves(findings[index], "findings["+strconv.Itoa(index)+"]", out)
+	}
+	return out
+}
+
+func singleContainerExpansion(rw redaction.RewriteRequest, fields map[string]string) bool {
+	if len(rw.Feedback) != 1 || len(fields) <= 1 {
+		return false
+	}
+	path := normalizePatchPath(rw.Feedback[0].FieldPath)
+	if path == "" || path == "$" {
+		return false
+	}
+	if _, isString := getJSONFieldString(rw.Draft, path); isString {
+		return false
+	}
+	_, ok := expandContainerLeaves(rw.Draft, path)
+	return ok
+}
+
+// crossFieldDraftTooLarge reports a draft whose estimated output exceeds the
+// doubled full-draft budget; one completion would certainly truncate.
+func crossFieldDraftTooLarge(draft map[string]any, maxTokens int) bool {
+	raw, err := json.Marshal(draft)
+	return err != nil || estimateRewriteTokens(string(raw)) > maxTokens*2*6/10
+}
+
+// rewriteCrossFieldDraft repairs a structural cross-field block with one
+// atomic full-draft rewrite. An oversized or still truncated draft degrades
+// to a field-patch repair over every findings leaf (summary included when in
+// scope) in which each requested key must come back changed. Both share the
+// per-round completion cap; the result is re-gated in full by the caller.
+func (w *Worker) rewriteCrossFieldDraft(ctx context.Context, pool string, rw redaction.RewriteRequest, scope crossFieldRewriteScope, withMode func(string) string) (map[string]any, error) {
+	leaves := scope.leaves(rw.Draft, rw.Feedback)
+	calls := 0
+	if !crossFieldDraftTooLarge(rw.Draft, rw.MaxTokens) {
+		out, n, err := w.rewriteFullDraftScoped(ctx, pool, rw, withMode(rewriteCrossFieldFullDraftMode), leaves)
+		calls = n
+		recordRewriteMode(ctx, rewriteModeFullDraftCrossField, pool, rw.Round, len(leaves), 0)
+		if !errors.Is(err, ErrRewriteTruncated) || ctx.Err() != nil || len(leaves) == 0 {
+			return out, err
+		}
+	}
+	if len(leaves) == 0 {
+		return nil, &redaction.RewriteFormatError{Reason: "patch_unapplied"}
+	}
+	return w.rewriteFieldPatchesWith(ctx, pool, rw, withMode(rewriteFieldPatchMode+rewriteCrossFieldPatchMode), leaves,
+		patchRepairOptions{strict: true, usedCalls: calls, mode: rewriteModePatchFullLeaf})
 }
 
 // completeRewrite runs one tool-free rewrite completion and parses its JSON.
 // Truncation and unparseable output map to the gate's rewrite sentinels.
-func (w *Worker) completeRewrite(ctx context.Context, pool, system string, reqBody map[string]any, maxTokens, round int) (map[string]any, error) {
+func (w *Worker) completeRewrite(ctx context.Context, pool, system string, reqBody map[string]any, maxTokens, round int, trace rewriteTrace) (map[string]any, error) {
 	userBytes, err := json.Marshal(reqBody)
 	if err != nil {
 		return nil, err
@@ -2672,6 +3140,8 @@ func (w *Worker) completeRewrite(ctx context.Context, pool, system string, reqBo
 		MaxTokens:      maxTokens,
 		TraceTag:       fmt.Sprintf("sidecar-redaction-rewrite-%d", round),
 		FormatFeedback: jsonFormatFeedback,
+		TraceDenyTier:  trace.tier,
+		TraceUnchanged: trace.unchanged,
 	})
 	if err != nil {
 		if errors.Is(err, llm.ErrOutputTruncated) {
@@ -2731,7 +3201,7 @@ func (w *Worker) requestFieldPatchBatch(ctx context.Context, pool string, rw red
 		"rewrite_mode":        "field_patch",
 		"violating_fields":    sub,
 	}
-	parsed, err := w.completeRewrite(ctx, pool, system, reqBody, b.maxTokens, rw.Round)
+	parsed, err := w.completeRewrite(ctx, pool, system, reqBody, b.maxTokens, rw.Round, newRewriteTrace(feedback, sub))
 	if err != nil {
 		return patchBatchResult{err: err}
 	}
@@ -2798,17 +3268,54 @@ const maxWholeFieldFallbackFields = 3
 // sole string only for the one allow-listed field. It never bypasses the full
 // gate, and repeated unchanged/failed output still fails closed.
 func (w *Worker) rewriteFieldPatches(ctx context.Context, pool string, rw redaction.RewriteRequest, system string, fields map[string]string) (map[string]any, error) {
+	return w.rewriteFieldPatchesWith(ctx, pool, rw, system, fields, patchRepairOptions{mode: rewriteModePatchBoundary})
+}
+
+// patchRepairOptions selects the field-patch contract. strict requires every
+// requested key to come back changed: a missing or unchanged key is failed,
+// re-requested in a split batch and then by a single-field salvage, all
+// within the per-round completion cap that usedCalls already drew from.
+type patchRepairOptions struct {
+	strict    bool
+	usedCalls int
+	mode      string
+	maxCalls  int
+}
+
+// splitFailedPatchBatch re-queues the failed paths of a strict batch: two
+// halves for several paths, a single-field salvage for one.
+func splitFailedPatchBatch(b patchBatch, paths []string, salvage map[string]bool) []patchBatch {
+	if len(paths) == 1 {
+		salvage[paths[0]] = true
+		return nil
+	}
+	mid := len(paths) / 2
+	return []patchBatch{
+		{paths: paths[:mid], maxTokens: b.maxTokens, escalated: b.escalated},
+		{paths: paths[mid:], maxTokens: b.maxTokens, escalated: b.escalated},
+	}
+}
+
+func (w *Worker) rewriteFieldPatchesWith(ctx context.Context, pool string, rw redaction.RewriteRequest, system string, fields map[string]string, opts patchRepairOptions) (map[string]any, error) {
 	queue := planPatchBatches(fields, rw.MaxTokens)
 	// A single in-budget batch keeps the historical one-call contract,
-	// including accepting a complete draft reply.
-	single := len(queue) == 1 && !queue[0].escalated
+	// including accepting a complete draft reply. Strict mode never accepts a
+	// whole draft in place of the requested keys.
+	single := !opts.strict && len(queue) == 1 && !queue[0].escalated
 	merged := map[string]any{}
 	failed := map[string]string{}
+	salvage := map[string]bool{}
+	missingKeys := 0
+	defer func() { recordRewriteMode(ctx, opts.mode, pool, rw.Round, len(fields), missingKeys) }()
 	var firstErr error
-	calls := 0
-	for len(queue) > 0 && calls < maxRewriteCallsPerRound && ctx.Err() == nil {
+	calls := opts.usedCalls
+	callLimit := maxRewriteCallsPerRound
+	if opts.maxCalls > 0 && opts.maxCalls < callLimit {
+		callLimit = opts.maxCalls
+	}
+	for len(queue) > 0 && calls < callLimit && ctx.Err() == nil {
 		wave := queue
-		if room := maxRewriteCallsPerRound - calls; len(wave) > room {
+		if room := callLimit - calls; len(wave) > room {
 			wave = wave[:room]
 		}
 		queue = queue[len(wave):]
@@ -2849,6 +3356,17 @@ func (w *Worker) rewriteFieldPatches(ctx context.Context, pool string, rw redact
 				if firstErr == nil {
 					firstErr = res.err
 				}
+				if opts.strict {
+					reason := redaction.RewriteFormatReason(res.err)
+					if reason == "" {
+						reason = "rewrite_error"
+					}
+					for _, path := range b.paths {
+						failed[path] = reason
+					}
+					queue = append(queue, splitFailedPatchBatch(b, b.paths, salvage)...)
+					continue
+				}
 				if len(fields) <= maxWholeFieldFallbackFields && redaction.RewriteFormatReason(res.err) == "patch_unapplied" {
 					for _, path := range b.paths {
 						failed[path] = "patch_unapplied"
@@ -2879,9 +3397,16 @@ func (w *Worker) rewriteFieldPatches(ctx context.Context, pool string, rw redact
 				// run the bounded whole-field salvage instead of returning the
 				// same hash directly to the gate.
 			}
+			var retry []string
 			for _, path := range b.paths {
 				val, ok := res.patches[path]
 				if !ok {
+					missingKeys++
+					if opts.strict {
+						// Strict: an omitted key is a failed field, never progress.
+						failed[path] = "missing_patch_key"
+						retry = append(retry, path)
+					}
 					// A partial patch that produced at least one valid field is
 					// merged normally; the next full-gate round sees the residual
 					// field. Only a wholly unapplicable response (res.err) or an
@@ -2889,16 +3414,51 @@ func (w *Worker) rewriteFieldPatches(ctx context.Context, pool string, rw redact
 					continue
 				}
 				if val == fields[path] {
-					if len(fields) <= maxWholeFieldFallbackFields {
+					if opts.strict {
+						failed[path] = "unchanged_rewrite"
+						retry = append(retry, path)
+					} else if len(fields) <= maxWholeFieldFallbackFields {
 						failed[path] = "unchanged_rewrite"
 					}
 					continue
 				}
 				merged[path] = val
 			}
+			if len(retry) > 0 {
+				queue = append(queue, splitFailedPatchBatch(b, retry, salvage)...)
+			}
 		}
 	}
-	if len(fields) <= maxWholeFieldFallbackFields && len(failed) > 0 {
+	if opts.strict {
+		paths := make([]string, 0, len(salvage))
+		for path := range salvage {
+			if _, recovered := merged[path]; !recovered {
+				paths = append(paths, path)
+			}
+		}
+		sort.Strings(paths)
+		for _, path := range paths {
+			if calls >= callLimit || ctx.Err() != nil {
+				break
+			}
+			trigger := failed[path]
+			value, err := w.requestWholeFieldRewrite(ctx, pool, rw, system, path, fields[path])
+			calls++
+			switch {
+			case err == nil && value != fields[path]:
+				merged[path] = value
+				recordRepairAction(ctx, trigger, "recovered", pool, rw.Round, len(fields))
+			case err == nil:
+				recordRepairAction(ctx, trigger, "unchanged", pool, rw.Round, len(fields))
+			default:
+				recordRepairAction(ctx, trigger, "failed", pool, rw.Round, len(fields))
+				if firstErr == nil {
+					firstErr = err
+				}
+			}
+		}
+	} else if rw.Round == 1 && len(fields) <= maxWholeFieldFallbackFields && len(failed) > 0 &&
+		!singleContainerExpansion(rw, fields) {
 		paths := make([]string, 0, len(failed))
 		for path := range failed {
 			if _, recovered := merged[path]; !recovered {
@@ -2911,6 +3471,9 @@ func (w *Worker) rewriteFieldPatches(ctx context.Context, pool string, rw redact
 				break
 			}
 			trigger := failed[path]
+			if trigger == "patch_unapplied" && rw.Round != 1 {
+				continue
+			}
 			if trigger == "unchanged_rewrite" && (rw.Round != 1 || !exclusivelyPathFeedback(rw.Feedback, path, fields)) {
 				// Only the first localized path repair gets the extra salvage.
 				// Later retry rounds and non-path structural/source/record
@@ -2975,7 +3538,7 @@ func (w *Worker) requestWholeFieldRewrite(ctx context.Context, pool string, rw r
 		"Rewrite ONLY the one requested field and return exactly one JSON object {\"value\":\"<clean complete field value>\"}. " +
 		"Do NOT return a unified diff, search/replace block, hunk, patch envelope, or the request shell. " +
 		"Preserve the verified conclusions and use repo-relative paths only; never reintroduce a host absolute path, URL or credential."
-	parsed, err := w.completeRewrite(ctx, pool, system, reqBody, rw.MaxTokens, rw.Round)
+	parsed, err := w.completeRewrite(ctx, pool, system, reqBody, rw.MaxTokens, rw.Round, newRewriteTrace(feedback, sub))
 	if err != nil {
 		return "", err
 	}
@@ -3054,8 +3617,20 @@ func wholeFieldRequestEchoKey(key string) bool {
 // configured budget starts with a doubled budget; a truncated reply is retried
 // once with a doubled budget. The LLM client caps both at the pool limit.
 func (w *Worker) rewriteFullDraft(ctx context.Context, pool string, rw redaction.RewriteRequest, system string) (map[string]any, error) {
+	out, _, err := w.rewriteFullDraftScoped(ctx, pool, rw, system, nil)
+	return out, err
+}
+
+// rewriteFullDraftScoped is rewriteFullDraft that also reports the
+// completions it spent. A patch envelope may touch the gate-attributed leaves
+// and, for a cross-field block, every leaf in scope. With a scope a complete
+// draft is merged the same way onto the original, after its findings set is
+// checked; status stays unwritable and the caller's preserve hook restores
+// mode, asset_ref and verification before the full gate recheck.
+func (w *Worker) rewriteFullDraftScoped(ctx context.Context, pool string, rw redaction.RewriteRequest, system string, scope map[string]string) (map[string]any, int, error) {
 	maxTokens := rw.MaxTokens
 	escalated := false
+	calls := 0
 	if raw, err := json.Marshal(rw.Draft); err == nil && estimateRewriteTokens(string(raw)) > maxTokens*6/10 {
 		maxTokens *= 2
 		escalated = true
@@ -3069,30 +3644,39 @@ func (w *Worker) rewriteFullDraft(ctx context.Context, pool string, rw redaction
 			"rewrite_mode":        "full_draft",
 			"previous_draft_json": rw.Draft,
 		}
-		parsed, err := w.completeRewrite(ctx, pool, system, reqBody, maxTokens, rw.Round)
+		parsed, err := w.completeRewrite(ctx, pool, system, reqBody, maxTokens, rw.Round, newRewriteTrace(rw.Feedback, draftOriginals(rw.Draft, rw.Feedback)))
+		calls++
 		if errors.Is(err, ErrRewriteTruncated) && !escalated && ctx.Err() == nil {
 			maxTokens *= 2
 			escalated = true
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return nil, calls, err
 		}
 		parsed = normalizeRewriteEnvelope(parsed, nil)
 		if err := validateRewriteEnvelope(parsed, false); err != nil {
-			return nil, envelopeFormatError(parsed)
+			return nil, calls, envelopeFormatError(parsed)
 		}
-		if raw, ok := parsed["patches"].(map[string]any); ok {
-			// A patch envelope in full-draft mode only touches attributed leaves.
-			allowed := map[string]string{}
-			for _, item := range rw.Feedback {
-				for _, path := range append([]string{item.FieldPath}, item.BoundaryFields...) {
-					if val, ok := getJSONFieldString(rw.Draft, path); ok {
-						allowed[normalizePatchPath(path)] = val
-					}
+		raw, isPatch := parsed["patches"].(map[string]any)
+		if !isPatch && scope == nil {
+			return parsed, calls, nil
+		}
+		// A patch envelope in full-draft mode only touches attributed
+		// leaves, or the cross-field scope leaves when one is given.
+		allowed := map[string]string{}
+		for path, val := range scope {
+			allowed[path] = val
+		}
+		for _, item := range rw.Feedback {
+			for _, path := range append([]string{item.FieldPath}, item.BoundaryFields...) {
+				if val, ok := getJSONFieldString(rw.Draft, path); ok {
+					allowed[normalizePatchPath(path)] = val
 				}
 			}
-			patches := map[string]any{}
+		}
+		patches := map[string]any{}
+		if isPatch {
 			for rawPath, val := range raw {
 				if path, ok := canonicalPatchPath(rawPath, allowed); ok {
 					if str, ok := unwrapPatchValue(val); ok {
@@ -3100,13 +3684,85 @@ func (w *Worker) rewriteFullDraft(ctx context.Context, pool string, rw redaction
 					}
 				}
 			}
-			if merged, applied := applyFieldPatches(rw.Draft, patches, allowed); applied {
-				return merged, nil
+		} else {
+			// A complete cross-field draft is only a source of allowed string
+			// leaves. Findings must keep their count, order, keys, value
+			// types and locked values, and every allowed leaf (summary
+			// included) must come back as a string, or the reply is rejected;
+			// everything else stays the original's.
+			original, err := cloneJSONMap(rw.Draft)
+			if err != nil || !crossFieldFindingsIntact(original, parsed, allowed) {
+				return nil, calls, &redaction.RewriteFormatError{Reason: "findings_changed"}
 			}
-			return nil, &redaction.RewriteFormatError{Reason: "patch_unapplied"}
+			for path := range allowed {
+				if _, ok := getJSONFieldString(original, path); !ok {
+					continue
+				}
+				str, ok := getJSONFieldString(parsed, path)
+				if !ok {
+					return nil, calls, &redaction.RewriteFormatError{Reason: "findings_changed"}
+				}
+				patches[path] = str
+			}
 		}
-		return parsed, nil
+		if merged, applied := applyFieldPatches(rw.Draft, patches, allowed); applied {
+			return merged, calls, nil
+		}
+		return nil, calls, &redaction.RewriteFormatError{Reason: "patch_unapplied"}
 	}
+}
+
+// crossFieldFindingsIntact reports whether a complete rewritten draft keeps
+// the original findings set: the same array length and order, every original
+// key present with the same JSON type (a string leaf stays a string), and
+// every locked key unchanged (present or absent alike). A locked leaf the
+// gate attributed may change its text, never its presence or type.
+func crossFieldFindingsIntact(original, rewritten map[string]any, allowed map[string]string) bool {
+	orig, ok := original["findings"]
+	if !ok {
+		return true
+	}
+	return crossFieldShapeIntact(orig, rewritten["findings"], "findings", allowed)
+}
+
+func crossFieldShapeIntact(orig, cand any, prefix string, allowed map[string]string) bool {
+	switch o := orig.(type) {
+	case []any:
+		c, ok := cand.([]any)
+		if !ok || len(c) != len(o) {
+			return false
+		}
+		for i := range o {
+			if !crossFieldShapeIntact(o[i], c[i], prefix+"["+strconv.Itoa(i)+"]", allowed) {
+				return false
+			}
+		}
+	case map[string]any:
+		c, ok := cand.(map[string]any)
+		if !ok {
+			return false
+		}
+		for key := range crossFieldLockedKeys {
+			if _, ok := allowed[prefix+"."+key]; ok {
+				continue
+			}
+			ov, inOrig := o[key]
+			cv, inCand := c[key]
+			if inOrig != inCand || !reflect.DeepEqual(ov, cv) {
+				return false
+			}
+		}
+		for key, ov := range o {
+			cv, ok := c[key]
+			if !ok || !crossFieldShapeIntact(ov, cv, prefix+"."+key, allowed) {
+				return false
+			}
+		}
+	default:
+		// string, float64, bool or null: the same JSON type.
+		return reflect.TypeOf(orig) == reflect.TypeOf(cand)
+	}
+	return true
 }
 
 // fallbackDraftRepair is fallbackTargetedRepair without the audit trail.
@@ -3220,7 +3876,9 @@ func (w *Worker) fallbackTargetedRepair(
 		if preserve != nil {
 			preserve(candidate)
 		}
-		recheck := gate.InspectJSON(candidate)
+		recheck := inspectOutboundView(gate, candidate, func(view map[string]any) {
+			slimCandidateReceipt(view, req, nil)
+		})
 		entry := recheck.AuditSummary()
 		entry["attempt"] = attempt
 		entry["is_rewrite"] = true
@@ -3756,17 +4414,21 @@ func (e *defaultSessionExecutor) synthesizeFromTrajectory(
 	if notes == "" && deterministicCtx == nil {
 		return nil, false
 	}
+	findingsContract := "findings (array of {path, lines, symbol, claim, verified})"
+	if req.Mode == "doc" {
+		findingsContract = l2DocFindingsContract
+	}
 	system := "You are an L2 Trajectory Compliance Synthesizer. The preceding isolated multi-turn L2 worker session " +
 		"reached its turn or time budget before emitting a final structured JSON report. " +
 		"Convert the collected verified investigation/work notes, in-domain tool execution trajectory (files read, grep matches, test commands and pass/fail/skip summaries), and deterministic verification facts into ONE clean, " +
 		"complete raw JSON object (starting with '{' and ending with '}', NO markdown fences, NO prose outside JSON) with fields: " +
-		"status (OK or PARTIAL), summary, findings (array of {path, lines, symbol, claim, verified}), " +
+		"status (OK or PARTIAL), summary, " + findingsContract + ", " +
 		"gaps, and optional negative_claim_checks (array of {claim, searched_scope, keywords, confirmed_absent}). " +
 		"Do NOT emit test_results: the deterministic test_run_summary is the sole count source, and do not duplicate modified files (verification.modified_files is authoritative). " +
-		"Include recommendations, metrics or decisions only when the request explicitly asks; when focus_questions are present include coverage entries {q, status: answered|partial|unverified, finding}. " +
+		"Include recommendations, metrics or decisions only when the request explicitly asks. " + l2CoverageContract + " " +
 		"If the tool trajectory and deterministic context confirm that all requested edits were harvested and tests passed with exit code 0, 0 failures, and 0 skips, report status OK with exact verified test counts copied verbatim from the deterministic test_run_summary rather than PARTIAL; otherwise report PARTIAL honestly with exact observed exit codes and gaps. " +
 		"NEVER fabricate files, line numbers, symbols, contacts, or test results not present in the notes or deterministic context, and NEVER assert that a feature, script, or config does not exist in the repository unless the tool trajectory shows a repo-wide search across non-primary and nested directories (otherwise report it as an unverified gap). " +
-		l2OutboundRedactionGuidance
+		l2OutboundRedactionGuidance + " " + l2EvidenceAnchorDiscipline
 
 	userObj := map[string]any{
 		"mode":            req.Mode,
@@ -3824,6 +4486,11 @@ func (e *defaultSessionExecutor) executeResearchAgent(ctx context.Context, req m
 	if len(topFiles) > 0 {
 		promptMap["top_level_files"] = topFiles
 	}
+	gitCommits := 0
+	if summary := collectGitSummary(ctx, req.TargetPath); summary != nil {
+		promptMap["git_summary"] = summary
+		gitCommits = len(summary.Commits)
+	}
 	body, err := json.Marshal(promptMap)
 	if err != nil {
 		return SessionOutput{}, err
@@ -3834,7 +4501,7 @@ func (e *defaultSessionExecutor) executeResearchAgent(ctx context.Context, req m
 	}
 	system := fmt.Sprintf(
 		"You are an isolated read-only L2 codebase investigator operating inside a %s mounted read-only at the current working directory. "+
-			"Use Read, Glob, Grep, and LS to inspect actual repository files and verify every claim before answering. "+
+			"Use Read, Glob, Grep, and LS to inspect actual repository files, plus read-only shell commands such as git log, git show and git diff when a claim depends on commit history or a specific diff; verify every claim before answering. "+
 			"EFFICIENCY, PARALLEL BATCHING AND SOFT-BUDGET DISCIPLINE (CRITICAL): You have a hard cap of %d turns%s. "+
 			"Target 5 to %d turns and emit your final JSON BEFORE turn %d%s so you NEVER hit error_max_turns or timeout empty-handed. "+
 			"NEVER waste turns calling only 1 Read/Grep/Glob per turn when multiple searches or file reads are independent—always batch 3 to 8 parallel tool calls per turn. "+
@@ -3849,12 +4516,14 @@ func (e *defaultSessionExecutor) executeResearchAgent(ctx context.Context, req m
 			"(1) When auditing any guard, assertion, formal invariant, or confirmation property, trace EVERY caller, state transition, callback, fallback, and return path that constructs or mutates BOTH the checked subject value AND the comparison baseline or reference value—explicitly check whether any branch can rewrite the baseline alongside the subject (making the check tautological) or whether a differential property cancels out an unperturbed term. "+
 			"(2) When auditing a coverage mapping, classification ledger, or review table against underlying source items, NEVER stop after 3 to 8 illustrative examples: systematically inspect ALL mapped entries or categories to report exact counts and every misclassified ID or pattern, AND inspect review provenance and version notes (checking whether prior-round or auto-generated reviews were carried over without fresh verification against current requirements). "+
 			"Check exact line numbers, symbol/config-key names, and clearly separate verified facts from unverified gaps; never fabricate unseen code or contacts. "+
+			"COMMIT SCOPE: git_summary, when present, is the host's read-only list of recent commits (short hash, subject, repo-relative files and line counts); check the commit range you audit against it; shallow=true means the clone's history is truncated, so never conclude an older commit is absent. Without it, verify the audited range with read-only git log/show/diff; if git cannot read the history, state in gaps that per-commit diffs were not verified. "+
+			"%s "+
 			"STRICT FINAL JSON CONTRACT: Your final response MUST begin with '{' and end with '}' as ONLY one valid JSON object (ZERO markdown fences, ZERO prose before or after JSON) with fields: "+
 			"status (OK or PARTIAL), summary, findings (array of {path, lines, symbol, claim, verified}), gaps, and optional negative_claim_checks (required whenever claiming something is absent from the repo). "+
 			"Include recommendations, metrics, or decisions ONLY when task_brief or focus_questions explicitly asks for them; otherwise omit those keys. "+
-			"When focus_questions are present, include a coverage array with one entry per question: {q: 1-based question index, status: answered|partial|unverified, finding: 1-based findings index (omit when none)}; mark answered only with an evidence-backed finding. "+
+			l2CoverageContract+" "+
 			"%s",
-		sandboxKind, maxTurns, budget.limits, targetTurn, softStopTurn, budget.before, softStopTurn, budget.approach, l2OutboundRedactionGuidance,
+		sandboxKind, maxTurns, budget.limits, targetTurn, softStopTurn, budget.before, softStopTurn, budget.approach, l2ConditionalGuidance, l2OutboundRedactionGuidance+" "+l2EvidenceAnchorDiscipline,
 	)
 	resp, err := e.llm.Complete(ctx, llm.CompletionRequest{
 		Pool:         req.Pool,
@@ -3868,7 +4537,7 @@ func (e *defaultSessionExecutor) executeResearchAgent(ctx context.Context, req m
 			MaxTurns:              maxTurns,
 			SessionTimeoutSeconds: e.sessionTimeout(req),
 			SessionCapSeconds:     e.sessionCap(req),
-			HostLoopbackRelay:     runtime.GOOS == "darwin",
+			HostLoopbackRelay:     true,
 			WorkDir:               req.TargetPath,
 			TempRoot:              e.tempRoot(),
 		},
@@ -3883,17 +4552,18 @@ func (e *defaultSessionExecutor) executeResearchAgent(ctx context.Context, req m
 	}
 	if err == nil {
 		if parsed, parseErr := extractJSONObject(resp.Content); parseErr == nil {
-			return SessionOutput{Payload: parsed, Executor: "worktree_agent", Agent: resp.Agent}, nil
+			return SessionOutput{Payload: parsed, Executor: "worktree_agent", Agent: resp.Agent, GitSummaryCommits: gitCommits}, nil
 		}
 	}
 	timedOut := errors.Is(err, context.DeadlineExceeded)
 	if synth, ok := e.synthesizeFromTrajectory(ctx, req, resp, map[string]any{"timed_out": timedOut}); ok {
 		return SessionOutput{
-			Payload:     synth,
-			Executor:    "worktree_agent",
-			Agent:       resp.Agent,
-			Synthesized: true,
-			TimedOut:    timedOut,
+			Payload:           synth,
+			Executor:          "worktree_agent",
+			Agent:             resp.Agent,
+			Synthesized:       true,
+			TimedOut:          timedOut,
+			GitSummaryCommits: gitCommits,
 		}, nil
 	}
 	if err != nil {
@@ -3949,6 +4619,7 @@ func (e *defaultSessionExecutor) runDocAgentInWorkspace(
 		"You are an isolated L2 native document authoring worker running inside a sandboxed document workspace at the current working directory. "+
 			"WORKSPACE LAYOUT: sections/<section_id>.md holds each document section. Section inventory: %s. "+
 			"Editable section files: %s. Edit ONLY the sections the task asks for; a local edit must change at least one target section, but you MUST NOT rewrite sections the task leaves untouched. "+
+			"When the task asks for an incremental edit or to keep an existing table template, first read the target block and confirm its column count and status values, then change nothing outside the named blocks. "+
 			"Protected sections (protected=true) are mounted READ-ONLY; NEVER modify them, read them for source data. %s "+
 			"DETERMINISTIC LINT (advisory, never a hard stop): you may run `%s` to see style suggestions. "+
 			"Its warnings (first-screen conclusion, heading depth, table size, fluff phrases, whiteboard/external links, card count, unchanged sections) are OPTIONAL craft advice for sections you actually changed; the host commits local edits even when advisory warnings remain, and unchanged sections are expected. Do not chase `unchanged_sections=[]` and do not rewrite untouched sections just to silence lint. "+
@@ -3961,10 +4632,13 @@ func (e *defaultSessionExecutor) runDocAgentInWorkspace(
 			"HOST COMMIT: you only edit section files. After you return, the host checks them, runs the outbound gate on your JSON report and only then writes the changed sections to the document, reads them back and bumps the revision. "+
 			"You have no write-back, revision or readback channel and need none: never try to write the document yourself and never report their absence as a failure or gap; status reflects the authoring work only. "+
 			"STRICT FINAL JSON CONTRACT: Your final stdout response MUST begin with '{' and end with '}' as ONLY ONE valid JSON object (ZERO markdown fences, ZERO prose before or after JSON) with fields: "+
-			"status (OK or PARTIAL), summary, findings (array of {path, symbol, claim, verified}), gaps. "+
-			"Include metrics, decisions or recommendations in the JSON only when task_brief or focus_questions explicitly asks; otherwise omit them. When focus_questions are present add coverage entries {q, status: answered|partial|unverified, finding}. "+
+			"status (OK or PARTIAL), summary, "+l2DocFindingsContract+", gaps. "+
+			"Include metrics, decisions or recommendations in the JSON only when task_brief or focus_questions explicitly asks; otherwise omit them. "+l2CoverageContract+" "+
+			"CARRIER CHECK: when the task asks for HTML or figure cards, wrap each visual in an <html> or <figure> container (the host receipt verification.doc_gate.doc_craft_metrics counts html_containers and figure_elements; a bare <svg> is not one). "+
+			"That receipt states its caliber: scope=changed_sections (changed sections only), table_metric_syntax (Markdown pipe or HTML table markup only) and card_count_scope=outermost_atomic (a visual inside an <html> card is not counted again); a 0 there never means the document has no table or card. "+
+			"An incremental edit summary is the deliverable, not a receipt: per changed section give the conclusion and the actual change skeleton (status labels, key decisions, table dimensions, the flow points each card shows); count cards in the host caliber (visual_figure_cards are <figure class=\"visual-card\" data-card=...> blocks, standalone_svg_cards are bare <svg> blocks); revision, character counts or done-claims are only supporting evidence. Paste full card source only when asked; a summary must say it is a summary and never claim to be the complete revised text or source. "+
 			"ZERO verbatim document paragraphs copied from protected sections or fixtures. %s",
-		string(secSummaryJSON), string(editableJSON), fixtureHint, docCheckCmd, maxTurns, minCards, l2OutboundRedactionGuidance,
+		string(secSummaryJSON), string(editableJSON), fixtureHint, docCheckCmd, maxTurns, minCards, l2ConditionalGuidance+" "+l2OutboundRedactionGuidance+" "+l2EvidenceAnchorDiscipline,
 	)
 
 	resp, err := e.llm.Complete(ctx, llm.CompletionRequest{
@@ -3981,7 +4655,7 @@ func (e *defaultSessionExecutor) runDocAgentInWorkspace(
 			SessionCapSeconds:     e.sessionCap(req),
 			ExtraMounts:           roMounts,
 			ExtraEnv:              extraEnv,
-			HostLoopbackRelay:     runtime.GOOS == "darwin",
+			HostLoopbackRelay:     true,
 			WorkDir:               docWorkDir,
 			TempRoot:              e.tempRoot(),
 		},
@@ -3995,6 +4669,15 @@ func (e *defaultSessionExecutor) runDocAgentInWorkspace(
 	}
 	return resp, parsed, nil
 }
+
+// maxPriorChangeFiles caps the prior_changes file list of a code prompt.
+const maxPriorChangeFiles = 40
+
+// codePriorChangesNote tells a follow-up code session that the working copy
+// already carries earlier edits, so it continues from them instead of
+// re-exploring the repository from scratch.
+const codePriorChangesNote = " PRIOR CHANGES: prior_changes lists the files this working copy already differs from HEAD in (edits published by earlier calls in this session, already present here). " +
+	"Treat them as the verified starting point: read those files and their tests first, do not re-explore unrelated areas or redo finished work, and change them further only where the task requires."
 
 func (e *defaultSessionExecutor) runCodeAgentInCopy(ctx context.Context, req mcp.SidecarWorkerRequest, workCopy string) (llm.CompletionResponse, map[string]any, error) {
 	if e.llm == nil {
@@ -4029,17 +4712,24 @@ func (e *defaultSessionExecutor) runCodeAgentInCopy(ctx context.Context, req mcp
 		}
 		largeUnitNote = "LARGE BUILD UNIT EXCEPTION: if the files you change sit in a build unit whose tier is large in build_units (see change_build_unit when present), its dependency graph makes module-wide builds and suites take many minutes: skip module-wide and repository-wide builds and suites, vet, build and test only the changed packages (for example `go test -v ./<changed-pkg>/`), and list the skipped wider suites in gaps. "
 	}
+	priorNote := ""
+	if e.repo != nil {
+		if prior := e.repo.PriorChanges(ctx, req.TargetPath, maxPriorChangeFiles); prior != nil {
+			promptMap["prior_changes"] = prior
+			priorNote = codePriorChangesNote
+		}
+	}
 	body, err := json.Marshal(promptMap)
 	if err != nil {
 		return llm.CompletionResponse{}, nil, err
 	}
 
-	browserNote := ""
+	browserNote := priorNote
 	if e.repo != nil && e.repo.HasBrowserConfigured() {
-		browserNote = " A read-only headless browser is mounted inside the sandbox with the CHROME environment variable already set; run browser tests directly without installing browsers."
+		browserNote += " A read-only headless browser is mounted inside the sandbox with the CHROME environment variable already set; run browser tests directly without installing browsers."
 	}
 	if e.repo != nil && e.repo.HasRustConfigured() {
-		browserNote += " A read-only Rust toolchain is on PATH (cargo, rustc) with an offline read-only crate registry; CARGO_HOME and the build target directory are sandbox-temporary, so run cargo build and cargo test with --offline directly."
+		browserNote += " A read-only Rust toolchain is on PATH (cargo, rustc) with the host crate caches; CARGO_HOME and the build target directory are sandbox-temporary, so run cargo build and cargo test directly."
 	}
 
 	sandboxKind := "bwrap sandbox"
@@ -4055,8 +4745,8 @@ func (e *defaultSessionExecutor) runCodeAgentInCopy(ctx context.Context, req mcp
 			"(1) Discover first (Turns 1-3): use top_level_dirs and top_level_files directly (skip blind root LS) to inspect build/test manifests (go.mod, Cargo.toml, package.json, Makefile), target implementation files, existing test files/conventions, and exact type or component prop definitions in parallel—never guess external or UI component props without checking repo types/usages first. "+
 			"(2) Minimal, complete edits: apply clean minimal fixes strictly inside allowed_paths covering EVERY requested edge condition, error/fallback branch, and caller entry point, with zero out-of-scope churn. "+
 			"(3) Persistent regression tests and authoritative final test run: add deterministic regression tests matching the repository's existing test layout (when the repo uses dedicated test files, add tests there alongside any inline tests; NEVER substitute ad-hoc inline scripts for real repository or suite tests). "+
-			"Run static checks, builds (such as go vet, tsc, cargo check), and any broad or repository-wide offline suites FIRST (if unrelated sibling packages fail due to sandbox environment limits such as loopback-only networking, note them transparently in gaps). %s"+
-			"ALWAYS run the targeted verbose test suite covering all modified packages or modules LAST (for example `go test -v -race ./<modified-pkg>/...`, `cargo test --offline -p <crate>`, `node --test <target-tests>`), WITHOUT piping output through `tail`, `head`, `grep -c`, or `wc -l` that strips test-runner summary lines, so the final test command emits exact countable pass/fail/skip receipts with exit code 0. Do NOT edit files after that final green run. "+
+			"Run static checks, builds (such as go vet, tsc, cargo check), and any broad or repository-wide suites FIRST (if unrelated sibling packages fail due to sandbox environment limits such as a missing database or service, note them transparently in gaps). %s"+
+			"ALWAYS run the targeted verbose test suite covering all modified packages or modules LAST (for example `go test -v -race ./<modified-pkg>/...`, `cargo test -p <crate>`, `node --test <target-tests>`), WITHOUT piping output through `tail`, `head`, `grep -c`, or `wc -l` that strips test-runner summary lines, so the final test command emits exact countable pass/fail/skip receipts with exit code 0. Do NOT edit files after that final green run. "+
 			"(4) Clean closeout before budget wall: delete any scratch probe files you created (such as zz_scratch* or .tmp_* files) and never leave compiled binaries in the working copy. "+
 			"As soon as tests pass with exit code 0, 0 failures, and 0 skips—OR upon approaching turn %d%s or receiving any <budget-notice> final-turn warning—STOP calling tools immediately and emit your final JSON response. "+
 			"STRICT FINAL JSON CONTRACT: Your final response MUST begin with '{' and end with '}' as ONLY one valid JSON object (ZERO markdown fences, ZERO prose before or after JSON) with fields: "+
@@ -4064,10 +4754,10 @@ func (e *defaultSessionExecutor) runCodeAgentInCopy(ctx context.Context, req mcp
 			"Do NOT emit test_results: the kernel attaches the deterministic verification.test_run_summary receipt and it is the sole source of pass/fail/skip counts; never hand-copy or sum counts yourself. "+
 			"Do NOT repeat modified file lists inside changes.modified_files; the deterministic verification.modified_files and verification.diff_stat are authoritative. "+
 			"Include recommendations, metrics, or decisions ONLY when task_brief or focus_questions explicitly asks for them; otherwise omit those keys entirely. "+
-			"When focus_questions are present, also include an optional coverage array with one entry per question: {q: 1-based question index, status: answered|partial|unverified, finding: 1-based findings index (omit when none)}. Mark a question answered only when a finding with evidence supports it. "+
+			l2CoverageContract+" "+
 			"if any test failed or did not run after your last edit, report status PARTIAL or FAILED honestly with exact observed exit code and counts in your gaps/summary. "+
 			"%s",
-		sandboxKind, browserNote, maxTurns, budget.limits, targetTurn, softStopTurn, budget.before, largeUnitNote, softStopTurn, budget.approach, l2OutboundRedactionGuidance,
+		sandboxKind, browserNote, maxTurns, budget.limits, targetTurn, softStopTurn, budget.before, largeUnitNote, softStopTurn, budget.approach, l2OutboundRedactionGuidance+" "+l2EvidenceAnchorDiscipline,
 	)
 
 	resp, err := e.llm.Complete(ctx, llm.CompletionRequest{
@@ -4082,7 +4772,7 @@ func (e *defaultSessionExecutor) runCodeAgentInCopy(ctx context.Context, req mcp
 			MaxTurns:              maxTurns,
 			SessionTimeoutSeconds: e.sessionTimeout(req),
 			SessionCapSeconds:     e.sessionCap(req),
-			HostLoopbackRelay:     runtime.GOOS == "darwin",
+			HostLoopbackRelay:     true,
 			WorkDir:               workCopy,
 			TempRoot:              e.tempRoot(),
 		},
@@ -4111,9 +4801,13 @@ func (e *defaultSessionExecutor) executeHTTP(ctx context.Context, req mcp.Sideca
 	if err != nil {
 		return SessionOutput{}, err
 	}
+	findingsContract := "findings (path, lines, symbol, claim, verified)"
+	if req.Mode == "doc" {
+		findingsContract = l2DocFindingsContract
+	}
 	system := "You are an isolated L2 worker. Return ONLY one valid JSON object starting with '{' and ending with '}' (no markdown fences, no surrounding prose) with fields: " +
-		"status, summary, findings (path, lines, symbol, claim, verified), gaps. " +
-		"Include recommendations, metrics or decisions only when the request explicitly asks for them; when focus_questions are present add coverage entries {q, status: answered|partial|unverified, finding}. " +
+		"status, summary, " + findingsContract + ", gaps. " +
+		"Include recommendations, metrics or decisions only when the request explicitly asks for them. " + l2CoverageContract + " " +
 		"For doc mode also include doc_updates mapping EVERY editable (protected=false) section_id to full replacement Markdown " +
 		"following doc-craft (first-screen conclusion, heading depth <= 3, tables <= 12x6, compact self-contained SVG cards with zero external URLs). " +
 		"In doc mode the host, not you, writes doc_updates to the document after you return, then reads them back and runs doc_gate: " +

@@ -1,0 +1,134 @@
+[
+ {
+  "id": "V01",
+  "class": "host_root",
+  "text": "日志在 /data00/svc/app/run.log 中",
+  "python_hit": true
+ },
+ {
+  "id": "V02",
+  "class": "host_root",
+  "text": "see /home/alice/proj/main.go for the entry",
+  "python_hit": true
+ },
+ {
+  "id": "V03",
+  "class": "host_root",
+  "text": "查看/data00/a/b 的输出",
+  "python_hit": true
+ },
+ {
+  "id": "V04",
+  "class": "host_root",
+  "text": "工作区 /work/scripts/x.mjs 负责截图",
+  "python_hit": true
+ },
+ {
+  "id": "V05",
+  "class": "home_path",
+  "text": "~/proj/cfg.yaml 被读取",
+  "python_hit": true
+ },
+ {
+  "id": "V06",
+  "class": "windows_drive",
+  "text": "配置在 C:\\Users\\bob\\app.ini",
+  "python_hit": true
+ },
+ {
+  "id": "V07",
+  "class": "system_file",
+  "text": "读取 /etc/passwd 文件",
+  "python_hit": true
+ },
+ {
+  "id": "V08",
+  "class": "route_hard",
+  "text": "/api/v1/orders 返回分页结果",
+  "python_hit": true
+ },
+ {
+  "id": "V09",
+  "class": "route_hard",
+  "text": "调用 /@fs/src/main.ts 路由",
+  "python_hit": true
+ },
+ {
+  "id": "V10",
+  "class": "cjk_glued_prose",
+  "text": "策略/capture/fail 三段",
+  "python_hit": true
+ },
+ {
+  "id": "V11",
+  "class": "cjk_glued_route",
+  "text": "前端走/api/v1/users 接口",
+  "python_hit": true
+ },
+ {
+  "id": "V12",
+  "class": "cjk_glued_route",
+  "text": "开发服务器的/@fs/ 前缀",
+  "python_hit": true
+ },
+ {
+  "id": "V13",
+  "class": "cjk_glued_prose",
+  "text": "配置/yaml/json 三种格式",
+  "python_hit": true
+ },
+ {
+  "id": "V14",
+  "class": "bare_route",
+  "text": "/api/",
+  "python_hit": true
+ },
+ {
+  "id": "V15",
+  "class": "bare_route",
+  "text": "/@fs/",
+  "python_hit": true
+ },
+ {
+  "id": "V16",
+  "class": "bare_route",
+  "text": "前缀 /api/ 已废弃",
+  "python_hit": true
+ },
+ {
+  "id": "V17",
+  "class": "bare_route",
+  "text": "通过 /@fs/ 访问",
+  "python_hit": true
+ },
+ {
+  "id": "V18",
+  "class": "bare_route",
+  "text": "版本段 (/v2/) 保持兼容",
+  "python_hit": true
+ },
+ {
+  "id": "V19",
+  "class": "plain_prose",
+  "text": "A/B/C 三档灰度",
+  "python_hit": false
+ },
+ {
+  "id": "V20",
+  "class": "repo_relative",
+  "text": "internal/sidecar/worker.go 第 12 行",
+  "python_hit": false
+ },
+ {
+  "id": "V21",
+  "class": "url",
+  "text": "参考 https://example.invalid/a/b 文档",
+  "python_hit": true
+ },
+ {
+  "id": "V22",
+  "class": "scp_remote",
+  "text": "远端 git@example.com:org/repo.git 同步",
+  "python_hit": true
+ }
+]

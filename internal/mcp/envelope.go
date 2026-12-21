@@ -1,9 +1,6 @@
 package mcp
 
-import (
-	"context"
-	"encoding/json"
-)
+import "context"
 
 // BudgetScopeDaemonProcess is the fixed scope of the worker-call guardrail:
 // the counter lives in the resident daemon process and is shared across
@@ -20,13 +17,17 @@ type budgetSnapshot struct {
 	Remaining int `json:"remaining"`
 	// Scope states the lifetime boundary of the counter.
 	Scope string `json:"scope"`
-	// ModeMaxWorkerCalls exposes lower per-mode ceilings while Used remains a
-	// shared per-session count across all modes.
+	// ModeMaxWorkerCalls exposes lower per-mode ceilings.
 	ModeMaxWorkerCalls map[string]int `json:"mode_max_worker_calls,omitempty"`
+	// ModeUsed exposes the live reserved count for each mode.
+	ModeUsed map[string]int `json:"mode_used,omitempty"`
 	// ReservationSeq is this call's own reservation number (1-based) and is
 	// only populated on l2_worker_run terminal frames. It lets a caller tell
 	// its sequence apart from the live shared used count under concurrency.
 	ReservationSeq int `json:"reservation_seq,omitempty"`
+	// CodeChain is the code-chain time budget, present only on a call the
+	// code-chain admission refused.
+	CodeChain *codeChainSnapshot `json:"code_chain,omitempty"`
 }
 
 func budgetOf(used, maxCalls int) budgetSnapshot {
@@ -56,6 +57,7 @@ func (s *Server) currentBudget(ctx context.Context) budgetSnapshot {
 	max := s.sidecarMaxWorkerCalls()
 	budget := budgetOf(currentWorkerCalls(ctx), max)
 	budget.ModeMaxWorkerCalls = s.modeWorkerLimits()
+	budget.ModeUsed = currentWorkerCallsByMode(ctx)
 	return budget
 }
 
@@ -70,16 +72,14 @@ func (s *Server) terminalBudget(ctx context.Context, reservationSeq int) budgetS
 }
 
 func (s *Server) terminalBudgetForMode(ctx context.Context, reservationSeq int, mode string) budgetSnapshot {
-	maxCalls := s.sidecarMaxWorkerCallsForMode(mode)
 	if sess, ok := ctx.Value(sessionKey{}).(*session); ok && sess != nil {
 		b := s.currentBudget(ctx)
-		b.Max = maxCalls
-		b.Remaining = max(maxCalls-b.Used, 0)
 		b.ModeMaxWorkerCalls = s.modeWorkerLimits()
 		b.ReservationSeq = reservationSeq
 		return b
 	}
 	used := reservationSeq
+	maxCalls := s.sidecarMaxWorkerCalls()
 	return budgetSnapshot{
 		Used:           used,
 		Max:            maxCalls,
@@ -107,39 +107,32 @@ func currentWorkerCalls(ctx context.Context) int {
 	return calls
 }
 
-// compactRecovery is the small JSON object appended to content[]. It exists so
-// old MCP clients that ignore structuredContent still receive actionable
-// recovery data. It carries ONLY safe vocabulary: machine codes, fixed enum
-// values, registered asset_ref handles and field names — never user text,
-// paths, URLs or values.
-type compactRecovery struct {
-	Code         string          `json:"code"`
-	Field        string          `json:"field,omitempty"`
-	Reason       string          `json:"reason,omitempty"`
-	Allowed      []string        `json:"allowed,omitempty"`
-	Recoverable  bool            `json:"recoverable"`
-	NextAction   string          `json:"next_action,omitempty"`
-	WorkerBudget *budgetSnapshot `json:"worker_budget,omitempty"`
+func currentWorkerCallsByMode(ctx context.Context) map[string]int {
+	sess, ok := ctx.Value(sessionKey{}).(*session)
+	if !ok || sess == nil {
+		return nil
+	}
+	sess.mu.Lock()
+	budget := sess.budget
+	modeCalls := cloneModeCounts(sess.workerCallsByMode)
+	sess.mu.Unlock()
+	if budget != nil {
+		budget.mu.Lock()
+		defer budget.mu.Unlock()
+		return cloneModeCounts(budget.callsByMode)
+	}
+	return modeCalls
 }
 
-func compactRecoveryJSON(p *argumentProblem) string {
-	if p == nil || p.Code == "" {
-		return ""
+func cloneModeCounts(counts map[string]int) map[string]int {
+	if len(counts) == 0 {
+		return nil
 	}
-	cr := compactRecovery{
-		Code:         p.Code,
-		Field:        p.Field,
-		Reason:       p.Reason,
-		Allowed:      p.Allowed,
-		Recoverable:  p.Recoverable,
-		NextAction:   p.NextAction,
-		WorkerBudget: p.WorkerBudget,
+	cloned := make(map[string]int, len(counts))
+	for mode, count := range counts {
+		cloned[mode] = count
 	}
-	raw, err := json.Marshal(cr)
-	if err != nil {
-		return ""
-	}
-	return string(raw)
+	return cloned
 }
 
 // recoveryProblem is the shared constructor for every structured tool error

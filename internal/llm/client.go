@@ -38,7 +38,18 @@ type CompletionRequest struct {
 	// Agent runs the request as an isolated worktree session on a
 	// worktree_agent pool; other pools and modes refuse it.
 	Agent *AgentSpec `json:"-"`
+	// TraceDenyTier labels a redaction rewrite call with the closed tier of
+	// the violations it repairs (leaf, summary, cross_field, root or none).
+	// Any other value is dropped from the trace.
+	TraceDenyTier string `json:"-"`
+	// TraceUnchanged, when set, reports from the response text whether the
+	// rewrite returned every repaired field unchanged. Only the bool is
+	// traced.
+	TraceUnchanged func(content string) bool `json:"-"`
 }
+
+// traceDenyTiers is the closed gate_deny_tier vocabulary of trace lines.
+var traceDenyTiers = map[string]bool{"leaf": true, "summary": true, "cross_field": true, "root": true, "none": true}
 
 // TokenUsage records token counts returned by an inner_llm provider (in-domain L2 telemetry only).
 type TokenUsage struct {
@@ -291,6 +302,11 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 			}
 		}
 		resp.Audit = *audit
+		var unchanged *bool
+		if err == nil && req.TraceUnchanged != nil {
+			same := req.TraceUnchanged(resp.Content)
+			unchanged = &same
+		}
 		traceErr := recordLLMTrace(traceRecord{
 			required:    r.cfg.RequireAudit,
 			tag:         req.TraceTag,
@@ -302,6 +318,8 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 			duration:    time.Since(attemptStart),
 			resp:        resp,
 			err:         err,
+			denyTier:    req.TraceDenyTier,
+			unchanged:   unchanged,
 		})
 		if traceErr != nil {
 			failed++
@@ -477,6 +495,10 @@ type traceRecord struct {
 	duration    time.Duration
 	resp        CompletionResponse
 	err         error
+	// denyTier and unchanged are the closed rewrite-call telemetry fields
+	// (gate_deny_tier, unchanged_rewrite); both are omitted when unset.
+	denyTier  string
+	unchanged *bool
 }
 
 var upstreamIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
@@ -571,6 +593,12 @@ func recordLLMTrace(t traceRecord) error {
 	if t.kind == "worktree_agent" || t.kind == "command" {
 		rec["mode"] = t.kind
 		rec["exit_code"] = t.resp.ExitCode
+	}
+	if traceDenyTiers[t.denyTier] {
+		rec["gate_deny_tier"] = t.denyTier
+	}
+	if t.unchanged != nil {
+		rec["unchanged_rewrite"] = *t.unchanged
 	}
 	if run := t.resp.Agent; run != nil {
 		rec["agent_turns"], rec["agent_model_requests"] = run.Turns, run.ModelRequests

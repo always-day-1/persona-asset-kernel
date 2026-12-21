@@ -5,6 +5,7 @@ import (
 	"errors"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -302,6 +303,67 @@ func isMarkdownTableSeparator(cells []string) bool {
 		}
 	}
 	return hasCell
+}
+
+// htmlTableColspan reads a cell's colspan so a spanning HTML cell counts as
+// the columns it covers, like a Markdown row with that many cells.
+var htmlTableColspan = regexp.MustCompile(`(?i)\bcolspan\s*=\s*["']?([1-9][0-9]?)\b`)
+
+// htmlTableShape returns the largest visible HTML table outside fenced blocks:
+// data rows (tr holding at least one td, so an all-th header row is excluded,
+// as the Markdown header is) and columns (td/th per row, colspan honoured).
+// Rows and cells of a nested table belong to that table only.
+func htmlTableShape(body string) (maxRows, maxCols int) {
+	src := visibleMarkup(stripFencedBlocks(body))
+	var cells func(*markupElement) (n int, data bool)
+	cells = func(el *markupElement) (n int, data bool) {
+		for _, c := range el.children {
+			switch c.name {
+			case "table", "tr":
+				continue
+			case "td", "th":
+				span := 1
+				if m := htmlTableColspan.FindStringSubmatch(src[c.start:c.openEnd]); m != nil {
+					span, _ = strconv.Atoi(m[1])
+				}
+				n += span
+				data = data || c.name == "td"
+			}
+			inner, innerData := cells(c)
+			n += inner
+			data = data || innerData
+		}
+		return n, data
+	}
+	var rows func(*markupElement) int
+	rows = func(el *markupElement) int {
+		count := 0
+		for _, c := range el.children {
+			switch c.name {
+			case "table":
+				continue
+			case "tr":
+				n, data := cells(c)
+				maxCols = max(maxCols, n)
+				if data {
+					count++
+				}
+			}
+			count += rows(c)
+		}
+		return count
+	}
+	var walk func([]*markupElement)
+	walk = func(els []*markupElement) {
+		for _, el := range els {
+			if el.name == "table" {
+				maxRows = max(maxRows, rows(el))
+			}
+			walk(el.children)
+		}
+	}
+	walk(parseMarkupElements(src))
+	return maxRows, maxCols
 }
 
 func sectionSlots(body string) *SectionSlots {

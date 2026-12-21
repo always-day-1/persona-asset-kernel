@@ -45,7 +45,7 @@ func TestAgentSandboxMountsRustToolchainReadOnly(t *testing.T) {
 	script := `set -e
 test "$(cargo)" = "cargo-ok"
 test "$(command -v rustc)" = "/rust/toolchain/bin/rustc"
-test "$CARGO_HOME" = "/tmp/cargo-home" && test "$CARGO_TARGET_DIR" = "/tmp/cargo-target" && test "$CARGO_NET_OFFLINE" = "true"
+test "$CARGO_HOME" = "/tmp/cargo-home" && test "$CARGO_TARGET_DIR" = "/tmp/cargo-target" && test -z "${CARGO_NET_OFFLINE-}"
 test "$RUSTC" = "/rust/toolchain/bin/rustc"
 test -r /tmp/cargo-home/registry/src/crate-1.0.0/lib.rs
 test ! -e /tmp/cargo-home/credentials.toml && test ! -e /tmp/cargo-home/config.toml
@@ -65,13 +65,17 @@ mkdir -p /tmp/cargo-target/debug
 		t.Fatal("sandbox cargo lock reached the host cargo home")
 	}
 
-	// Read-only research sandboxes never receive the toolchain.
-	ro, err := k.ReadOnlyAgentLauncher(t.TempDir(), "")(context.Background(), nil, []string{"/bin/true"}, nil)
+	// Read-only research sandboxes get the same read-only toolchain, so they
+	// can run cargo checks against a target they cannot write.
+	ro, err := k.ReadOnlyAgentLauncher(t.TempDir(), "")(context.Background(), nil, []string{"/bin/bash", "-c", script}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if slices.Contains(ro.Args, "/rust/toolchain") || slices.Contains(ro.Env, "CARGO_HOME=/tmp/cargo-home") {
-		t.Fatalf("read-only sandbox mounted the Rust toolchain: %v", ro.Args)
+	if !slices.Contains(ro.Args, "/rust/toolchain") || !slices.Contains(ro.Env, "CARGO_HOME=/tmp/cargo-home") {
+		t.Fatalf("read-only sandbox lacks the Rust toolchain: %v", ro.Args)
+	}
+	if out, err := ro.CombinedOutput(); err != nil {
+		t.Fatalf("read-only rust sandbox check failed: %v\n%s", err, out)
 	}
 }
 

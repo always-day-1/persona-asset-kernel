@@ -21,6 +21,49 @@ type TestRunSummary struct {
 	CountUnit string `json:"count_unit,omitempty"`
 	// Stale marks a test run that was followed by a file-modifying edit tool call.
 	Stale bool `json:"stale,omitempty"`
+	// DBUnverified marks output reporting that a database-backed path was not
+	// exercised (no DB configured, skipped or returned early). Passing counts
+	// from such a run never prove real database behavior.
+	DBUnverified bool `json:"db_unverified,omitempty"`
+	// Granularity of go test counts: TopLevelPassed and SubtestPassed split
+	// Passed (tests only, never summed across units); PackagesPassed counts
+	// "ok" package lines printed alongside. All stay zero when the output
+	// does not distinguish them.
+	TopLevelPassed int `json:"top_level_passed,omitempty"`
+	SubtestPassed  int `json:"subtest_passed,omitempty"`
+	PackagesPassed int `json:"packages_passed,omitempty"`
+	// EnvScope names where the run executed (sandbox_isolated for the L2
+	// copy); set by the receipt builder, never parsed from output.
+	EnvScope string `json:"env_scope,omitempty"`
+	// HeadlineUnit names which existing count field is the headline:
+	// top_level_tests (TopLevelPassed), tests (Passed) or packages (Passed of
+	// a package-level run). Set by the receipt builder; it adds no count.
+	HeadlineUnit string `json:"headline_unit,omitempty"`
+	// VerificationScope is set by host evidence verification when the run
+	// passed without exercising its database paths
+	// (sandbox_offline_db_unverified); Status then reads passed_offline_only.
+	VerificationScope string `json:"verification_scope,omitempty"`
+}
+
+// Closed headline units of TestRunSummary.HeadlineUnit.
+const (
+	HeadlineTopLevelTests = "top_level_tests"
+	HeadlineTests         = "tests"
+	HeadlinePackages      = "packages"
+)
+
+// HeadlineUnitOf returns the closed headline unit of a parsed run, or "" when
+// no counts were parsed.
+func HeadlineUnitOf(run TestRunSummary) string {
+	switch {
+	case run.TopLevelPassed > 0 || run.SubtestPassed > 0:
+		return HeadlineTopLevelTests
+	case run.CountUnit == "packages":
+		return HeadlinePackages
+	case run.CountUnit == "tests":
+		return HeadlineTests
+	}
+	return ""
 }
 
 const maxTestRuns = 8
@@ -57,8 +100,8 @@ func classifyTestCommand(command string) string {
 var (
 	ansiEscapeRX   = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
 	exitCodeLine   = regexp.MustCompile(`(?m)^(?:Error:\s*)?Exit code:?\s*(-?\d+)`)
-	goTestCase     = regexp.MustCompile(`(?m)^\s*--- (PASS|FAIL|SKIP):`)
-	goTestJSONCase = regexp.MustCompile(`"Action"\s*:\s*"(pass|fail|skip)"[^}\n]*"Test"\s*:\s*"[^"]+"|"Test"\s*:\s*"[^"]+"[^}\n]*"Action"\s*:\s*"(pass|fail|skip)"`)
+	goTestCase     = regexp.MustCompile(`(?m)^(\s*)--- (PASS|FAIL|SKIP):`)
+	goTestJSONCase = regexp.MustCompile(`"Action"\s*:\s*"(pass|fail|skip)"[^}\n]*"Test"\s*:\s*"([^"]+)"|"Test"\s*:\s*"([^"]+)"[^}\n]*"Action"\s*:\s*"(pass|fail|skip)"`)
 	goPackageOK    = regexp.MustCompile(`(?m)^ok\s+\S+`)
 	goPackageFail  = regexp.MustCompile(`(?m)^FAIL\s+\S+`)
 	cargoResult    = regexp.MustCompile(`test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored`)
@@ -70,7 +113,37 @@ var (
 	unittestFailed = regexp.MustCompile(`(?m)^FAILED \(([^)]*)\)`)
 	unittestSkip   = regexp.MustCompile(`skipped=(\d+)`)
 	keyCount       = regexp.MustCompile(`(failures|errors)=(\d+)`)
+	// dbUnverifiedLine matches generic "database not exercised" diagnostics:
+	// a DB term followed by not-set/unavailable/skip wording, or skip wording
+	// followed by a DB term. Per line, case-insensitive. "no <DB term>" is
+	// decided separately by dbNoTermUnverified.
+	dbUnverifiedLine = regexp.MustCompile(`(?im)\b(?:database|db|postgres(?:ql)?|mysql|mariadb|sqlite|mongo(?:db)?|redis|database_url|[a-z_]*dsn)\b[^\n]{0,80}?\b(?:not (?:set|configured|available|reachable|found)|unavailable|unset|missing|skip(?:ped|ping)?|returning early|early return)\b|\bskip(?:ped|ping)?\b[^\n]{0,80}?\b(?:database|db|postgres(?:ql)?|mysql|mariadb|mongo(?:db)?|redis|database_url|[a-z_]*dsn)\b`)
+	// dbNoTerm captures the text after "no <DB term>" on the same line.
+	dbNoTerm = regexp.MustCompile(`(?im)\bno (?:database|db|postgres(?:ql)?|mysql|database_url|dsn)\b([^\n]{0,48})`)
+	// dbNoTermOutcome is a success report such as "no database errors" or
+	// "no db connection failures": an absent outcome, not an absent database.
+	dbNoTermOutcome = regexp.MustCompile(`(?i)^\s+(?:[a-z_-]+\s+)?(?:errors?|failures?|failed|issues?|warnings?|leaks?|problems?|regressions?|panics?|deadlocks?|conflicts?|races?|timeouts?|mismatch(?:es)?|violations?)\b`)
+	// dbNoTermMissing is what may follow "no <DB term>" when the database
+	// itself is absent: end of line or punctuation, or a word naming the
+	// missing connection, configuration or availability.
+	dbNoTermMissing = regexp.MustCompile(`(?i)^(?:\s*(?:[.,;:!()\[\]"'<>]|$)|\s+(?:connection|connectivity|configured|configuration|config|available|access|server|instance|url|dsn|env|environment|variable|set|specified|provided|found|given|reachable|running|present|detected)\b)`)
 )
+
+// dbNoTermUnverified reports a "no <DB term>" line that says the database
+// was absent (not configured, unreachable, missing), never a success report
+// such as "no database errors".
+func dbNoTermUnverified(output string) bool {
+	for _, m := range dbNoTerm.FindAllStringSubmatch(output, -1) {
+		tail := m[1]
+		if dbNoTermOutcome.MatchString(tail) {
+			continue
+		}
+		if dbNoTermMissing.MatchString(tail) {
+			return true
+		}
+	}
+	return false
+}
 
 // summarizeTestRun builds the receipt for one finished test or build command
 // from its full tool result text.
@@ -83,6 +156,7 @@ func summarizeTestRun(category, output string, isError bool) TestRunSummary {
 		run.ExitCode = 1
 	}
 	parseTestCounts(&run, clean)
+	run.DBUnverified = dbUnverifiedLine.MatchString(clean) || dbNoTermUnverified(clean)
 	switch {
 	case run.ExitCode != 0 || run.Failed > 0:
 		run.Status = "failed"
@@ -107,9 +181,15 @@ func parseTestCounts(run *TestRunSummary, output string) {
 	}
 	if cases := goTestCase.FindAllStringSubmatch(output, -1); cases != nil {
 		for _, m := range cases {
-			switch m[1] {
+			switch m[2] {
 			case "PASS":
 				run.Passed++
+				// go test -v indents subtest results under their parent.
+				if m[1] == "" {
+					run.TopLevelPassed++
+				} else {
+					run.SubtestPassed++
+				}
 			case "FAIL":
 				run.Failed++
 			case "SKIP":
@@ -117,17 +197,23 @@ func parseTestCounts(run *TestRunSummary, output string) {
 			}
 		}
 		run.CountUnit = "tests"
+		run.PackagesPassed = len(goPackageOK.FindAllString(output, -1))
 		return
 	}
 	if jcases := goTestJSONCase.FindAllStringSubmatch(output, -1); jcases != nil {
 		for _, m := range jcases {
-			act := m[1]
+			act, name := m[1], m[2]
 			if act == "" {
-				act = m[2]
+				act, name = m[4], m[3]
 			}
 			switch act {
 			case "pass":
 				run.Passed++
+				if strings.Contains(name, "/") {
+					run.SubtestPassed++
+				} else {
+					run.TopLevelPassed++
+				}
 			case "fail":
 				run.Failed++
 			case "skip":

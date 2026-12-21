@@ -146,7 +146,12 @@ func TestDocUpdateGateBlocksAgentHarvestedBodyBeforeCommit(t *testing.T) {
 	repoK := repokernel.New(cfg, nil)
 	client := &stubAgentLLM{agentPool: true, fn: func(req llm.CompletionRequest) (llm.CompletionResponse, error) {
 		if req.Agent == nil {
-			t.Fatalf("unexpected synthesis call before harvest gate")
+			// The only tool-free call is the single write-boundary self-heal;
+			// echoing the dirty body back must fail closed (unchanged).
+			if !strings.HasPrefix(req.TraceTag, "sidecar-redaction-rewrite-") {
+				t.Fatalf("unexpected synthesis call before harvest gate: %s", req.TraceTag)
+			}
+			return llm.CompletionResponse{Content: echoDocRewrite(t, req, "blk_001", docUpdateCanaryBody)}, nil
 		}
 		var workDir string
 		for _, mount := range req.Agent.ExtraMounts {
@@ -168,4 +173,25 @@ func TestDocUpdateGateBlocksAgentHarvestedBodyBeforeCommit(t *testing.T) {
 	w := NewWorker(cfg, dockernel.New(cfg, prov, nil), repoK, client, nil)
 	w.AuditLog = nil
 	assertDocUpdateBlocked(t, w, prov)
+}
+
+// echoDocRewrite answers a redaction rewrite of doc_updates.<id> with the
+// original body unchanged, in whichever shape the rewrite mode asks for.
+func echoDocRewrite(t *testing.T, req llm.CompletionRequest, id, body string) string {
+	t.Helper()
+	var in map[string]any
+	if err := json.Unmarshal([]byte(req.UserPrompt), &in); err != nil {
+		t.Fatalf("rewrite prompt is not JSON: %v", err)
+	}
+	var out any
+	switch in["rewrite_mode"] {
+	case "field_patch":
+		out = map[string]any{"patches": map[string]any{"doc_updates." + id: body}}
+	case "whole_field":
+		out = map[string]any{"value": body}
+	default:
+		out = map[string]any{"doc_updates": map[string]any{id: body}}
+	}
+	raw, _ := json.Marshal(out)
+	return string(raw)
 }

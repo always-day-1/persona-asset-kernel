@@ -15,8 +15,8 @@ func TestInitializeAndPromptEvidenceRules(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read prompts/instructions.md: %v", err)
 	}
-	if len(prompt) > 17_200 {
-		t.Fatalf("instructions.md is %d bytes, over 17200", len(prompt))
+	if len(prompt) > 14_000 {
+		t.Fatalf("instructions.md is %d bytes, over 14000", len(prompt))
 	}
 
 	for _, marker := range []string{

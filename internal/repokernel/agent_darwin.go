@@ -104,12 +104,13 @@ func parseLoopbackHTTPPort(rawURL string) int {
 	return p
 }
 
-// agentLauncherWithMode builds a default-deny macOS Seatbelt (sandbox-exec)
-// sandbox for an L2 worker: no network except the single IPv4 loopback relay
-// port, strict minimal mach-lookup allowlist, narrowed system read paths, no
-// host HOME or unrelated controlled trees, rename-protected read-only overlays,
-// and writes restricted strictly to the work copy (when writable) and explicit
-// writable scratch mounts.
+// agentLauncherWithMode builds a file-default-deny macOS Seatbelt
+// (sandbox-exec) sandbox for an L2 worker: the host network is open (TCP/UDP,
+// DNS, TLS trust) while Unix sockets stay closed outside the session scratch,
+// so kernel control sockets cannot be reached; a minimal mach-lookup
+// allowlist, narrowed system read paths, no host HOME or unrelated controlled
+// trees, rename-protected read-only overlays, and writes restricted strictly
+// to the work copy (when writable) and explicit writable scratch mounts.
 func (k *Kernel) agentLauncherWithMode(work, workdir string, readOnly bool) func(context.Context, []llm.AgentMount, []string, []string) (*exec.Cmd, error) {
 	return func(ctx context.Context, mounts []llm.AgentMount, argv, env []string) (*exec.Cmd, error) {
 		launcher, err := k.executable("sandbox-exec")
@@ -177,10 +178,13 @@ func (k *Kernel) agentLauncherWithMode(work, workdir string, readOnly bool) func
 		if sdk, err := k.goSDK(realWork, workdir); err == nil && k.runtimeDir(sdk) == nil {
 			readDirs = append(readDirs, sdk)
 			pathDirs = append(pathDirs, filepath.Join(sdk, "bin"))
+			goFlags := "GOFLAGS=-buildvcs=false"
+			if readOnly {
+				goFlags += " -mod=readonly"
+			}
 			goEnv := []string{
 				"GOROOT=" + sdk, "GOTOOLCHAIN=local",
-				"GOENV=off", "GOWORK=off", "GOPROXY=off", "GOSUMDB=off", "GONOSUMDB=*", "GOTELEMETRY=off",
-				"GOFLAGS=-buildvcs=false -mod=readonly",
+				"GOENV=off", "GOWORK=off", "GOTELEMETRY=off", goFlags,
 			}
 			if sandboxTmp != "" {
 				goEnv = append(goEnv,
@@ -201,62 +205,64 @@ func (k *Kernel) agentLauncherWithMode(work, workdir string, readOnly bool) func
 			pathDirs = append(pathDirs, filepath.Dir(nodeBin))
 		}
 
-		if !readOnly {
-			if strings.TrimSpace(k.cfg.Gates.BrowserBinary) != "" {
-				if realBrowser, err := config.TrustedBrowserBinary(k.cfg.Gates.BrowserBinary, k.cfg.Domains.ControlledPaths); err == nil {
-					browserDir := filepath.Dir(realBrowser)
-					readDirs = append(readDirs, browserDir)
-					mappings = append(mappings, sbPathMap{virtual: "/browser", real: browserDir, isDir: true})
-					env = append(env, "CHROME="+realBrowser)
-					hasBrowser = true
+		if !readOnly && strings.TrimSpace(k.cfg.Gates.BrowserBinary) != "" {
+			if realBrowser, err := config.TrustedBrowserBinary(k.cfg.Gates.BrowserBinary, k.cfg.Domains.ControlledPaths); err == nil {
+				browserDir := filepath.Dir(realBrowser)
+				readDirs = append(readDirs, browserDir)
+				mappings = append(mappings, sbPathMap{virtual: "/browser", real: browserDir, isDir: true})
+				env = append(env, "CHROME="+realBrowser)
+				hasBrowser = true
+			}
+		}
+		for target, src := range k.cfg.Gates.ExtraROMounts {
+			if realSrc, err := config.TrustedExtraROMount(src, target, k.cfg.Domains.ControlledPaths); err == nil {
+				if realCanonical, isDir, rerr := resolveRealPath(realSrc); rerr == nil {
+					if isDir {
+						readDirs = append(readDirs, realCanonical)
+					} else {
+						readFiles = append(readFiles, realCanonical)
+					}
+					mappings = append(mappings, sbPathMap{virtual: target, real: realCanonical, isDir: isDir})
 				}
 			}
-			for target, src := range k.cfg.Gates.ExtraROMounts {
-				if realSrc, err := config.TrustedExtraROMount(src, target, k.cfg.Domains.ControlledPaths); err == nil {
-					if realCanonical, isDir, rerr := resolveRealPath(realSrc); rerr == nil {
-						if isDir {
-							readDirs = append(readDirs, realCanonical)
-						} else {
-							readFiles = append(readFiles, realCanonical)
-						}
-						mappings = append(mappings, sbPathMap{virtual: target, real: realCanonical, isDir: isDir})
+		}
+		if toolchain, cargoHome := k.rustRuntime(); toolchain != "" {
+			readDirs = append(readDirs, toolchain)
+			pathDirs = append(pathDirs, filepath.Join(toolchain, "bin"))
+			mappings = append(mappings, sbPathMap{virtual: sandboxRustToolchain, real: toolchain, isDir: true})
+			rustEnv := []string{
+				"RUSTC=" + filepath.Join(toolchain, "bin", "rustc"),
+				"RUSTDOC=" + filepath.Join(toolchain, "bin", "rustdoc"),
+			}
+			if sandboxTmp != "" {
+				sbCargoHome := filepath.Join(sandboxTmp, "cargo-home")
+				sbCargoTarget := filepath.Join(sandboxTmp, "cargo-target")
+				_ = os.MkdirAll(sbCargoHome, 0o700)
+				_ = os.MkdirAll(sbCargoTarget, 0o700)
+				for _, cache := range []string{"registry", "git"} {
+					if cargoHome == "" {
+						break
+					}
+					if realCache, err := config.TrustedRuntimeDir(filepath.Join(cargoHome, cache), k.cfg.Domains.ControlledPaths); err == nil {
+						readDirs = append(readDirs, realCache)
+						_ = os.Symlink(realCache, filepath.Join(sbCargoHome, cache))
 					}
 				}
+				rustEnv = append(rustEnv, "CARGO_HOME="+sbCargoHome, "CARGO_TARGET_DIR="+sbCargoTarget)
 			}
-			if toolchain, cargoHome := k.rustRuntime(); toolchain != "" {
-				readDirs = append(readDirs, toolchain)
-				pathDirs = append(pathDirs, filepath.Join(toolchain, "bin"))
-				mappings = append(mappings, sbPathMap{virtual: sandboxRustToolchain, real: toolchain, isDir: true})
-				rustEnv := []string{
-					"CARGO_NET_OFFLINE=true",
-					"RUSTC=" + filepath.Join(toolchain, "bin", "rustc"),
-					"RUSTDOC=" + filepath.Join(toolchain, "bin", "rustdoc"),
-				}
-				if sandboxTmp != "" {
-					sbCargoHome := filepath.Join(sandboxTmp, "cargo-home")
-					sbCargoTarget := filepath.Join(sandboxTmp, "cargo-target")
-					_ = os.MkdirAll(sbCargoHome, 0o700)
-					_ = os.MkdirAll(sbCargoTarget, 0o700)
-					for _, cache := range []string{"registry", "git"} {
-						if cargoHome == "" {
-							break
-						}
-						if realCache, err := config.TrustedRuntimeDir(filepath.Join(cargoHome, cache), k.cfg.Domains.ControlledPaths); err == nil {
-							readDirs = append(readDirs, realCache)
-							_ = os.Symlink(realCache, filepath.Join(sbCargoHome, cache))
-						}
-					}
-					rustEnv = append(rustEnv, "CARGO_HOME="+sbCargoHome, "CARGO_TARGET_DIR="+sbCargoTarget)
-				}
-				if cargoHome != "" {
-					denySensitiveFiles = append(denySensitiveFiles,
-						filepath.Join(cargoHome, "credentials.toml"),
-						filepath.Join(cargoHome, "credentials"),
-						filepath.Join(cargoHome, "config.toml"),
-					)
-				}
-				env = append(env, rustEnv...)
+			if cargoHome != "" {
+				denySensitiveFiles = append(denySensitiveFiles,
+					filepath.Join(cargoHome, "credentials.toml"),
+					filepath.Join(cargoHome, "credentials"),
+					filepath.Join(cargoHome, "config.toml"),
+				)
 			}
+			env = append(env, rustEnv...)
+		}
+		var gitCommonDir string
+		if readOnly {
+			env = append(env, "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0")
+			gitCommonDir = linkedWorktreeCommonDir(realWork)
 		}
 
 		// Sort path mappings longest virtual prefix first for deterministic translation.
@@ -354,6 +360,7 @@ func (k *Kernel) agentLauncherWithMode(work, workdir string, readOnly bool) func
 		profile, err := buildDarwinSeatbeltProfile(darwinSeatbeltSpec{
 			realWork:           realWork,
 			readOnly:           readOnly,
+			gitCommonDir:       gitCommonDir,
 			readDirs:           readDirs,
 			readFiles:          readFiles,
 			verifiedCLIBinary:  verifiedCLIBinary,
@@ -362,8 +369,6 @@ func (k *Kernel) agentLauncherWithMode(work, workdir string, readOnly bool) func
 			roOverlays:         roOverlays,
 			controlledPaths:    k.cfg.Domains.ControlledPaths,
 			denySensitiveFiles: denySensitiveFiles,
-			relayPort:          relayPort,
-			relayBindInSandbox: relayBindInSandbox,
 			relaySocket:        relaySocket,
 			hasBrowser:         hasBrowser,
 		})
@@ -382,6 +387,7 @@ func (k *Kernel) agentLauncherWithMode(work, workdir string, readOnly bool) func
 type darwinSeatbeltSpec struct {
 	realWork           string
 	readOnly           bool
+	gitCommonDir       string
 	readDirs           []string
 	readFiles          []string
 	verifiedCLIBinary  string
@@ -390,8 +396,6 @@ type darwinSeatbeltSpec struct {
 	roOverlays         []sbPathMap
 	controlledPaths    []string
 	denySensitiveFiles []string
-	relayPort          int
-	relayBindInSandbox bool
 	relaySocket        string
 	hasBrowser         bool
 }
@@ -413,6 +417,8 @@ func buildDarwinSeatbeltProfile(spec darwinSeatbeltSpec) (string, error) {
 	sb.WriteString("(allow sysctl-read)\n")
 	// Strictly minimal Mach service allowlist: never allow LaunchServices,
 	// launchd submit, Pasteboard, Spotlight (mds), SecurityServer, or AppleEvents.
+	// Name resolution and TLS certificate evaluation need the resolver,
+	// network configuration and trust daemons; keychain items stay unreachable.
 	sb.WriteString("(allow mach-lookup\n")
 	for _, svc := range []string{
 		"com.apple.system.logger",
@@ -420,6 +426,13 @@ func buildDarwinSeatbeltProfile(spec darwinSeatbeltSpec) (string, error) {
 		"com.apple.bsd.dirhelper",
 		"com.apple.system.opendirectoryd.libinfo",
 		"com.apple.system.notification_center",
+		"com.apple.dnssd.service",
+		"com.apple.SystemConfiguration.DNSConfiguration",
+		"com.apple.SystemConfiguration.configd",
+		"com.apple.networkd",
+		"com.apple.trustd",
+		"com.apple.trustd.agent",
+		"com.apple.ocspd",
 	} {
 		sb.WriteString("  (global-name \"" + svc + "\")\n")
 	}
@@ -435,8 +448,8 @@ func buildDarwinSeatbeltProfile(spec darwinSeatbeltSpec) (string, error) {
 	//    (never blanket /usr so /usr/local/{etc,var,tmp} stay outside read grants).
 	//  - Immutable Homebrew package subtrees only on both /opt/homebrew and
 	//    /usr/local (never mutable etc, var, or tmp).
-	//  - Excludes /etc/hosts, /etc/resolv.conf, /Library/Preferences,
-	//    /Library/Keychains, and /Library/Application Support.
+	//  - Excludes /Library/Preferences, /Library/Keychains, and
+	//    /Library/Application Support; resolver files are literal grants below.
 	sysReadDirs := []string{
 		"/usr/bin", "/usr/sbin", "/usr/lib", "/usr/libexec", "/usr/share", "/usr/include",
 		"/bin", "/sbin", "/System",
@@ -466,6 +479,11 @@ func buildDarwinSeatbeltProfile(spec darwinSeatbeltSpec) (string, error) {
 		"/private/etc/localtime",
 		"/private/etc/passwd",
 		"/private/etc/group",
+		"/private/etc/hosts",
+		"/private/etc/resolv.conf",
+		"/private/var/run/resolv.conf",
+		"/private/etc/services",
+		"/private/etc/protocols",
 		"/dev/null",
 		"/dev/zero",
 		"/dev/random",
@@ -565,6 +583,15 @@ func buildDarwinSeatbeltProfile(spec darwinSeatbeltSpec) (string, error) {
 		return "", err
 	}
 	sb.WriteString("(allow file-read* file-read-metadata file-test-existence (subpath " + qWork + "))\n")
+	// A read-only linked worktree reads its history from the repository
+	// directory its verified gitdir names.
+	var qGitCommon string
+	if spec.readOnly && spec.gitCommonDir != "" {
+		if qGitCommon, err = sbQuote(spec.gitCommonDir); err != nil {
+			return "", err
+		}
+		sb.WriteString("(allow file-read* file-read-metadata file-test-existence (subpath " + qGitCommon + "))\n")
+	}
 
 	sb.WriteString("(allow file-write*\n")
 	for _, dev := range []string{"/dev/null", "/dev/zero", "/dev/dtracehelper", "/dev/tty"} {
@@ -662,6 +689,9 @@ func buildDarwinSeatbeltProfile(spec darwinSeatbeltSpec) (string, error) {
 	//    c) Read-only worktree mode forbids all writes under realWork.
 	if spec.readOnly {
 		sb.WriteString("(deny file-write* (subpath " + qWork + "))\n")
+		if qGitCommon != "" {
+			sb.WriteString("(deny file-write* (subpath " + qGitCommon + "))\n")
+		}
 	}
 
 	//    d) Read-only overlay mounts inside a writable work directory (e.g. protected
@@ -719,23 +749,29 @@ func buildDarwinSeatbeltProfile(spec darwinSeatbeltSpec) (string, error) {
 		sb.WriteString("(deny process-exec (literal \"" + tool + "\"))\n")
 	}
 
-	// 6. Network isolation: deny everything by default; allow ONLY IPv4 TCP
-	//    (tcp4 explicitly excludes IPv6 [::1] and UDP) to the single pinned
-	//    loopback relay port. Host-bound relay mode needs ONLY network-outbound.
-	if spec.relayPort > 0 {
-		portStr := strconv.Itoa(spec.relayPort)
-		if spec.relayBindInSandbox && spec.relaySocket != "" {
-			qSock, err := sbQuote(spec.relaySocket)
-			if err != nil {
-				return "", err
-			}
-			sb.WriteString("(allow network-bind (local tcp4 \"localhost:" + portStr + "\"))\n")
-			sb.WriteString("(allow network-inbound (local tcp4 \"localhost:" + portStr + "\"))\n")
-			sb.WriteString("(allow network-outbound (remote tcp4 \"localhost:" + portStr + "\"))\n")
-			sb.WriteString("(allow network-outbound (remote unix-socket (literal " + qSock + ")))\n")
-		} else if !spec.relayBindInSandbox {
-			sb.WriteString("(allow network-outbound (remote tcp4 \"localhost:" + portStr + "\"))\n")
+	// 6. Network: the session shares the host network (TCP/UDP, DNS, TLS), as
+	//    the L2 runs inside the internal compliance domain; the boundary is
+	//    files, credentials and the outbound redaction gate, not the wire.
+	//    Unix sockets stay closed except the system resolver, the in-sandbox
+	//    relay socket and the session's own writable paths, so same-UID kernel
+	//    control sockets (l1.sock, l2.sock) cannot be dialled by path.
+	sb.WriteString("(allow network*)\n")
+	sb.WriteString("(allow system-socket)\n")
+	sb.WriteString("(deny network-outbound (remote unix-socket (subpath \"/\")))\n")
+	sb.WriteString("(allow network-outbound (remote unix-socket (literal \"/private/var/run/mDNSResponder\")))\n")
+	if spec.relaySocket != "" {
+		qSock, err := sbQuote(spec.relaySocket)
+		if err != nil {
+			return "", err
 		}
+		sb.WriteString("(allow network-outbound (remote unix-socket (literal " + qSock + ")))\n")
+	}
+	for _, d := range spec.writeDirs {
+		q, err := sbQuote(d)
+		if err != nil {
+			return "", err
+		}
+		sb.WriteString("(allow network-outbound (remote unix-socket (subpath " + q + ")))\n")
 	}
 
 	return sb.String(), nil

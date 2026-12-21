@@ -36,6 +36,20 @@ func TestDarwinSeatbeltSandboxIsolation(t *testing.T) {
 	go http.Serve(listener, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("host")) }))
 	defer listener.Close()
 
+	// A same-UID control socket outside the session (the shape of l1.sock)
+	// must stay undiallable even though the network is open.
+	ctlDir, err := os.MkdirTemp("/private/tmp", "ak-ctl-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(ctlDir) })
+	ctlLn, err := net.Listen("unix", filepath.Join(ctlDir, "l1.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	go http.Serve(ctlLn, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ctl")) }))
+	defer ctlLn.Close()
+
 	work := t.TempDir()
 	realWork, err := canonicalDir(work)
 	if err != nil {
@@ -62,11 +76,12 @@ ps eww "$PPID" 2>/dev/null | grep -q "host-only" && echo parent-env-leaked
 /usr/bin/security dump-keychain >/dev/null 2>&1 && echo keychain-dumped
 /usr/bin/osascript -e 'return 1' >/dev/null 2>&1 && echo osascript-allowed
 (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && echo loopback-open
-(exec 3<>/dev/tcp/198.51.100.1/80) 2>/dev/null && echo internet-open
+curl -sS --max-time 2 --unix-socket "$CTLSOCK" http://ctl/ >/dev/null 2>&1 && echo ctl-socket-open
 test -z "${SECRET-}" || echo env-leaked
 exit 0`
 	cmd, err := k.AgentLauncher(work, "")(context.Background(), nil, []string{"/bin/bash", "-c", script},
-		[]string{"CONTROLLED=" + realCtrl, "HOSTHOME=" + home, "PORT=" + strings.TrimPrefix(listener.Addr().String(), "127.0.0.1:")})
+		[]string{"CONTROLLED=" + realCtrl, "HOSTHOME=" + home, "PORT=" + strings.TrimPrefix(listener.Addr().String(), "127.0.0.1:"),
+			"CTLSOCK=" + filepath.Join(ctlDir, "l1.sock")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,8 +90,10 @@ exit 0`
 	}
 	t.Setenv("SECRET", "host-only")
 	out, err := cmd.CombinedOutput()
-	if err != nil || strings.TrimSpace(string(out)) != "" {
-		t.Fatalf("Darwin Seatbelt sandbox escaped: %v\n%s", err, out)
+	// The network and resolver files are open; files, credentials, GUI and
+	// keychain helpers and control sockets are not.
+	if want := "hosts-readable\nresolv-readable\nloopback-open"; err != nil || strings.TrimSpace(string(out)) != want {
+		t.Fatalf("Darwin Seatbelt sandbox boundary drifted (want %q): %v\n%s", want, err, out)
 	}
 	if data, err := os.ReadFile(filepath.Join(realWork, "written")); err != nil || string(data) != "ok\n" {
 		t.Fatalf("work copy not writable: %v %q", err, string(data))
@@ -184,7 +201,7 @@ echo after > ./sections/editable.md
 	}
 }
 
-func TestDarwinSeatbeltRelayAllowsOnlyPinnedLoopbackPort(t *testing.T) {
+func TestDarwinSeatbeltRelayOpenLoopbackClosedControlSockets(t *testing.T) {
 	dir := initTempGitGoRepo(t, "")
 	k := New(repoTestConfig(dir), nil)
 	if _, err := k.executable("sandbox-exec"); err != nil {
@@ -226,6 +243,17 @@ func TestDarwinSeatbeltRelayAllowsOnlyPinnedLoopbackPort(t *testing.T) {
 	}))
 	defer forbiddenLn.Close()
 	forbiddenPort := strings.TrimPrefix(forbiddenLn.Addr().String(), "127.0.0.1:")
+	ctlDir := filepath.Join(helperDir, "ctl")
+	if err := os.Mkdir(ctlDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctlSock := filepath.Join(ctlDir, "l1.sock")
+	ctlLn, err := net.Listen("unix", ctlSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go http.Serve(ctlLn, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ctl-reached")) }))
+	defer ctlLn.Close()
 
 	work := t.TempDir()
 	mounts := []llm.AgentMount{
@@ -234,7 +262,8 @@ func TestDarwinSeatbeltRelayAllowsOnlyPinnedLoopbackPort(t *testing.T) {
 	}
 	script := `set -u
 echo "relay=$(curl -sS --max-time 3 "$ANTHROPIC_BASE_URL/v1/messages" || echo FAIL)"
-echo "forbidden=$(curl -sS --max-time 2 "http://127.0.0.1:$FORBIDDEN_PORT/" 2>/dev/null || echo BLOCKED)"
+echo "other=$(curl -sS --max-time 2 "http://127.0.0.1:$OTHER_PORT/" 2>/dev/null || echo BLOCKED)"
+echo "ctl=$(curl -sS --max-time 2 --unix-socket "$CTLSOCK" http://ctl/ 2>/dev/null || echo BLOCKED)"
 `
 	argv := []string{
 		"/opt/kernel/persona-asset-kernel", llm.AgentRelayCommand,
@@ -243,7 +272,8 @@ echo "forbidden=$(curl -sS --max-time 2 "http://127.0.0.1:$FORBIDDEN_PORT/" 2>/d
 	}
 	env := []string{
 		"ANTHROPIC_BASE_URL=http://127.0.0.1:17080",
-		"FORBIDDEN_PORT=" + forbiddenPort,
+		"OTHER_PORT=" + forbiddenPort,
+		"CTLSOCK=" + ctlSock,
 	}
 	cmd, err := k.AgentLauncher(work, "")(context.Background(), mounts, argv, env)
 	if err != nil {
@@ -257,12 +287,15 @@ echo "forbidden=$(curl -sS --max-time 2 "http://127.0.0.1:$FORBIDDEN_PORT/" 2>/d
 	if !strings.Contains(text, "relay=relayed-ok") {
 		t.Fatalf("expected relay success, got:\n%s", text)
 	}
-	if !strings.Contains(text, "forbidden=BLOCKED") {
-		t.Fatalf("expected forbidden host loopback port blocked, got:\n%s", text)
+	for _, want := range []string{"other=forbidden", "ctl=BLOCKED"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing %q (host loopback open, control socket closed):\n%s", want, text)
+		}
 	}
 
-	// Host-bound IPv4 relay (--no-relay): allows ONLY outbound IPv4 tcp4 to pinned port,
-	// blocks IPv6 [::1]:<port> bind & connect, and ignores --socket after "--".
+	// Host-bound relay (--no-relay, every production session): the host
+	// network is open, a control socket outside the session stays closed and
+	// a --socket after "--" never reaches the profile.
 	hostLn, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -275,9 +308,9 @@ echo "forbidden=$(curl -sS --max-time 2 "http://127.0.0.1:$FORBIDDEN_PORT/" 2>/d
 
 	hostScript := `set -u
 echo "host=$(curl -sS --max-time 3 "$ANTHROPIC_BASE_URL/v1/messages" || echo FAIL)"
-echo "forbidden=$(curl -sS --max-time 2 "http://127.0.0.1:$FORBIDDEN_PORT/" 2>/dev/null || echo BLOCKED)"
-python3 -c "import socket; s=socket.socket(socket.AF_INET6); s.bind(('::1', int('$HOST_PORT'))); print('v6bind=LEAK')" 2>/dev/null || echo "v6bind=BLOCKED"
-python3 -c "import socket; s=socket.socket(socket.AF_INET); s.bind(('127.0.0.1', 0)); print('v4bind=LEAK')" 2>/dev/null || echo "v4bind=BLOCKED"
+echo "other=$(curl -sS --max-time 2 "http://127.0.0.1:$OTHER_PORT/" 2>/dev/null || echo BLOCKED)"
+echo "ctl=$(curl -sS --max-time 2 --unix-socket "$CTLSOCK" http://ctl/ 2>/dev/null || echo BLOCKED)"
+python3 -c "import socket; s=socket.socket(socket.AF_INET); s.bind(('127.0.0.1', 0)); print('v4bind=OK')" 2>/dev/null || echo "v4bind=BLOCKED"
 (ulimit -n 8192 2>/dev/null && echo "nofile=RAISED" || echo "nofile=CAPPED_$(ulimit -Hn)")
 `
 	hostArgv := []string{
@@ -286,17 +319,17 @@ python3 -c "import socket; s=socket.socket(socket.AF_INET); s.bind(('127.0.0.1',
 	}
 	hostEnv := []string{
 		"ANTHROPIC_BASE_URL=http://127.0.0.1:" + hostPort,
-		"FORBIDDEN_PORT=" + forbiddenPort,
-		"HOST_PORT=" + hostPort,
+		"OTHER_PORT=" + forbiddenPort,
+		"CTLSOCK=" + ctlSock,
 	}
 	hostCmd, err := k.AgentLauncher(work, "")(context.Background(), mounts[:1], hostArgv, hostEnv)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Profile must NOT contain attacker-injected socket or network-bind.
+	// Profile must NOT carry the attacker-injected socket.
 	if len(hostCmd.Args) >= 3 {
 		prof := hostCmd.Args[2]
-		if strings.Contains(prof, "attacker-injected.sock") || strings.Contains(prof, "network-bind") {
+		if strings.Contains(prof, "attacker-injected.sock") {
 			t.Fatalf("unexpected Seatbelt profile rule in host-relay mode:\n%s", prof)
 		}
 	}
@@ -305,7 +338,7 @@ python3 -c "import socket; s=socket.socket(socket.AF_INET); s.bind(('127.0.0.1',
 		t.Fatalf("host-relay sandbox run failed: %v\n%s", err, string(hostOut))
 	}
 	ht := string(hostOut)
-	for _, want := range []string{"host=host-relay-ok", "forbidden=BLOCKED", "v6bind=BLOCKED", "v4bind=BLOCKED", "nofile=CAPPED_4096"} {
+	for _, want := range []string{"host=host-relay-ok", "other=forbidden", "ctl=BLOCKED", "v4bind=OK", "nofile=CAPPED_4096"} {
 		if !strings.Contains(ht, want) {
 			t.Fatalf("missing %q in host-relay output:\n%s", want, ht)
 		}

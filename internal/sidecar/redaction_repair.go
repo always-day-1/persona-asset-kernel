@@ -169,11 +169,14 @@ func expandContainerLeaves(draft map[string]any, path string) (map[string]string
 // for fields whose feedback is exclusively HOST_ABS_PATH_DENIED. Unknown
 // unrelated host paths stay untouched for model repair; nothing is masked
 // wholesale, and the caller re-inspects the whole candidate.
-func applyHostPathRelativization(g *redaction.Gate, draft map[string]any, feedback []redaction.RewriteFeedbackItem) (map[string]any, bool) {
+func applyHostPathRelativization(g *redaction.Gate, draft map[string]any, feedback []redaction.RewriteFeedbackItem, policies ...*runtimePathPolicy) (map[string]any, bool) {
 	if g == nil || draft == nil || len(feedback) == 0 {
 		return nil, false
 	}
 	policy := newRuntimePathPolicy("", nil, "", true)
+	if len(policies) > 0 && policies[0] != nil {
+		policy = policies[0]
+	}
 	groups, blocked, blockAll := deterministicFeedbackGroups(draft, feedback)
 	if blockAll {
 		return nil, false
@@ -214,11 +217,9 @@ func applyHostPathRelativization(g *redaction.Gate, draft map[string]any, feedba
 		if !ok {
 			continue
 		}
-		if s, isStr := ref.value().(string); isStr {
-			if next := normalizeRuntimeHostPath(g, s, ref.key, policy, nil); next != s {
-				ref.set(next)
-				changed = true
-			}
+		if next, valueChanged := normalizeHostPathValue(g, ref.value(), ref.key, policy); valueChanged {
+			ref.set(next)
+			changed = true
 		}
 		if ref.parentMap != nil {
 			if nextKey := normalizeRuntimeHostPath(g, ref.key, "", policy, nil); nextKey != ref.key && nextKey != "" {
@@ -231,6 +232,50 @@ func applyHostPathRelativization(g *redaction.Gate, draft map[string]any, feedba
 		}
 	}
 	return cloned, changed
+}
+
+func normalizeHostPathValue(g *redaction.Gate, value any, fieldKey string, policy *runtimePathPolicy) (any, bool) {
+	switch typed := value.(type) {
+	case string:
+		next := normalizeRuntimeHostPath(g, typed, fieldKey, policy, nil)
+		return next, next != typed
+	case []any:
+		changed := false
+		for i, child := range typed {
+			next, childChanged := normalizeHostPathValue(g, child, fieldKey, policy)
+			if childChanged {
+				typed[i] = next
+				changed = true
+			}
+		}
+		return typed, changed
+	case map[string]any:
+		changed := false
+		keys := make([]string, 0, len(typed))
+		for key := range typed {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			child, childChanged := normalizeHostPathValue(g, typed[key], key, policy)
+			nextKey := normalizeRuntimeHostPath(g, key, "", policy, nil)
+			if nextKey != key && nextKey != "" {
+				if _, exists := typed[nextKey]; !exists {
+					delete(typed, key)
+					typed[nextKey] = child
+					changed = true
+					continue
+				}
+			}
+			if childChanged {
+				typed[key] = child
+				changed = true
+			}
+		}
+		return typed, changed
+	default:
+		return value, false
+	}
 }
 
 // resolveJSONFieldRef resolves path with the legacy dotted parser first and
@@ -363,7 +408,7 @@ func normalizeRewriteEnvelopeDepth(parsed map[string]any, requested map[string]s
 		}
 	}
 	if m, ok := parsed["patches"].(map[string]any); ok {
-		return map[string]any{"patches": m}
+		return map[string]any{"patches": normalizeArrayContainerPatches(m, requested)}
 	}
 	if patchMode {
 		if direct, ok := directFieldPatches(parsed, requested); ok {
@@ -399,6 +444,156 @@ func normalizeRewriteEnvelopeDepth(parsed map[string]any, requested map[string]s
 		}
 	}
 	return parsed
+}
+
+func normalizeArrayContainerPatches(raw map[string]any, requested map[string]string) map[string]any {
+	if requested == nil || len(raw) == 0 {
+		return raw
+	}
+	out := make(map[string]any, len(raw))
+	for key, value := range raw {
+		out[key] = value
+	}
+	for rawPath, value := range raw {
+		array, ok := value.([]any)
+		if !ok {
+			continue
+		}
+		parent := normalizePatchPath(rawPath)
+		paths := make([]string, len(array))
+		for i := range array {
+			paths[i] = parent + "[" + strconv.Itoa(i) + "]"
+			if _, exists := requested[paths[i]]; !exists {
+				paths = nil
+				break
+			}
+			if _, isString := array[i].(string); !isString {
+				paths = nil
+				break
+			}
+		}
+		if len(paths) == 0 {
+			continue
+		}
+		allRequested := len(paths) == len(requested)
+		if !allRequested {
+			continue
+		}
+		delete(out, rawPath)
+		for i, path := range paths {
+			out[path] = array[i]
+		}
+	}
+	return out
+}
+
+// localizePathSeamFindings returns only finding indexes implicated by a
+// pure-path container violation. It runs the frozen gate on bounded in-memory
+// windows and exposes indexes only; no candidate content leaves this package.
+func localizePathSeamFindings(g *redaction.Gate, draft map[string]any, feedback []redaction.RewriteFeedbackItem) []int {
+	if g == nil || draft == nil || len(feedback) == 0 || !pathOnlyCrossFieldFeedback(feedback) {
+		return nil
+	}
+	findings, ok := draft["findings"].([]any)
+	if !ok || len(findings) == 0 {
+		return nil
+	}
+	indexes := map[int]bool{}
+	for _, item := range feedback {
+		path := normalizePatchPath(item.FieldPath)
+		if index, ok := findingIndexFromContainerPath(path); ok {
+			indexes[index] = true
+		}
+		for _, boundary := range item.BoundaryFields {
+			if index, ok := findingIndexFromContainerPath(normalizePatchPath(boundary)); ok {
+				indexes[index] = true
+			}
+		}
+	}
+	if len(indexes) > 0 {
+		return sortedFindingIndexes(indexes)
+	}
+	if !hasFindingsContainerFeedback(feedback) {
+		return nil
+	}
+	for i := range findings {
+		single := map[string]any{"findings": []any{findings[i]}}
+		if pathGateViolation(g, single) {
+			indexes[i] = true
+		}
+	}
+	for i := 0; i+1 < len(findings); i++ {
+		window := map[string]any{"findings": []any{findings[i], findings[i+1]}}
+		if pathGateViolation(g, window) {
+			indexes[i] = true
+			indexes[i+1] = true
+		}
+	}
+	if len(indexes) == 0 {
+		for start := 0; start < len(findings); start++ {
+			end := start + 8
+			if end > len(findings) {
+				end = len(findings)
+			}
+			window := map[string]any{"findings": append([]any(nil), findings[start:end]...)}
+			if pathGateViolation(g, window) {
+				for i := start; i < end; i++ {
+					indexes[i] = true
+				}
+				break
+			}
+		}
+	}
+	return sortedFindingIndexes(indexes)
+}
+
+func pathOnlyCrossFieldFeedback(feedback []redaction.RewriteFeedbackItem) bool {
+	if len(feedback) == 0 {
+		return false
+	}
+	cross := false
+	for _, item := range feedback {
+		rule := strings.ToUpper(strings.TrimSpace(item.RuleID))
+		if rule != "HOST_ABS_PATH_DENIED" && rule != "PLAN_A_ABS_PATH_DENIED" {
+			return false
+		}
+		if len(item.BoundaryFields) > 0 || denyTierOfPath(item.FieldPath, false) == denyTierCrossField {
+			cross = true
+		}
+	}
+	return cross
+}
+
+func hasFindingsContainerFeedback(feedback []redaction.RewriteFeedbackItem) bool {
+	for _, item := range feedback {
+		path := normalizePatchPath(item.FieldPath)
+		if path == "findings" || (strings.HasPrefix(path, "findings[") && !strings.Contains(path, ".")) {
+			return true
+		}
+	}
+	return false
+}
+
+func pathGateViolation(g *redaction.Gate, candidate map[string]any) bool {
+	verdict := g.InspectJSON(candidate)
+	if verdict.Passed {
+		return false
+	}
+	for _, violation := range verdict.Violations {
+		if violation.RuleID == "HOST_ABS_PATH_DENIED" || violation.RuleID == "PLAN_A_ABS_PATH_DENIED" {
+			return true
+		}
+	}
+	return false
+}
+
+func sortedFindingIndexes(indexes map[int]bool) []int {
+	out := make([]int, 0, len(indexes))
+	for index := range indexes {
+		out = append(out, index)
+	}
+	sort.Ints(out)
+	return out
 }
 
 // canonicalPatchPath maps a model-chosen patch path onto a requested field

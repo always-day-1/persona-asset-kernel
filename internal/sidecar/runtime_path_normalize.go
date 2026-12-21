@@ -1,11 +1,16 @@
 package sidecar
 
 import (
+	"context"
 	"path"
+	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
+	"github.com/always-day-1/persona-asset-kernel/internal/mcp"
 	"github.com/always-day-1/persona-asset-kernel/internal/redaction"
 )
 
@@ -16,6 +21,8 @@ type runtimePathStats struct {
 	Relative      int `json:"relative_replacements"`
 	Temp          int `json:"temp_replacements"`
 	Cache         int `json:"cache_replacements"`
+	LegacyProse   int `json:"legacy_prose_replacements"`
+	AnchorUnglued int `json:"anchor_unglued"`
 }
 
 func (s runtimePathStats) add(other runtimePathStats) runtimePathStats {
@@ -23,6 +30,8 @@ func (s runtimePathStats) add(other runtimePathStats) runtimePathStats {
 	s.Relative += other.Relative
 	s.Temp += other.Temp
 	s.Cache += other.Cache
+	s.LegacyProse += other.LegacyProse
+	s.AnchorUnglued += other.AnchorUnglued
 	return s
 }
 
@@ -35,6 +44,30 @@ type runtimePathPolicy struct {
 	repoRoots    []string
 	tempRoots    []string
 	cacheMarkers []string
+	realRoot     string
+	// strictLegacySlash mirrors the gate's strict legacy-slash mode. When on,
+	// slash-joined prose and bare route tokens that only the legacy wire rule
+	// rejects are rewritten before the first inspection (see
+	// normalizeLegacyProseSlash); real host paths are never touched. The
+	// production worker always turns it on (see DefaultStrictLegacySlash).
+	strictLegacySlash bool
+}
+
+type runtimePathPolicyContextKey struct{}
+
+func withRuntimePathPolicy(ctx context.Context, policy *runtimePathPolicy) context.Context {
+	if policy == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, runtimePathPolicyContextKey{}, policy)
+}
+
+func runtimePathPolicyFromContext(ctx context.Context) *runtimePathPolicy {
+	if ctx == nil {
+		return nil
+	}
+	policy, _ := ctx.Value(runtimePathPolicyContextKey{}).(*runtimePathPolicy)
+	return policy
 }
 
 func newRuntimePathPolicy(targetPath string, extraRepoRoots []string, tempRoot string, nativeSandbox bool) *runtimePathPolicy {
@@ -66,6 +99,19 @@ func newRuntimePathPolicy(targetPath string, extraRepoRoots []string, tempRoot s
 		// The native L2 launcher binds the work root at /work.
 		repoRoots = append(repoRoots, "/work")
 	}
+	resolvedRoots := make([]string, 0, len(repoRoots))
+	for _, root := range repoRoots {
+		if strings.TrimSpace(root) == "" {
+			continue
+		}
+		if resolved, err := filepath.EvalSymlinks(root); err == nil {
+			resolvedRoots = append(resolvedRoots, resolved)
+			if p.realRoot == "" && root != "/workspace" && root != "/work" {
+				p.realRoot = resolved
+			}
+		}
+	}
+	repoRoots = append(repoRoots, resolvedRoots...)
 	p.repoRoots = cleanPathRoots(repoRoots)
 
 	tempRoots := []string{
@@ -81,6 +127,136 @@ func newRuntimePathPolicy(targetPath string, extraRepoRoots []string, tempRoot s
 	}
 	p.tempRoots = cleanPathRoots(tempRoots)
 	return p
+}
+
+func findingObjectAt(root map[string]any, index int) (map[string]any, bool) {
+	findings, ok := root["findings"].([]any)
+	if !ok || index < 0 || index >= len(findings) {
+		return nil, false
+	}
+	finding, ok := findings[index].(map[string]any)
+	return finding, ok
+}
+
+func findingIndexFromContainerPath(path string) (int, bool) {
+	path = strings.TrimPrefix(strings.TrimSpace(path), "$.")
+	if !strings.HasPrefix(path, "findings[") {
+		return 0, false
+	}
+	end := strings.IndexByte(path, ']')
+	if end < len("findings[") {
+		return 0, false
+	}
+	index, err := strconv.Atoi(path[len("findings["):end])
+	if err != nil {
+		return 0, false
+	}
+	if end+1 != len(path) {
+		return 0, false
+	}
+	return index, true
+}
+
+func sensitiveAnchorBase(name string) bool {
+	name = strings.ToLower(filepath.Base(strings.ReplaceAll(strings.TrimSpace(name), "\\", "/")))
+	if strings.HasPrefix(name, ".env") ||
+		strings.HasSuffix(name, ".pem") ||
+		strings.HasSuffix(name, ".key") ||
+		name == "id_rsa" ||
+		name == "id_ed25519" ||
+		name == "passwd" ||
+		name == "shadow" ||
+		name == "credentials" ||
+		strings.HasPrefix(name, "secret") {
+		return true
+	}
+	return false
+}
+
+func findingViolationsAreHostOnly(verdict redaction.Verdict, index int) bool {
+	prefix := "findings[" + strconv.Itoa(index) + "]"
+	found := false
+	for _, violation := range verdict.Violations {
+		if violation.FieldPath != prefix {
+			continue
+		}
+		found = true
+		if violation.RuleID != "HOST_ABS_PATH_DENIED" {
+			return false
+		}
+	}
+	return found
+}
+
+// normalizeAnchoredFindingBoundaries applies the deliberately narrow
+// counterfactual-oracle repair. It changes only the path field of a finding
+// after all five independent proofs pass; the complete candidate is still
+// inspected by the frozen gate after this function returns.
+func normalizeAnchoredFindingBoundaries(g *redaction.Gate, candidate map[string]any, policy *runtimePathPolicy) runtimePathStats {
+	var stats runtimePathStats
+	if g == nil || candidate == nil || policy == nil || policy.realRoot == "" {
+		return stats
+	}
+	verdict := g.InspectJSON(candidate)
+	if verdict.Passed {
+		return stats
+	}
+	findings, ok := candidate["findings"].([]any)
+	if !ok {
+		return stats
+	}
+	lineCounts := map[string]int{}
+	budget := int64(evidenceMaxReadBytes)
+	for index := range findings {
+		if !findingViolationsAreHostOnly(verdict, index) {
+			continue
+		}
+		finding, ok := findingObjectAt(candidate, index)
+		if !ok {
+			continue
+		}
+		rawPath, ok := finding["path"].(string)
+		if !ok {
+			continue
+		}
+		p := strings.TrimSpace(rawPath)
+		if p == "" || strings.HasPrefix(p, "/") || strings.HasPrefix(p, "~") ||
+			strings.HasPrefix(p, "..") || sensitiveAnchorBase(p) {
+			continue
+		}
+		if rel, changed := g.RelativizeHostPaths("/"+p, "path"); !changed || rel != p {
+			continue
+		}
+		if status, _ := checkCodeAnchor(policy.realRoot, p, finding["lines"], lineCounts, &budget); status != mcp.EvidenceVerified {
+			continue
+		}
+		clean := true
+		for key, value := range finding {
+			if !g.InspectJSON(map[string]any{key: value}).Passed {
+				clean = false
+				break
+			}
+		}
+		if !clean {
+			continue
+		}
+		probe, err := cloneJSONMap(map[string]any{"finding": finding})
+		if err != nil {
+			continue
+		}
+		probeFinding, ok := probe["finding"].(map[string]any)
+		if !ok {
+			continue
+		}
+		probeFinding["path"] = "repopath"
+		if !g.InspectJSON(probeFinding).Passed {
+			continue
+		}
+		finding["path"] = " " + p + " "
+		stats.AnchorUnglued++
+		stats.ChangedFields++
+	}
+	return stats
 }
 
 func cleanPathRoots(raw []string) []string {
@@ -276,7 +452,7 @@ func (p *runtimePathPolicy) normalizeMap(g *redaction.Gate, obj map[string]any, 
 func (p *runtimePathPolicy) normalizeValue(g *redaction.Gate, v any, fieldKey string, stats *runtimePathStats) any {
 	switch t := v.(type) {
 	case string:
-		return normalizePolicyHostPath(g, t, fieldKey, p, stats)
+		return p.normalizeProseValue(normalizePolicyHostPath(g, t, fieldKey, p, stats), fieldKey, stats)
 	case map[string]any:
 		p.normalizeMap(g, t, stats)
 		return t
@@ -287,15 +463,140 @@ func (p *runtimePathPolicy) normalizeValue(g *redaction.Gate, v any, fieldKey st
 		return t
 	case []string:
 		for i, child := range t {
-			t[i] = normalizePolicyHostPath(g, child, fieldKey, p, stats)
+			t[i] = p.normalizeProseValue(normalizePolicyHostPath(g, child, fieldKey, p, stats), fieldKey, stats)
 		}
 		return t
 	case map[string]string:
 		for k, child := range t {
-			t[k] = normalizePolicyHostPath(g, child, k, p, stats)
+			t[k] = p.normalizeProseValue(normalizePolicyHostPath(g, child, k, p, stats), k, stats)
 		}
 		return t
 	default:
 		return v
 	}
+}
+
+// normalizeProseValue applies the strict-mode legacy prose cleanup to one
+// string value after host-path normalization. Keys, anchor metadata and code
+// payload fields are left to the gate (see legacyProseExemptKey).
+func (p *runtimePathPolicy) normalizeProseValue(s, fieldKey string, stats *runtimePathStats) string {
+	if p == nil || !p.strictLegacySlash || legacyProseExemptKey(fieldKey) {
+		return s
+	}
+	out, n := normalizeLegacyProseSlash(s)
+	if n > 0 && stats != nil {
+		stats.LegacyProse += n
+		stats.ChangedFields++
+	}
+	return out
+}
+
+// legacyProseExemptKey reports whether values under key are anchors or code
+// payloads rather than prose: finding path/file/symbol/lines metadata (which
+// host evidence verification resolves verbatim) and patch/diff bodies (which
+// the gate denies as raw keys). Rewriting '/' to '、' there would corrupt an
+// anchor or a diff, so such values reach the gate byte-identical and any
+// legacy-slash hit is repaired or fails closed there instead.
+func legacyProseExemptKey(key string) bool {
+	var b strings.Builder
+	for _, r := range strings.ToLower(key) {
+		switch r {
+		case '_', '-', ' ', '.':
+			continue
+		}
+		b.WriteRune(r)
+	}
+	switch b.String() {
+	case "path", "paths", "filepath", "file", "files", "filename",
+		"symbol", "method", "lines", "linerange",
+		"patch", "patches", "diff", "diffs", "hunk", "hunks", "unifieddiff":
+		return true
+	}
+	return false
+}
+
+// legacyWireSlashRX is the unmodified legacy wire auditor's absolute-path
+// rule (identical to the strict gate's legacy detector). It is used only to
+// find candidates; every rewritten value is re-inspected by the full gate.
+var legacyWireSlashRX = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_.~-])(?:~?/|[A-Za-z]:\\)[A-Za-z0-9_.@+-]+[/\\]`)
+
+// legacySingleSegmentRX matches a bare single-segment route token such as
+// /api/ or /@fs/ that is NOT followed by another path segment.
+var legacySingleSegmentRX = regexp.MustCompile(`(^|[^A-Za-z0-9_.~-])/([A-Za-z0-9_.@+-]+)/([^A-Za-z0-9_.@+-]|$)`)
+
+// legacyHostRootSegmentRX names single segments that are host or sandbox
+// roots. A bare /data00/ or /home/ is a host layout hint, not a route, so it
+// is never unwrapped into prose; it stays for the strict gate to reject.
+var legacyHostRootSegmentRX = regexp.MustCompile(`(?i)^(?:work|workspaces?|data\d*|home|users|tmp|var|etc|opt|srv|usr|root|private|volumes|proc|run|mnt|dev|sys|media|boot|bin|sbin|lib|lib64)$`)
+
+// stripBareRouteSegments unwraps bare single-segment route tokens
+// (/api/ -> api), leaving host-root segments untouched.
+func stripBareRouteSegments(s string) string {
+	for range 8 {
+		locs := legacySingleSegmentRX.FindAllStringSubmatchIndex(s, -1)
+		if len(locs) == 0 {
+			return s
+		}
+		var b strings.Builder
+		last, changed := 0, false
+		for _, loc := range locs {
+			seg := s[loc[4]:loc[5]]
+			if legacyHostRootSegmentRX.MatchString(seg) {
+				continue
+			}
+			b.WriteString(s[last:loc[0]])
+			b.WriteString(s[loc[2]:loc[3]])
+			b.WriteString(seg)
+			b.WriteString(s[loc[6]:loc[7]])
+			last, changed = loc[1], true
+		}
+		if !changed {
+			return s
+		}
+		b.WriteString(s[last:])
+		s = b.String()
+	}
+	return s
+}
+
+// rewriteLegacyProseSlash is the single legacy-only slash rewrite shared by
+// the pre-gate normalizer and the deterministic feedback repair: CJK-glued
+// slash words and route prefixes (via the gate-owned
+// redaction.NormalizeLegacyProsePaths), then bare single-segment route
+// tokens. It never introduces a host-path shape the input did not have. It
+// performs no whole-value refusal itself; callers decide what may be
+// rewritten. It returns the value and the number of rewritten tokens.
+func rewriteLegacyProseSlash(s string) (string, int) {
+	if !legacyWireSlashRX.MatchString(s) {
+		return s, 0
+	}
+	before := len(legacyWireSlashRX.FindAllStringIndex(s, -1))
+	out, _ := redaction.NormalizeLegacyProsePaths(s)
+	out = stripBareRouteSegments(out)
+	if out == s {
+		return s, 0
+	}
+	// Defense in depth: the rewrite must not create a new host-path shape.
+	if redaction.HasHostAbsolutePath(out) && !redaction.HasHostAbsolutePath(s) {
+		return s, 0
+	}
+	after := len(legacyWireSlashRX.FindAllStringIndex(out, -1))
+	return out, max(1, before-after)
+}
+
+// normalizeLegacyProseSlash is the pre-gate form of rewriteLegacyProseSlash.
+// It refuses to touch a value that contains any host or sandbox absolute path
+// according to the gate's own detector, a URL scheme, a home-relative path or
+// a backslash, so no host path, drive path or link can ever be disguised as
+// prose: those values stay for HOST_ABS_PATH_DENIED and model repair. Paths
+// under the current run's known roots were already relativized by the
+// policy, so a mixed value is cleaned once its known roots are gone.
+func normalizeLegacyProseSlash(s string) (string, int) {
+	if !legacyWireSlashRX.MatchString(s) {
+		return s, 0
+	}
+	if redaction.HasHostAbsolutePath(s) || strings.Contains(s, "://") || strings.Contains(s, "~/") || strings.Contains(s, "\\") {
+		return s, 0
+	}
+	return rewriteLegacyProseSlash(s)
 }

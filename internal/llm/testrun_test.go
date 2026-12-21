@@ -36,7 +36,7 @@ func TestSummarizeTestRunParsesCommonRunners(t *testing.T) {
 		want                   TestRunSummary
 	}{
 		{"go verbose", "go_test", "=== RUN   TestA\n--- PASS: TestA (0.00s)\n--- FAIL: TestB (0.01s)\n    --- SKIP: TestB/sub (0.00s)\nFAIL\tdemo/calc\t0.02s\n", true,
-			TestRunSummary{Category: "go_test", Status: "failed", ExitCode: 1, Passed: 1, Failed: 1, Skipped: 1, CountUnit: "tests"}},
+			TestRunSummary{Category: "go_test", Status: "failed", ExitCode: 1, Passed: 1, Failed: 1, Skipped: 1, CountUnit: "tests", TopLevelPassed: 1}},
 		{"go packages piped", "go_test", "ok  \tdemo/calc\t0.01s\nok  \tdemo/api\t0.02s\n?   \tdemo/cmd\t[no test files]\n", false,
 			TestRunSummary{Category: "go_test", Status: "passed", Passed: 2, CountUnit: "packages"}},
 		{"cargo", "cargo_test", "Exit code 101\nrunning 4 tests\ntest result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured\n\ntest result: ok. 2 passed; 0 failed; 1 ignored; 0 measured\n", true,
@@ -124,5 +124,24 @@ func TestAgentSessionTimeoutReplacesPoolLimit(t *testing.T) {
 	capped.SessionTimeoutSeconds, capped.TimeoutSeconds = 20, 1
 	if _, err := router.Complete(context.Background(), CompletionRequest{UserPrompt: "slow", Agent: capped}); err != context.DeadlineExceeded {
 		t.Fatalf("expected TimeoutSeconds to cap the session limit, got %v", err)
+	}
+}
+
+func TestW2ADBUnverifiedDetection(t *testing.T) {
+	cases := []struct {
+		out  string
+		want bool
+	}{
+		{"=== RUN   TestUpload\n--- SKIP: TestUpload (0.00s)\n    upload_test.go:20: DATABASE_URL not set, skipping\nok  \tpkg\t0.1s\n", true},
+		{"test_store.py::test_lock SKIPPED (no database configured)\n1 passed, 1 skipped in 0.2s\n", true},
+		{"postgres unavailable; returning early from integration path\nok pkg 0.1s\n", true},
+		{"skipping integration: mysql DSN missing\n", true},
+		{"--- PASS: TestParse (0.00s)\nok  \tpkg\t0.1s\n", false},
+		{"--- PASS: TestDBMigrationOrder (0.01s)\nPASS\nok  \tpkg\t0.2s\n", false},
+	}
+	for i, tc := range cases {
+		if got := summarizeTestRun("go_test", tc.out, false).DBUnverified; got != tc.want {
+			t.Errorf("case %d: db_unverified=%v want %v", i, got, tc.want)
+		}
 	}
 }

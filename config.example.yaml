@@ -87,8 +87,9 @@ inner_llm:
       max_tokens: 8192
       timeout_seconds: 600
     # Optional worktree_agent pool running multi-turn native CLI workers inside
-    # a Linux bwrap or macOS Seatbelt (sandbox-exec) sandbox with a loopback-only
-    # model relay and zero host HOME/settings.
+    # a Linux bwrap or macOS Seatbelt (sandbox-exec) sandbox that shares the host
+    # network, with a per-session host loopback model relay and zero host
+    # HOME/settings/credentials.
     # kernel_agent:
     #   mode: "worktree_agent"
     #   kind: "anthropic_messages"
@@ -196,6 +197,20 @@ sidecar:
   # the pool safety cap (default 1800).
   # mode_max_session_seconds:
   #   research: 600
+  # Bounded code chains for evaluation runs with a fixed end-to-end budget
+  # such as 3000s. Do not set mode_max_worker_calls.code as a chain budget:
+  # per-mode counts are independent, while max_worker_calls remains the
+  # shared total ceiling. mode_max_session_seconds is the idle-mode cap.
+  # mode_max_session_seconds:
+  #   code: 1200
+  # Cross-call code-chain admission is set in the daemon environment (off when
+  # unset): a mode=code call on an asset is refused before its cold start with
+  # WORKER_CALL_BUDGET_EXCEEDED (reason CODE_CHAIN_TIME_BUDGET, remaining time
+  # in worker_budget.code_chain) when the session's worker time on that asset
+  # plus the minimum call plus the final-answer reserve exceeds the budget:
+  #   ASSET_KERNEL_CODE_CHAIN_BUDGET_SECONDS=2400
+  #   ASSET_KERNEL_CODE_CHAIN_L1_RESERVE_SECONDS=400   # default 300
+  #   ASSET_KERNEL_CODE_CHAIN_MIN_CALL_SECONDS=300     # default 300
   # Optional per-mode L2 turn cap (keys: research | doc | code, 4..100).
   # Defaults when unset: research=16, doc=18, code=36 (capped by pool agent_max_turns).
   # mode_max_turns:
@@ -251,13 +266,14 @@ sidecar:
 gates:
   # Optional host headless browser binary mounted read-only at /browser (with CHROME set).
   # browser_binary: "/opt/browsers/chromium-headless-shell/chrome-headless-shell"
-  # Optional read-only Rust toolchain for writable L2 sandboxes (code and doc).
+  # Optional read-only Rust toolchain for every L2 sandbox (research, code, doc).
   # rust_toolchain names a toolchain directory holding bin/cargo and bin/rustc;
   # without it, rustup_home resolves default_toolchain from its settings.toml.
   # It is mounted at /rust/toolchain and put on PATH. Only the registry and git
   # source caches of cargo_home are mounted (read-only); credentials and config
   # never enter the sandbox. CARGO_HOME and the build target directory live on
-  # the sandbox tmpfs, so workers build and test with cargo --offline.
+  # the sandbox tmpfs; the sandbox shares the host network, so cargo is not
+  # forced offline.
   # rustup_home: "~/.rustup"
   # rust_toolchain: "/opt/rust/toolchains/stable-x86_64-unknown-linux-gnu"
   # cargo_home: "~/.cargo"

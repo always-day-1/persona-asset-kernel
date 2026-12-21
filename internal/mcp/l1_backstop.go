@@ -4,12 +4,42 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"regexp"
 	"strconv"
 	"strings"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/dockernel"
 	"github.com/always-day-1/persona-asset-kernel/internal/redaction"
 )
+
+// unsafeMetadata is the outer backstop's token-level detector for code fences,
+// diff headers, private keys and credential-shaped assignments. The sidecar
+// worker runs the same predicate (UnsafeMetadataHit) inside its self-heal loop
+// so a payload the inner gate passed is repaired there instead of being killed
+// here without attribution.
+var unsafeMetadata = regexp.MustCompile("```" + `|(?im)^(?:diff --git |@@ -|--- [ab]/|\+\+\+ [ab]/)|-----BEGIN [A-Z ]*PRIVATE\s+KEY-----|\b(?:bearer\s+\S+|(?:access[_-]?token|token|password|api[_-]?key|secret)\s*[:=]\s*\S+|(?:sk-|ghp_|github_pat_)[a-z0-9_-]{8,}|eyJ[a-z0-9_-]{6,}\.)|://[^\s/]+:[^\s/]+@|\b(?:func|def|class)\s+[^{}\n]+\{`)
+
+// unsafeMetadataCredential is the credential subset of unsafeMetadata. It only
+// classifies a hit; it never decides one.
+var unsafeMetadataCredential = regexp.MustCompile(`(?i)-----BEGIN [A-Z ]*PRIVATE\s+KEY-----|\b(?:bearer\s+\S+|(?:access[_-]?token|token|password|api[_-]?key|secret)\s*[:=]\s*\S+|(?:sk-|ghp_|github_pat_)[a-z0-9_-]{8,}|eyJ[a-z0-9_-]{6,}\.)|://[^\s/]+:[^\s/]+@`)
+
+// UnsafeMetadataHit reports whether one decoded JSON string (object key or
+// value) trips the outer L1 unsafe-metadata backstop. It is a pure function of
+// its input and the single source of truth for both layers.
+func UnsafeMetadataHit(value string) bool { return unsafeMetadata.MatchString(value) }
+
+// UnsafeMetadataCategory classifies a hit as "credential" or "raw_source" and
+// returns "" for a value that does not hit. Credential wins when both match, so
+// callers that exclude credentials from any relaxation stay conservative.
+func UnsafeMetadataCategory(value string) string {
+	if !unsafeMetadata.MatchString(value) {
+		return ""
+	}
+	if unsafeMetadataCredential.MatchString(value) {
+		return "credential"
+	}
+	return "raw_source"
+}
 
 // l1LeakHit is the content-free attribution of an outer-backstop rejection.
 // FieldPath is sanitized through redaction.SanitizeFieldPath before it reaches
@@ -72,7 +102,7 @@ func (s *Server) inspectL1Payload(payload []byte, known *redaction.RelPathSet) (
 			}
 			lower := strings.ToLower(value)
 			fieldPath := paths.current()
-			if unsafeMetadata.MatchString(value) {
+			if UnsafeMetadataHit(value) {
 				return l1LeakHit{Reason: "raw_source", Rule: "UNSAFE_METADATA_DENIED", FieldPath: fieldPath}, true
 			}
 			// With a request-scoped known set, leave host-path classification to

@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -36,6 +37,18 @@ func wpCall(t *testing.T, srv *Server, ctx context.Context, name string, args ma
 	return srv.HandleMessage(ctx, tier.L1, raw)
 }
 
+// wpBareCodes asserts the L1 isError content is bare machine codes only; the
+// recovery payload lives in structuredContent.
+func wpBareCodes(t *testing.T, content []any) {
+	t.Helper()
+	for i, item := range content {
+		text, _ := item.(map[string]any)["text"].(string)
+		if !errorCode.MatchString(text) {
+			t.Fatalf("content[%d] must be a bare machine code, got %q", i, text)
+		}
+	}
+}
+
 func wpErrorStruct(t *testing.T, resp *rpcResponse) (string, map[string]any, []any) {
 	t.Helper()
 	res := wpResult(t, resp)
@@ -51,7 +64,7 @@ func wpErrorStruct(t *testing.T, resp *rpcResponse) (string, map[string]any, []a
 	return first, sc, content
 }
 
-func TestWP05ServerEnvelopeModeDeniedCarriesAllowedModesAndRecoveryJSON(t *testing.T) {
+func TestWP05ServerEnvelopeModeDeniedCarriesAllowedModesAndBareCodes(t *testing.T) {
 	cfg := newSidecarTestConfig()
 	srv := NewServer(cfg, nil, nil, &stubSidecarWorker{})
 	ctx := withSession(context.Background())
@@ -80,19 +93,8 @@ func TestWP05ServerEnvelopeModeDeniedCarriesAllowedModesAndRecoveryJSON(t *testi
 	if budget["max"].(float64) != 5 || budget["remaining"].(float64) != 5 {
 		t.Fatalf("expected live budget 0/5/5, got %+v", budget)
 	}
-	// The trailing content item is the compact recovery JSON for old clients.
-	last := content[len(content)-1].(map[string]any)["text"].(string)
-	var recovery map[string]any
-	if err := json.Unmarshal([]byte(last), &recovery); err != nil {
-		t.Fatalf("last content item must be recovery JSON, got %q: %v", last, err)
-	}
-	if recovery["code"] != "MODE_DENIED" || recovery["recoverable"] != true {
-		t.Fatalf("bad recovery JSON: %s", last)
-	}
-	ra, _ := recovery["allowed"].([]any)
-	if len(ra) != 1 || ra[0] != "research" {
-		t.Fatalf("recovery JSON must carry safe allowed enum: %s", last)
-	}
+	// content[] carries bare codes only; recovery data stays in structuredContent.
+	wpBareCodes(t, content)
 }
 
 func TestWP05ServerEnvelopePoolDeniedOmitsPoolAction(t *testing.T) {
@@ -169,10 +171,10 @@ func TestWP05ServerEnvelopeUnknownRefRecoverable(t *testing.T) {
 	if len(allowed) != 3 {
 		t.Fatalf("allowed handles should enumerate registered refs, got %v", sc["allowed"])
 	}
-	last := content[len(content)-1].(map[string]any)["text"].(string)
-	if !strings.Contains(last, `"recoverable":true`) || !strings.Contains(last, "repo_main") {
-		t.Fatalf("recovery JSON must carry handles and recoverable flag: %s", last)
+	if !slices.Contains(allowed, any("repo_main")) {
+		t.Fatalf("structuredContent must carry the registered handles: %v", allowed)
 	}
+	wpBareCodes(t, content)
 }
 
 func TestWP05ServerEnvelopeRawPathFieldAttribution(t *testing.T) {
@@ -258,15 +260,9 @@ func TestWP05BridgeEnvelopeMatchesServerShape(t *testing.T) {
 	if code != "INVALID_ARGUMENTS" || sc["field"] != "mode" || sc["recoverable"] != true {
 		t.Fatalf("bridge mode envelope drift: %s %+v", code, sc)
 	}
-	if len(content) < 2 {
-		t.Fatalf("bridge content must keep codes plus recovery JSON: %+v", content)
-	}
-	var recovery map[string]any
-	if err := json.Unmarshal([]byte(content[len(content)-1].(map[string]any)["text"].(string)), &recovery); err != nil {
-		t.Fatal(err)
-	}
-	if recovery["code"] != "INVALID_ARGUMENTS" {
-		t.Fatalf("bridge recovery JSON missing code: %s", content[len(content)-1])
+	wpBareCodes(t, content)
+	if allowed, _ := sc["allowed"].([]any); len(allowed) != len(allowedWorkerModes) || sc["next_action"] != actionRewriteField {
+		t.Fatalf("bridge structuredContent must keep the recovery payload: %+v", sc)
 	}
 
 	// Raw-path field attribution at the bridge preflight.

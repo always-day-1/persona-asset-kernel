@@ -30,9 +30,10 @@ import (
 	"github.com/always-day-1/persona-asset-kernel/internal/runid"
 )
 
-// Agent sandbox layout. The kernel binary relays model traffic from a
-// loopback port inside the sandbox network namespace to a kernel-owned Unix
-// socket; nothing else inside the sandbox can reach a network.
+// Agent sandbox layout. The session shares the host network; its model
+// traffic goes to a per-session relay the kernel binds on an ephemeral host
+// loopback port behind a random token (HostLoopbackRelay), or, for the legacy
+// agent-relay path, to a kernel-owned Unix socket through an in-sandbox port.
 const (
 	AgentRelayCommand = "agent-relay"
 	// AgentCLITarget is the canonical virtual mount target of the agent CLI
@@ -91,8 +92,9 @@ type AgentSpec struct {
 	ExtraEnv       []string
 	// HostLoopbackRelay binds the model relay directly on an ephemeral host
 	// IPv4 loopback port with a per-session random bearer token instead of
-	// running an in-sandbox Unix-socket relay (used on macOS Seatbelt where
-	// host loopback is shared and no network-bind permission is granted).
+	// running an in-sandbox Unix-socket relay on the fixed agentListen port.
+	// Every production session sets it: sandboxes share the host network, so
+	// a fixed port would collide across concurrent sessions.
 	HostLoopbackRelay bool
 	// WorkDir is the real host working directory when the sandbox does not
 	// remap /work via a mount namespace (macOS), so trajectory notes strip
@@ -1223,7 +1225,10 @@ func agentEnvWithRelay(pool config.LLMPoolConfig, maxTokens int, baseURL, sessio
 		sessionToken = "sandbox"
 	}
 	env := []string{
-		"HOME=" + agentHome, "TMPDIR=/tmp", "USER=agent", "LANG=C.UTF-8", "LC_ALL=C.UTF-8", "SHELL=/bin/bash",
+		"HOME=" + agentHome, "CLAUDE_CONFIG_DIR=" + agentHome + "/.claude", "TMPDIR=/tmp", "USER=agent",
+		"LANG=C.UTF-8", "LC_ALL=C.UTF-8", "SHELL=/bin/bash",
+		// The relay is on loopback; a proxy a tool sets up must never carry it.
+		"NO_PROXY=127.0.0.1,localhost", "no_proxy=127.0.0.1,localhost",
 		"ANTHROPIC_BASE_URL=" + baseURL, "ANTHROPIC_API_KEY=" + sessionToken, "ANTHROPIC_AUTH_TOKEN=" + sessionToken,
 		"API_TIMEOUT_MS=" + strconv.Itoa(pool.TimeoutSeconds*1000),
 		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "DISABLE_AUTOUPDATER=1", "DISABLE_TELEMETRY=1",
@@ -1264,16 +1269,41 @@ func effectiveAgentMaxTurns(pool config.LLMPoolConfig, spec *AgentSpec) int {
 	return turns
 }
 
-func agentArgs(pool config.LLMPoolConfig, readOnly bool, maxTurns int, hostLoopback bool) []string {
+// agentReservedEnv are the keys an AgentSpec.ExtraEnv entry may never set:
+// they steer the model endpoint, the session's identity and home, its proxies
+// or what every child process loads, and callAgent owns them.
+var agentReservedEnv = []string{
+	"HOME", "TMPDIR", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy",
+	"all_proxy", "no_proxy", "NODE_OPTIONS", "LD_PRELOAD", "LD_LIBRARY_PATH", "BASH_ENV", "ENV",
+	"SSH_AUTH_SOCK", "KRB5CCNAME",
+}
+
+// agentExtraEnv drops ExtraEnv entries that would override a key callAgent
+// owns; the session environment is appended after them as well, so a
+// reserved key keeps the kernel's value either way.
+func agentExtraEnv(extra []string) []string {
+	var kept []string
+	for _, entry := range extra {
+		key, _, ok := strings.Cut(entry, "=")
+		upper := strings.ToUpper(key)
+		if !ok || key == "" || strings.HasPrefix(upper, "ANTHROPIC_") || strings.HasPrefix(upper, "CLAUDE_") ||
+			slices.Contains(agentReservedEnv, key) || slices.Contains(agentReservedEnv, upper) {
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	return kept
+}
+
+// agentArgs carries no tool allow or deny list: every built-in tool is on.
+// callAgent refuses a spec without a sandbox Launch; the sandbox shares the
+// host network but sees only its own home, scratch, toolchains and /work
+// (read-only for read-only sessions); the relay only serves whitelisted
+// models to the session token.
+func agentArgs(pool config.LLMPoolConfig, maxTurns int, hostLoopback bool) []string {
 	// stream-json emits one event per turn as it happens, so a session the
 	// deadline cuts short still leaves its turns, token usage and model names
 	// on stdout. --verbose is mandatory for this format under --print.
-	allowedTools := "Read,Edit,MultiEdit,Write,Glob,Grep,LS,Bash,TodoWrite"
-	disallowedTools := "WebFetch,WebSearch,Task,NotebookEdit"
-	if readOnly {
-		allowedTools = "Read,Glob,Grep,LS"
-		disallowedTools = "Edit,MultiEdit,Write,Bash,WebFetch,WebSearch,Task,NotebookEdit"
-	}
 	var args []string
 	if hostLoopback {
 		args = []string{agentKernel, AgentRelayCommand, "--no-relay", "--"}
@@ -1284,9 +1314,7 @@ func agentArgs(pool config.LLMPoolConfig, readOnly bool, maxTurns int, hostLoopb
 		AgentCLITarget, "-p", "--output-format", "stream-json", "--verbose",
 		"--model", pool.Model, "--max-turns", strconv.Itoa(maxTurns),
 		"--setting-sources", "", "--strict-mcp-config", "--mcp-config", `{"mcpServers":{}}`,
-		"--no-session-persistence", "--permission-mode", "bypassPermissions",
-		"--allowedTools", allowedTools,
-		"--disallowedTools", disallowedTools)
+		"--no-session-persistence", "--permission-mode", "bypassPermissions")
 	if pool.AgentSettings != "" {
 		args = append(args, "--settings", agentSettings)
 	}
@@ -1452,14 +1480,13 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 	if len(req.Agent.ExtraMounts) > 0 {
 		mounts = append(mounts, req.Agent.ExtraMounts...)
 	}
-	env := agentEnvWithRelay(pool, maxTokens, baseURL, sessionToken)
-	if idleMode && !req.Agent.ReadOnly {
+	// ExtraEnv goes first and the session keys last: on a duplicate key the
+	// last value wins, so ExtraEnv can never redirect the model relay.
+	env := append(agentExtraEnv(req.Agent.ExtraEnv), agentEnvWithRelay(pool, maxTokens, baseURL, sessionToken)...)
+	if idleMode {
 		env = append(env, agentBashTimeoutEnv(pool.AgentIdleTimeout())...)
 	}
-	if len(req.Agent.ExtraEnv) > 0 {
-		env = append(env, req.Agent.ExtraEnv...)
-	}
-	cmd, err := req.Agent.Launch(sessionCtx, mounts, agentArgs(pool, req.Agent.ReadOnly, maxTurns, req.Agent.HostLoopbackRelay), env)
+	cmd, err := req.Agent.Launch(sessionCtx, mounts, agentArgs(pool, maxTurns, req.Agent.HostLoopbackRelay), env)
 	if err != nil {
 		return resp, fmt.Errorf("POLICY_DENIED: agent sandbox unavailable")
 	}

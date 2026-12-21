@@ -16,9 +16,11 @@ import (
 	"github.com/always-day-1/persona-asset-kernel/internal/llm"
 )
 
-// AgentLauncher builds an isolated bwrap session sandbox for an L2 worker:
-// no network except loopback relay, no host home, no controlled tree; only
-// the work copy is writable.
+// AgentLauncher builds an L2 worker sandbox: the session shares the host
+// network and runs every tool, but sees only its own home, scratch, the
+// toolchains and the work copy, which is its only writable host path. Host
+// credentials, the kernel's runtime sockets and other controlled trees stay
+// out of view.
 func (k *Kernel) AgentLauncher(work, workdir string) func(context.Context, []llm.AgentMount, []string, []string) (*exec.Cmd, error) {
 	return k.agentLauncherWithMode(work, workdir, false)
 }
@@ -39,8 +41,70 @@ func (k *Kernel) HasBrowserConfigured() bool {
 	return err == nil
 }
 
+// linkedWorktreeCommonDir returns the repository directory of a linked
+// worktree whose .git file points at <common>/worktrees/<name>, or "" when
+// work is not one. The gitdir must point back at work's .git and name common
+// as its commondir, so a forged .git file cannot pull an unrelated host
+// directory into a read-only research sandbox.
+func linkedWorktreeCommonDir(work string) string {
+	realWork, err := canonicalDir(work)
+	if err != nil {
+		return ""
+	}
+	dotGit := filepath.Join(realWork, ".git")
+	readLine := func(path string) string {
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() || info.Size() > 4096 {
+			return ""
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(string(raw))
+	}
+	gitDir, ok := strings.CutPrefix(readLine(dotGit), "gitdir: ")
+	if !ok || gitDir == "" {
+		return ""
+	}
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(realWork, gitDir)
+	}
+	gitDir, err = canonicalDir(gitDir)
+	if err != nil || filepath.Base(filepath.Dir(gitDir)) != "worktrees" {
+		return ""
+	}
+	common := filepath.Dir(filepath.Dir(gitDir))
+	commonRef := readLine(filepath.Join(gitDir, "commondir"))
+	if commonRef == "" {
+		return ""
+	}
+	if !filepath.IsAbs(commonRef) {
+		commonRef = filepath.Join(gitDir, commonRef)
+	}
+	if real, err := canonicalDir(commonRef); err != nil || real != common {
+		return ""
+	}
+	back := readLine(filepath.Join(gitDir, "gitdir"))
+	if back == "" || !filepath.IsAbs(back) {
+		return ""
+	}
+	if real, err := canonicalPath(back); err != nil || real != dotGit {
+		return ""
+	}
+	if hasPathPrefix(realWork, common) || hasPathPrefix(common, realWork) {
+		return ""
+	}
+	for _, entry := range []string{"HEAD", "objects", "refs"} {
+		if _, err := os.Stat(filepath.Join(common, entry)); err != nil {
+			return ""
+		}
+	}
+	return common
+}
+
 // rustRuntime returns the trusted Rust toolchain and cargo home mounted into
-// writable L2 sandboxes, or empty strings when none is configured.
+// L2 sandboxes, or empty strings when none is configured.
 func (k *Kernel) rustRuntime() (toolchain, cargoHome string) {
 	if k == nil || k.cfg == nil {
 		return "", ""
@@ -53,7 +117,7 @@ func (k *Kernel) rustRuntime() (toolchain, cargoHome string) {
 }
 
 // HasRustConfigured reports whether a trusted Rust toolchain is mounted
-// read-only inside writable L2 sandboxes.
+// read-only inside L2 sandboxes.
 func (k *Kernel) HasRustConfigured() bool {
 	toolchain, _ := k.rustRuntime()
 	return toolchain != ""

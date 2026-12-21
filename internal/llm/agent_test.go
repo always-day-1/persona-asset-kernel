@@ -96,7 +96,7 @@ echo '{"subtype":"success","result":"完成","num_turns":4,"modelUsage":{"route-
 		t.Fatalf("valid session failed: %+v %v", resp.Agent, err)
 	}
 	joined := strings.Join(argv, "\x00")
-	for _, want := range []string{"--setting-sources\x00\x00", "--strict-mcp-config", "--max-turns\x007", "--disallowedTools", "ANTHROPIC_MODEL=route-a", AgentRelayCommand} {
+	for _, want := range []string{"--setting-sources\x00\x00", "--strict-mcp-config", "--max-turns\x007", "--permission-mode\x00bypassPermissions", "ANTHROPIC_MODEL=route-a", AgentRelayCommand} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("session command lacks %q", want)
 		}
@@ -282,7 +282,7 @@ func TestAgentIgnoresSyntheticStreamModelAnd413NotPolicyDenied(t *testing.T) {
 	}
 }
 
-func TestAgentReadOnlyToolRestrictionsAndLoopbackKeyless(t *testing.T) {
+func TestAgentReadOnlyCarriesNoToolListAndLoopbackKeyless(t *testing.T) {
 	gateway, _ := fakeGateway(t)
 	// Loopback gateway must work without an API key when APIKeyEnv is unset.
 	t.Setenv("ASSET_KERNEL_INNER_API_KEY", "")
@@ -299,9 +299,10 @@ func TestAgentReadOnlyToolRestrictionsAndLoopbackKeyless(t *testing.T) {
 	if resp.Content != "ok" {
 		t.Fatalf("unexpected content: %q", resp.Content)
 	}
+	// Read-only is enforced by the sandbox mount, not by a tool list.
 	joined := strings.Join(seenArgv, " ")
-	if !strings.Contains(joined, "--allowedTools Read,Glob,Grep,LS") || !strings.Contains(joined, "--disallowedTools Edit,MultiEdit,Write,Bash") {
-		t.Fatalf("expected strict read-only tool flags, got argv: %s", joined)
+	if strings.Contains(joined, "--allowedTools") || strings.Contains(joined, "--disallowedTools") {
+		t.Fatalf("read-only session must not carry a tool list, got argv: %s", joined)
 	}
 
 	// Non-loopback gateway must still fail closed when API key is missing.

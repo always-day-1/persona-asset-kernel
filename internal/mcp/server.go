@@ -69,6 +69,10 @@ type Server struct {
 	// docListTimeout bounds one doc's Meta+Skeleton enrichment in list_assets
 	// full view. Zero uses defaultDocListEnrichTimeout; tests shorten it.
 	docListTimeout time.Duration
+	// codeChain is the optional per-session, per-asset code-chain time
+	// admission (see code_chain.go); chainNow overrides its clock (tests).
+	codeChain codeChainPolicy
+	chainNow  func() time.Time
 }
 
 // SetSecurityLogger installs the private structured security event sink.
@@ -126,12 +130,13 @@ func NewServer(cfg *config.Config, docs *dockernel.Kernel, repo *repokernel.Kern
 			ForbiddenHosts:          hosts,
 			ForbiddenRawIdentifiers: slices.Clone(cfg.Domains.Secrets()),
 			CustomPatterns:          cfg.Sidecar.CustomRedactionPatterns,
-			StrictLegacySlash:       cfg.Sidecar.StrictLegacySlash,
+			StrictLegacySlash:       redaction.EffectiveStrictLegacySlash(cfg.Sidecar.StrictLegacySlash),
 		}),
 	}
 	s.breaker = newRedactionBreaker(cfg.Sidecar.RedactionBreakerThreshold,
 		time.Duration(cfg.Sidecar.RedactionBreakerCooldownSeconds)*time.Second,
 		time.Duration(cfg.Sidecar.RedactionBreakerWindowSeconds)*time.Second)
+	s.codeChain = codeChainPolicyFromEnv(os.LookupEnv)
 	s.tools = s.buildSidecarTools()
 	return s
 }
@@ -880,8 +885,14 @@ func (s *Server) handleToolCall(ctx context.Context, caller tier.Tier, id json.R
 		if errors.As(err, &problem) {
 			// Always refresh to the return-time live snapshot so concurrent
 			// reservations are reflected; the reservation sequence is empty
-			// for pre-reservation problems (omitted from JSON).
+			// for pre-reservation problems (omitted from JSON). A code-chain
+			// refusal keeps its time-budget section.
+			var chain *codeChainSnapshot
+			if problem.WorkerBudget != nil {
+				chain = problem.WorkerBudget.CodeChain
+			}
 			problem.WorkerBudget = budgetPtr(s.terminalBudget(ctx, budgetState.seq))
+			problem.WorkerBudget.CodeChain = chain
 			return problem.response(ctx, id, def.name)
 		}
 		message := err.Error()
@@ -902,6 +913,15 @@ func (s *Server) handleToolCall(ctx context.Context, caller tier.Tier, id json.R
 		// Structured doc conflicts/partial outcomes carry current_revision and
 		// conflict sections so L1 can recover without another list_assets call.
 		details := errorL1Details(err)
+		// A fail-closed outbound block carries a content-free diagnostic
+		// (closed reasons, rule codes, sanitized field paths, counts) so L1 can
+		// narrow the next brief instead of retrying blind.
+		if diag := errorGateDiagnostic(err); diag != nil {
+			if details == nil {
+				details = map[string]any{}
+			}
+			details["gate_diagnostic"] = diag
+		}
 		if breakerSubject || isWorkerTimeout(err) {
 			if details == nil {
 				details = map[string]any{}
@@ -970,6 +990,7 @@ func (s *Server) finalizeToolResponse(caller tier.Tier, tool string, resp *rpcRe
 	if caller != tier.L1 || resp == nil {
 		return resp, false
 	}
+	closeL1ErrorContent(resp)
 	var business any
 	if resp.Error != nil {
 		business = resp.Error
@@ -1101,8 +1122,6 @@ func (s *Server) rawRequestField(args json.RawMessage) string {
 	})
 }
 
-var unsafeMetadata = regexp.MustCompile("```" + `|(?im)^(?:diff --git |@@ -|--- [ab]/|\+\+\+ [ab]/)|-----BEGIN [A-Z ]*PRIVATE\s+KEY-----|\b(?:bearer\s+\S+|(?:access[_-]?token|token|password|api[_-]?key|secret)\s*[:=]\s*\S+|(?:sk-|ghp_|github_pat_)[a-z0-9_-]{8,}|eyJ[a-z0-9_-]{6,}\.)|://[^\s/]+:[^\s/]+@|\b(?:func|def|class)\s+[^{}\n]+\{`)
-
 // l1DeniedSidecar matches URLs and SCP-style Git remotes while delegating
 // absolute-path detection to redaction.HasHostAbsolutePath (CJK slash-safe).
 var l1DeniedSidecar = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://|\b[a-z0-9._-]+@[a-z0-9.-]+:[a-z0-9_.~/-]`)
@@ -1148,6 +1167,26 @@ func (s *Server) leaksToL1(payload []byte, relPaths ...*redaction.RelPathSet) bo
 }
 
 var errorCode = regexp.MustCompile(`^[A-Z][A-Z0-9_]{1,63}$`)
+
+// closeL1ErrorContent is the hard invariant for every L1 isError tool result:
+// each content[].text must be a bare machine code. Anything else is reduced to
+// its leading code (KERNEL_ERROR when none); structuredContent is untouched.
+func closeL1ErrorContent(resp *rpcResponse) {
+	result, ok := resp.Result.(map[string]any)
+	if !ok || result["isError"] != true {
+		return
+	}
+	content, _ := result["content"].([]map[string]any)
+	if len(content) == 0 {
+		result["content"] = []map[string]any{{"type": "text", "text": "KERNEL_ERROR"}}
+		return
+	}
+	for _, item := range content {
+		if text, isText := item["text"].(string); isText && !errorCode.MatchString(text) {
+			item["text"] = l1ErrorCode(text)
+		}
+	}
+}
 
 // l1ErrorText reduces an error to its leading machine code for L1, honouring a
 // typed structured code (e.g. a wrapped DOC_COMMIT_TIMEOUT) before the message
@@ -1279,16 +1318,28 @@ type sessionKey struct{}
 type workerBudget struct {
 	mu           sync.Mutex
 	calls        int
+	callsByMode  map[string]int
 	codeRefunded bool
+	codeChains   codeChainLedger
 }
 
 func (b *workerBudget) reserve(limit int) (int, bool) {
+	return b.reserveForMode(limit, "", 0)
+}
+
+func (b *workerBudget) reserveForMode(limit int, mode string, modeLimit int) (int, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.calls >= limit {
+	if b.calls >= limit || modeLimit > 0 && b.callsByMode[mode] >= modeLimit {
 		return b.calls, false
 	}
 	b.calls++
+	if mode != "" {
+		if b.callsByMode == nil {
+			b.callsByMode = map[string]int{}
+		}
+		b.callsByMode[mode]++
+	}
 	return b.calls, true
 }
 
@@ -1303,23 +1354,30 @@ func (b *workerBudget) refundCodeOnce() (int, bool) {
 	}
 	b.codeRefunded = true
 	b.calls--
+	if b.callsByMode["code"] > 0 {
+		b.callsByMode["code"]--
+	}
 	return b.calls, true
 }
 
 // session carries per-connection argument repair state, the per-session
 // Sidecar worker call counter and the tools/call requests in flight.
 type session struct {
-	mu           sync.Mutex
-	lastProblem  string
-	repeats      int
-	workerCalls  int
-	codeRefunded bool
+	mu                sync.Mutex
+	lastProblem       string
+	repeats           int
+	workerCalls       int
+	workerCallsByMode map[string]int
+	codeRefunded      bool
 	// budget, when bound to a stable bridge instance, overrides workerCalls so
 	// reconnects keep the cumulative per-instance budget.
 	budget   *workerBudget
 	inflight map[string][]*inflightCall
 	running  int
 	lastDone time.Time
+	// codeChains is the per-connection code-chain ledger, used only while
+	// the session is not bound to a shared bridge budget.
+	codeChains codeChainLedger
 }
 
 // bindBridgeInstance binds the session to the shared budget of the bridge
@@ -1351,18 +1409,28 @@ func (sess *session) bindBridgeInstance(registry *sync.Map, params json.RawMessa
 // reserveWorker consumes one worker-call slot from the instance-shared budget
 // when bound, otherwise from this connection's own counter.
 func (sess *session) reserveWorker(limit int) (int, bool) {
+	return sess.reserveWorkerForMode(limit, "", 0)
+}
+
+func (sess *session) reserveWorkerForMode(limit int, mode string, modeLimit int) (int, bool) {
 	sess.mu.Lock()
 	budget := sess.budget
 	sess.mu.Unlock()
 	if budget != nil {
-		return budget.reserve(limit)
+		return budget.reserveForMode(limit, mode, modeLimit)
 	}
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
-	if sess.workerCalls >= limit {
+	if sess.workerCalls >= limit || modeLimit > 0 && sess.workerCallsByMode[mode] >= modeLimit {
 		return sess.workerCalls, false
 	}
 	sess.workerCalls++
+	if mode != "" {
+		if sess.workerCallsByMode == nil {
+			sess.workerCallsByMode = map[string]int{}
+		}
+		sess.workerCallsByMode[mode]++
+	}
 	return sess.workerCalls, true
 }
 
@@ -1380,6 +1448,9 @@ func (sess *session) refundCodeOnce() (int, bool) {
 	}
 	sess.codeRefunded = true
 	sess.workerCalls--
+	if sess.workerCallsByMode["code"] > 0 {
+		sess.workerCallsByMode["code"]--
+	}
 	return sess.workerCalls, true
 }
 

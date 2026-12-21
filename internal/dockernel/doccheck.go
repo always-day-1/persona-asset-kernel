@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -214,4 +215,110 @@ func CheckWorkspaceDir(dir string, minCardsOverride int, enforceCraft bool) (Doc
 			"cards_meet_minimum":      cardsOK,
 		},
 	}, nil
+}
+
+// Fixed caliber labels of DocCraftMetrics. They name what the counts cover so
+// a zero is never read as "the document has no table/card".
+const (
+	// DocCraftScopeChangedSections: every count covers only the sections this
+	// run changed, never the whole document.
+	DocCraftScopeChangedSections = "changed_sections"
+	// DocCraftTableSyntax: table rows/cols come from Markdown pipe tables and
+	// visible HTML table/tr/td/th markup. A 0 means no such table syntax in
+	// the changed sections; plain-text field layouts are not tables.
+	DocCraftTableSyntax = "markdown_pipe_and_html_table"
+	// DocCraftCardScopeOutermostAtomic: svg, html and figure counts are
+	// outermost elements; visuals nested inside an atomic html/svg container
+	// are part of that container and are not counted again.
+	DocCraftCardScopeOutermostAtomic = "outermost_atomic"
+)
+
+// DocCraftMetrics is the bounded structural receipt of the sections a run
+// changed: plain integers, booleans and the fixed caliber labels above only,
+// never section text, headings or paths. It surfaces what doc-craft lint
+// already measures so a summary can cite counts instead of self-assessment.
+type DocCraftMetrics struct {
+	Scope                   string `json:"scope"`
+	TableMetricSyntax       string `json:"table_metric_syntax"`
+	CardCountScope          string `json:"card_count_scope"`
+	ChangedSections         int    `json:"changed_sections"`
+	MaxHeadingDepth         int    `json:"max_heading_depth"`
+	PlaceholderHeadingCount int    `json:"placeholder_heading_count"`
+	MaxTableRows            int    `json:"max_table_rows"`
+	MaxTableCols            int    `json:"max_table_cols"`
+	LeadSummaryOK           bool   `json:"lead_summary_ok"`
+	CompleteCards           int    `json:"complete_cards"`
+	SVGElements             int    `json:"svg_elements"`
+	HTMLContainers          int    `json:"html_containers"`
+	FigureElements          int    `json:"figure_elements"`
+	// VisualFigureCards and StandaloneSVGCards split CompleteCards the way the
+	// structural review does: figure card wrappers versus bare closed svg.
+	VisualFigureCards  int `json:"visual_figure_cards"`
+	StandaloneSVGCards int `json:"standalone_svg_cards"`
+	ExternalLinks      int `json:"external_links"`
+	NativeBoards       int `json:"native_boards"`
+}
+
+var (
+	// markdownHeadingLine captures the marker of an ATX heading, including an
+	// empty one ("##" alone).
+	markdownHeadingLine = regexp.MustCompile(`^(#{1,6})(?:\s|$)`)
+	htmlHeadingTag      = regexp.MustCompile(`(?i)<h([1-6])\b`)
+)
+
+// DocCraftMetricsFor measures the changed sections, in order, from their
+// bodies. A changed id without a body is counted as changed and measured as
+// empty.
+func DocCraftMetricsFor(changedIDs []string, bodies map[string]string) DocCraftMetrics {
+	m := DocCraftMetrics{
+		Scope:             DocCraftScopeChangedSections,
+		TableMetricSyntax: DocCraftTableSyntax,
+		CardCountScope:    DocCraftCardScopeOutermostAtomic,
+		ChangedSections:   len(changedIDs),
+	}
+	var joined []string
+	var cards VisualCardClassification
+	for _, sid := range changedIDs {
+		body := bodies[sid]
+		joined = append(joined, body)
+		sl := sectionSlots(body)
+		m.MaxTableRows = max(m.MaxTableRows, sl.MaxTableRows)
+		m.MaxTableCols = max(m.MaxTableCols, sl.MaxTableCols)
+		htmlRows, htmlCols := htmlTableShape(body)
+		m.MaxTableRows = max(m.MaxTableRows, htmlRows)
+		m.MaxTableCols = max(m.MaxTableCols, htmlCols)
+		m.ExternalLinks += sl.ExternalMediaRefs
+		m.NativeBoards += sl.WhiteboardRefs
+		cards = cards.Add(ClassifyVisualCards(body))
+		depth, placeholders := headingShape(body)
+		m.MaxHeadingDepth = max(m.MaxHeadingDepth, depth)
+		m.PlaceholderHeadingCount += placeholders
+	}
+	m.LeadSummaryOK = len(joined) > 0 && hasFirstScreenConclusion(strings.Join(joined, "\n"))
+	m.CompleteCards = cards.CompleteCards
+	m.SVGElements = cards.SVGElements
+	m.HTMLContainers = cards.HTMLContainers
+	m.FigureElements = cards.FigureElements
+	m.VisualFigureCards = cards.VisualFigureCards
+	m.StandaloneSVGCards = cards.StandaloneSVGCards
+	return m
+}
+
+// headingShape returns the deepest heading level outside fenced blocks
+// (Markdown or HTML h1-h6) and the number of placeholder headings: a heading
+// marker with no text, or text made only of further '#' marks.
+func headingShape(body string) (maxDepth, placeholders int) {
+	for _, line := range strings.Split(stripFencedBlocks(body), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if m := markdownHeadingLine.FindStringSubmatch(trimmed); m != nil {
+			maxDepth = max(maxDepth, len(m[1]))
+			if strings.Trim(trimmed, "# \t") == "" {
+				placeholders++
+			}
+		}
+		for _, h := range htmlHeadingTag.FindAllStringSubmatch(trimmed, -1) {
+			maxDepth = max(maxDepth, int(h[1][0]-'0'))
+		}
+	}
+	return maxDepth, placeholders
 }

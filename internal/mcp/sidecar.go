@@ -30,7 +30,7 @@ var SidecarL1Tools = []string{
 	"list_assets",
 }
 
-const sidecarInitializeInstructions = "Asset Kernel Sidecar: only list_assets and l2_worker_run with registered asset_ref. Map/consolidate questions; obey hard budget; mode_max_worker_calls lowers current mode ceiling, used shared. Coverage: one focused first-wave call per required asset in parallel; no revisit before coverage. With 3 calls and 2 required assets, reserve last for blocked/failed/partial gaps; deepen after coverage. Client/server or dual-repo: first wave separates server/control-plane direct source from client/local-plugin evidence; no direct server source means unverified, not client inference. Audits: split independent dimensions without overlap (cap3: max 2 first-wave, 1 closure), then narrow question-critical gaps; carry already-verified paths, never re-explore. Root cause: test target gate/filter predicates for exact input, including dynamic/unresolved, compound, text-match and fail-closed paths, before concluding that it abstained; only then invoke outer fallback, never before disproving over-broad or mistaken target match. Verify defaults, policy/mode, refresh/override, caller config and origin; opt-in is not default; separate evidence/convergence slots for independent components. Dependency setup: version/compatibility, PATH, business CLI authorization/login preflight, stop on missing prerequisite, post-install version/auth-smoke checks. Handoffs: context, receipts, permissions, resume-cost in distinct slots. After one outbound block, next brief only abstract mechanisms, at most one anchor symbol, relative paths and aggregates; metrics use abstract formulas plus clearly synthetic invented-number examples, never real samples, fixture values or copied expressions; second block stops retries; claims stay unverified. Metrics: verify numerator, denominator, exclusions, zero-denominator/null and rollup behavior at each layer and give a synthetic arithmetic recomputation. Audits: never judge sound from the happy path; trace terminal/finalize, truncation/continuation, mutable baseline reflow, nonzero-check writes and final exit, and local config versus remote effective state; disprove done-before-finalize/flush, overflow branches that clear or truncate content, and writes or exit 0 after a nonzero check. Code: for callback orchestration, prechecks or early returns, tests assert the full call order and each early-return branch, not just helpers; rerun after the last edit and report actual post-edit counts; unresolved failures or unimplemented items are incomplete. Counts: tests/files only from latest test_run_summary or non-stale recent_test_runs and diff_stat; distinguish top-level tests, subtests and historical totals; `stale/unverified` means not rerun after final edit. Copy card/table/changed-section/check counts with exact field/scope from verification.doc_gate; distinguish complete cards from SVG elements and self-reported totals. Require full-repo non-primary sweep for negative claim of absence. No absolute host or leading-slash paths (use repo-relative internal/x.go), URLs, hostnames, emails or credentials in args/answers."
+const sidecarInitializeInstructions = "Asset Kernel Sidecar: only list_assets and l2_worker_run with registered asset_ref. Map/consolidate questions; obey hard budget; mode_max_worker_calls lowers current mode ceiling, used shared. Coverage: one focused first-wave call per required asset in parallel; no revisit before coverage. With 3 calls and 2 required assets, reserve last for blocked/failed/partial gaps; deepen after coverage. Client/server or dual-repo: first wave separates server/control-plane direct source from client/local-plugin evidence; no direct server source means unverified, not client inference. Audits: split independent dimensions without overlap (cap3: max 2 first-wave, 1 closure), then narrow question-critical gaps; carry already-verified paths, never re-explore. Root cause: test target gate/filter predicates for exact input, including dynamic/unresolved, compound, text-match and fail-closed paths, before concluding that it abstained; only then invoke outer fallback, never before disproving over-broad or mistaken target match. Verify defaults, policy/mode, refresh/override, caller config and origin; opt-in is not default; separate evidence/convergence slots for independent components. Dependency setup: version/compatibility, PATH, business CLI authorization/login preflight, stop on missing prerequisite, post-install version/auth-smoke checks. Handoffs: context, receipts, permissions, resume-cost in distinct slots. After one outbound block, next brief only abstract mechanisms, at most one anchor symbol, relative paths and aggregates; second block stops retries; claims stay unverified. Metrics: verify numerator, denominator, exclusions, zero-denominator/null and rollup behavior at each layer and give a synthetic arithmetic recomputation. Audits: never call it sound from the happy path; trace terminal/finalize, truncation/continuation, mutable baseline reflow, nonzero-check writes and final exit, and local config versus remote effective state; disprove done-before-finalize/flush, overflow branches that clear or truncate content, and writes or exit 0 after a nonzero check. Code: for callback orchestration, prechecks or early returns, tests assert the full call order and each early-return branch, not just helpers; rerun after the last edit and report actual post-edit counts; unresolved failures or unimplemented items are incomplete. Counts: tests/files only from latest test_run_summary or non-stale recent_test_runs and diff_stat; distinguish top-level tests, subtests and historical totals; `stale/unverified` means not rerun after final edit. Copy changed-section/check counts with exact field/scope from verification.doc_gate; complete cards only from verification.evidence_verify.doc.cards, never SVG elements, styled nodes or card_count. Host evidence_verify statuses are authoritative: never upgrade them or cite non-verified anchors as P0; db_unverified means database paths were not exercised. An unread decisive branch stays unverified (one focused closure call at most). Require full-repo non-primary sweep for negative claim of absence. No absolute host or leading-slash paths (use repo-relative internal/x.go), URLs, hostnames, emails or credentials in args/answers."
 
 // SidecarWorkerRequest is passed from the L1 Sidecar MCP surface to the L2 worker backend.
 type SidecarWorkerRequest struct {
@@ -825,10 +825,22 @@ func (s *Server) buildSidecarTools() []toolDef {
 				// Server.handleToolCall so the final leaksToL1 backstop and the
 				// outer control-plane rejection are both covered exactly once.
 
-				// Enforce hard per-session max_worker_calls guardrail. A mode
-				// override can only lower the shared session ceiling.
-				maxCalls := s.sidecarMaxWorkerCallsForMode(in.Mode)
-				used, allowed := reserveWorkerCall(ctx, maxCalls)
+				// Enforce the total session ceiling and the independent
+				// per-mode ceiling.
+				maxCalls := s.sidecarMaxWorkerCalls()
+				modeMaxCalls := s.sidecarMaxWorkerCallsForMode(in.Mode)
+				// Code-chain time admission runs before the slot is reserved,
+				// so a refused cold start never spends a worker call.
+				chainDone, chainProblem := s.allowCodeChain(ctx, in.Mode, in.AssetRef, maxCalls)
+				if chainProblem != nil {
+					s.securityDecision(auditlog.DecisionBudgetExceeded, map[string]any{
+						"tool": "l2_worker_run", "mode": in.Mode, "asset_ref": in.AssetRef,
+						"pool": pool, "max": maxCalls,
+					})
+					return nil, chainProblem
+				}
+				defer chainDone()
+				used, allowed := reserveWorkerCallForMode(ctx, maxCalls, in.Mode, modeMaxCalls)
 				if !allowed {
 					s.securityDecision(auditlog.DecisionBudgetExceeded, map[string]any{
 						"tool": "l2_worker_run", "mode": in.Mode, "asset_ref": in.AssetRef,
@@ -838,7 +850,7 @@ func (s *Server) buildSidecarTools() []toolDef {
 						markNonRecoverable().
 						withAction(actionFinishReportGaps).
 						withHint("The per-session worker-call budget is exhausted; finish with the evidence and gaps already collected.").
-						withBudget(budgetOf(used, maxCalls))
+						withBudget(s.currentBudget(ctx))
 				}
 				budgetReserved = true
 				reservationSeq = used
@@ -903,6 +915,25 @@ func (s *Server) buildSidecarTools() []toolDef {
 						return nil, errors.New(redaction.CodeBlocked)
 					}
 				}
+				// The outer L1 backstop (finalizeToolResponse) replaces a blocked
+				// frame with a plain control-plane error, which would drop the
+				// replay lock. Run the same predicate on the same bytes here so a
+				// doc commit that may already have written still answers
+				// DO_NOT_REPLAY on that exit too.
+				if in.Mode == "doc" && res.DocReconcileRequired {
+					raw, err := json.Marshal(outMap)
+					if err != nil {
+						return nil, errors.New("DOC_RECONCILIATION_REQUIRED_DO_NOT_REPLAY")
+					}
+					if hit, blocked := s.inspectL1Payload(raw, res.RelPaths); blocked {
+						s.securityDecision(auditlog.DecisionFinalLeakBlocked, map[string]any{
+							"tool": "l2_worker_run", "mode": in.Mode, "asset_ref": in.AssetRef, "pool": pool,
+							"stage": "mcp_l1_backstop", "reason": hit.Reason, "rule": hit.Rule, "field_path": hit.FieldPath,
+							"violation_count": 1, "payload_sha256": sha256Hex(raw),
+						})
+						return nil, errors.New("DOC_RECONCILIATION_REQUIRED_DO_NOT_REPLAY")
+					}
+				}
 				return outMap, nil
 			},
 		},
@@ -910,11 +941,15 @@ func (s *Server) buildSidecarTools() []toolDef {
 }
 
 func reserveWorkerCall(ctx context.Context, limit int) (int, bool) {
+	return reserveWorkerCallForMode(ctx, limit, "", 0)
+}
+
+func reserveWorkerCallForMode(ctx context.Context, limit int, mode string, modeLimit int) (int, bool) {
 	sess, ok := ctx.Value(sessionKey{}).(*session)
 	if !ok || sess == nil {
 		return 1, limit > 0
 	}
-	return sess.reserveWorker(limit)
+	return sess.reserveWorkerForMode(limit, mode, modeLimit)
 }
 
 // refundWorkerCall gives a code session at most one replacement slot for a

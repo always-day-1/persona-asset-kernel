@@ -123,3 +123,31 @@ func coerceCoverageInt(v any) int {
 		return 0
 	}
 }
+
+// Host evidence vocabulary. It is the only closed status set the host-side
+// mechanical verifier (sidecar evidence_verify) may emit: verified means the
+// host itself checked the anchor at the current revision, refuted means the
+// anchor provably does not hold (missing file, out-of-range lines, unknown
+// section), unverified means no checkable anchor was given, and blocked means
+// the host refused or could not perform the check. Evaluation-only labels such
+// as "disputed" are deliberately absent.
+const (
+	EvidenceVerified   = "verified"
+	EvidenceRefuted    = "refuted"
+	EvidenceUnverified = "unverified"
+	EvidenceBlocked    = "blocked"
+)
+
+// EvidenceStatuses lists the closed host evidence vocabulary in stable order.
+var EvidenceStatuses = []string{EvidenceVerified, EvidenceRefuted, EvidenceUnverified, EvidenceBlocked}
+
+// ValidEvidenceStatus reports whether status belongs to the closed host
+// evidence vocabulary.
+func ValidEvidenceStatus(status string) bool {
+	switch status {
+	case EvidenceVerified, EvidenceRefuted, EvidenceUnverified, EvidenceBlocked:
+		return true
+	default:
+		return false
+	}
+}

@@ -77,14 +77,9 @@ func (problem *argumentProblem) response(ctx context.Context, id json.RawMessage
 		problem.Hint = "Stop repeating. Rebuild this field using only the allowed values and required fields from tools/list."
 		content = append(content, schema{"type": "text", "text": "REBUILD_FROM_TOOL_SCHEMA"})
 	}
-	kept := codesOnly(content)
-	// Append the compact recovery JSON AFTER codesOnly filtering: it is not a
-	// bare machine code, but it is the actionable payload for old clients
-	// that do not read structuredContent. It contains safe vocabulary only.
-	if recovery := compactRecoveryJSON(problem); recovery != "" {
-		kept = append(kept, schema{"type": "text", "text": recovery})
-	}
-	return &rpcResponse{JSONRPC: "2.0", ID: id, Result: schema{"isError": true, "content": kept, "structuredContent": problem}}
+	// content[] stays bare machine codes only; the recovery payload (field,
+	// reason, allowed, next_action, worker_budget) lives in structuredContent.
+	return &rpcResponse{JSONRPC: "2.0", ID: id, Result: schema{"isError": true, "content": codesOnly(content), "structuredContent": problem}}
 }
 
 // codesOnly keeps the error body a closed machine vocabulary: every text item

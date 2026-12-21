@@ -20,6 +20,7 @@ import (
 	"github.com/always-day-1/persona-asset-kernel/internal/dockernel"
 	"github.com/always-day-1/persona-asset-kernel/internal/llm"
 	"github.com/always-day-1/persona-asset-kernel/internal/mcp"
+	"github.com/always-day-1/persona-asset-kernel/internal/redaction"
 	"github.com/always-day-1/persona-asset-kernel/internal/repokernel"
 	"github.com/always-day-1/persona-asset-kernel/internal/sidecar"
 	"github.com/always-day-1/persona-asset-kernel/internal/tier"
@@ -157,7 +158,7 @@ func runValidateConfig(args []string) error {
 		"doc_provider_set":            cfg.Providers.Doc.Command != "",
 		"sidecar_max_worker_calls":    cfg.Sidecar.MaxWorkerCalls,
 		"sidecar_rewrite_tokens":      cfg.Sidecar.RewriteMaxTokens,
-		"sidecar_strict_legacy_slash": cfg.Sidecar.StrictLegacySlash,
+		"sidecar_strict_legacy_slash": redaction.EffectiveStrictLegacySlash(cfg.Sidecar.StrictLegacySlash),
 		"deprecation_warnings":        warnings,
 	}
 	enc := json.NewEncoder(os.Stdout)

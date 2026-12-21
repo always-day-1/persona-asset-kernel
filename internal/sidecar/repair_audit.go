@@ -14,6 +14,7 @@ import (
 type repairAuditRecorder struct {
 	mu         sync.Mutex
 	actions    []map[string]any
+	rewrites   []map[string]any
 	pathStats  runtimePathStats
 	pathRounds int
 }
@@ -38,8 +39,25 @@ func (r *repairAuditRecorder) recordAction(trigger, action, outcome, pool string
 	})
 }
 
+// recordRewrite keeps the closed scope of one model rewrite: a rewrite_mode
+// enum and counts only.
+func (r *repairAuditRecorder) recordRewrite(mode, pool string, round, fieldCount, missingKeys int) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.rewrites = append(r.rewrites, map[string]any{
+		"rewrite_mode":             mode,
+		"missing_patch_keys_count": missingKeys,
+		"pool":                     pool,
+		"round":                    round,
+		"field_count":              fieldCount,
+	})
+}
+
 func (r *repairAuditRecorder) addPathStats(stats runtimePathStats) {
-	if r == nil || stats.ChangedFields == 0 {
+	if r == nil || (stats.ChangedFields == 0 && stats.AnchorUnglued == 0) {
 		return
 	}
 	r.mu.Lock()
@@ -57,6 +75,17 @@ func (r *repairAuditRecorder) snapshot() ([]map[string]any, runtimePathStats, in
 	actions := make([]map[string]any, len(r.actions))
 	copy(actions, r.actions)
 	return actions, r.pathStats, r.pathRounds
+}
+
+func (r *repairAuditRecorder) rewriteSnapshot() []map[string]any {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rewrites := make([]map[string]any, len(r.rewrites))
+	copy(rewrites, r.rewrites)
+	return rewrites
 }
 
 type repairAuditContextKey struct{}
@@ -79,12 +108,19 @@ func recordRepairAction(ctx context.Context, trigger, outcome, pool string, roun
 	}
 }
 
+func recordRewriteMode(ctx context.Context, mode, pool string, round, fieldCount, missingKeys int) {
+	if r := repairAuditFromContext(ctx); r != nil {
+		r.recordRewrite(mode, pool, round, fieldCount, missingKeys)
+	}
+}
+
 func (w *Worker) emitRepairAudit(req mcp.SidecarWorkerRequest, r *repairAuditRecorder) {
 	if w == nil || w.Security == nil || !w.Security.Enabled() || r == nil {
 		return
 	}
 	actions, pathStats, pathRounds := r.snapshot()
-	if len(actions) == 0 && pathStats.ChangedFields == 0 {
+	rewrites := r.rewriteSnapshot()
+	if len(actions) == 0 && len(rewrites) == 0 && pathStats.ChangedFields == 0 {
 		return
 	}
 	now := w.now
@@ -111,12 +147,23 @@ func (w *Worker) emitRepairAudit(req mcp.SidecarWorkerRequest, r *repairAuditRec
 		}
 		_ = w.Security.Emit(ev)
 	}
+	for _, rewrite := range rewrites {
+		ev := base("redaction_rewrite_mode")
+		for k, v := range rewrite {
+			ev[k] = v
+		}
+		_ = w.Security.Emit(ev)
+	}
 	if pathStats.ChangedFields > 0 {
 		ev := base("runtime_path_normalization")
 		ev["changed_fields"] = pathStats.ChangedFields
 		ev["relative_replacements"] = pathStats.Relative
 		ev["temp_replacements"] = pathStats.Temp
 		ev["cache_replacements"] = pathStats.Cache
+		ev["anchor_unglued"] = pathStats.AnchorUnglued
+		if pathStats.LegacyProse > 0 {
+			ev["legacy_prose_replacements"] = pathStats.LegacyProse
+		}
 		ev["rounds"] = pathRounds
 		_ = w.Security.Emit(ev)
 	}

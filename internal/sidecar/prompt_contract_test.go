@@ -13,7 +13,7 @@ import (
 // promptContractMaxInstructionsBytes enforces the tightened prompt budget for
 // the evidence-calibration rules. The shell gate retains 18,000 B as its outer
 // observation line; this package must stay below the task-specific target.
-const promptContractMaxInstructionsBytes = 17_200
+const promptContractMaxInstructionsBytes = 14_000
 
 // promptContractCodes is the locked manifest of the 13 L1-visible stable
 // error codes from route 9 appendix D plus RC3 DEADLINE_EXCEEDED (L2-WP1). Codes that exist only internally or
