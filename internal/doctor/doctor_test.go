@@ -21,6 +21,10 @@ func writeConfig(t *testing.T, body string) string {
 func TestDoctorValidConfigWithExistingRoot(t *testing.T) {
 	t.Setenv("ASSET_KERNEL_SECURITY_LOG", "")
 	root := opusGitInit(t)
+	trueBin, err := exec.LookPath("true")
+	if err != nil {
+		t.Fatal(err)
+	}
 	cfg := writeConfig(t, `
 version: 1
 domains:
@@ -29,7 +33,7 @@ domains:
     main: "`+root+`"
 providers:
   doc:
-    command: "/bin/true"
+    command: "`+trueBin+`"
 `)
 	rep, err := Run(cfg)
 	if err != nil {

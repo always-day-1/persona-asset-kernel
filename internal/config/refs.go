@@ -483,10 +483,25 @@ func sameConfigPath(a, b string) bool {
 	return errA == nil && errB == nil && filepath.Clean(ra) == filepath.Clean(rb)
 }
 
-func hasPathPrefix(target, prefix string) bool {
+func hasCleanPathPrefix(target, prefix string) bool {
 	t := filepath.Clean(target)
 	p := filepath.Clean(prefix)
-	return t == p || strings.HasPrefix(t, p+string(filepath.Separator))
+	if t == p {
+		return true
+	}
+	if p == string(filepath.Separator) {
+		return strings.HasPrefix(t, p)
+	}
+	return strings.HasPrefix(t, p+string(filepath.Separator))
+}
+
+func hasPathPrefix(target, prefix string) bool {
+	if hasCleanPathPrefix(target, prefix) {
+		return true
+	}
+	rt, errT := filepath.EvalSymlinks(target)
+	rp, errP := filepath.EvalSymlinks(prefix)
+	return errT == nil && errP == nil && hasCleanPathPrefix(rt, rp)
 }
 
 // RefOverlap describes two registered repo handles whose roots overlap.

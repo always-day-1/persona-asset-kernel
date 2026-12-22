@@ -14,10 +14,11 @@ import (
 )
 
 // shortSocketDir returns a test temp directory short enough to stay under the
-// macOS 104-byte Unix sockaddr_un.sun_path limit regardless of host TMPDIR.
+// macOS 104-byte Unix sockaddr_un.sun_path limit regardless of host TMPDIR or
+// test name length.
 func shortSocketDir(t *testing.T) string {
 	t.Helper()
-	if runtime.GOOS == "darwin" && len(os.TempDir()) > 40 {
+	if runtime.GOOS == "darwin" {
 		dir, err := os.MkdirTemp("/private/tmp", "ak-")
 		if err != nil {
 			t.Fatal(err)
@@ -148,5 +149,48 @@ func TestSocketRejectsPathExceedingSunPathLimit(t *testing.T) {
 		if _, err := ListenUnix(aliasPath, tier.L1); err == nil || !strings.Contains(err.Error(), "sockaddr_un") {
 			t.Fatalf("expected Darwin /tmp -> /private/tmp expansion to trigger limit error, got: %v", err)
 		}
+	}
+}
+
+func TestShortSocketDirStaysWithinSunPathLimitAcrossTMPDIRLengths(t *testing.T) {
+	limit := maxUnixSocketPathBytes()
+	// Production path-length validation boundary: limit-1 is allowed, limit is rejected.
+	prefix := "/private/tmp/"
+	maxOK := prefix + strings.Repeat("a", limit-1-len(prefix))
+	if err := validateUnixSocketPath(maxOK); err != nil {
+		t.Fatalf("expected %d-byte socket path to pass validation, got: %v", len(maxOK), err)
+	}
+	tooLong := maxOK + "x"
+	if err := validateUnixSocketPath(tooLong); err == nil || !strings.Contains(err.Error(), "sockaddr_un") {
+		t.Fatalf("expected %d-byte socket path to be rejected, got: %v", len(tooLong), err)
+	}
+
+	if runtime.GOOS != "darwin" {
+		return
+	}
+	// Regression for review feedback: a 33-byte TMPDIR combined with a long test
+	// name previously bypassed len(os.TempDir()) > 40 and exceeded Darwin's 103B
+	// sun_path limit. Verify shortSocketDir stays bounded across all TMPDIR sizes.
+	cases := []struct {
+		name   string
+		tmpdir string
+	}{
+		{name: "short_4B_with_long_subtest_name_for_sun_path_regression_check", tmpdir: "/tmp"},
+		{name: "borderline_33B_with_long_subtest_name_for_sun_path_regression", tmpdir: "/private/tmp/borderline-33-bytes/"},
+		{name: "long_49B_with_long_subtest_name_for_sun_path_regression_check", tmpdir: "/private/tmp/temporary-compare-49-bytes-dir-pad1/"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TMPDIR", tc.tmpdir)
+			sockPath := filepath.Join(shortSocketDir(t), "run", "l1.sock")
+			if eff := effectiveUnixSocketPathLen(sockPath); eff >= limit {
+				t.Fatalf("effective socket path len %d >= limit %d (%q)", eff, limit, sockPath)
+			}
+			listener, err := ListenUnix(sockPath, tier.L1)
+			if err != nil {
+				t.Fatalf("ListenUnix(%q) under TMPDIR=%q (len=%d) failed: %v", sockPath, tc.tmpdir, len(tc.tmpdir), err)
+			}
+			defer listener.Close()
+		})
 	}
 }

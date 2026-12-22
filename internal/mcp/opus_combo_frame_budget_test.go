@@ -20,7 +20,7 @@ import (
 // connection carrying the same bridge instance id, so the sixth call is still
 // refused.
 func TestOpusComboDefaultBudgetThenOversizedFrames(t *testing.T) {
-	sockPath := filepath.Join(t.TempDir(), "run", "l1.sock")
+	sockPath := filepath.Join(shortSocketDir(t), "run", "l1.sock")
 	srv, stopSrv, srvDone := startTestL1Server(t, sockPath, t.TempDir())
 	defer func() { stopSrv(); <-srvDone }()
 	maxCalls := srv.cfg.Sidecar.MaxWorkerCalls

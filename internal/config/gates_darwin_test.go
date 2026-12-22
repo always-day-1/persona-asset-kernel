@@ -110,3 +110,37 @@ func TestDarwinCanonicalPathFailsClosedOnUnreadableParentEnumeration(t *testing.
 		t.Fatalf("expected error when parent enumeration fails on mode-0000 entry, got %q", got)
 	}
 }
+
+func TestDarwinConfigCanonicalPathFirmlinkAndHardLink(t *testing.T) {
+	base, err := os.MkdirTemp("/private/tmp", "ak-cfg-hl-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	realBase, err := canonicalPath(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alpha := filepath.Join(realBase, "AlphaTool")
+	beta := filepath.Join(realBase, "BetaTool")
+	if err := os.WriteFile(alpha, []byte("x\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(alpha, beta); err != nil {
+		t.Fatal(err)
+	}
+	// Open beta concurrently to populate XNU's vnode name cache, then verify
+	// canonicalPath(alpha) still resolves to alpha (including via Data firmlink).
+	if fd, err := syscall.Open(beta, darwinOEvtOnly|syscall.O_CLOEXEC, 0); err == nil {
+		defer syscall.Close(fd)
+	}
+	if got, err := canonicalPath(alpha); err != nil || got != alpha {
+		t.Fatalf("canonicalPath(alpha)=(%q, %v) want %q", got, err, alpha)
+	}
+	dataVol := "/System/Volumes/Data" + realBase
+	if _, err := os.Lstat(dataVol); err == nil {
+		if got, err := canonicalPath(filepath.Join(dataVol, "AlphaTool")); err != nil || got != alpha {
+			t.Fatalf("firmlink canonicalPath(AlphaTool)=(%q, %v) want %q", got, err, alpha)
+		}
+	}
+}
