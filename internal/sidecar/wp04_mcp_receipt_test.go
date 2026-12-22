@@ -38,17 +38,10 @@ func TestWP04MCPToolCodePublishFalseDeliveryReceipt(t *testing.T) {
 		if req.Agent == nil {
 			return llm.CompletionResponse{}, errors.New("unexpected rewrite")
 		}
-		cmd, err := req.Agent.Launch(context.Background(), nil, []string{"/bin/true"}, nil)
-		if err != nil {
+		copyPath := copyPathFromLaunch(t, req.Agent)
+		if err := os.WriteFile(filepath.Join(copyPath, "scripts", "app.mjs"), []byte("export const a = 2;\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		copyPath := ""
-		for i := 0; i+2 < len(cmd.Args); i++ {
-			if cmd.Args[i] == "--bind" && cmd.Args[i+2] == "/work" {
-				copyPath = cmd.Args[i+1]
-			}
-		}
-		_ = os.WriteFile(filepath.Join(copyPath, "scripts", "app.mjs"), []byte("export const a = 2;\n"), 0o644)
 		return llm.CompletionResponse{
 			Content: `{"status":"OK","summary":"updated app constant","findings":[]}`,
 			Agent:   &llm.AgentRun{Turns: 3, ModelRequests: 3},

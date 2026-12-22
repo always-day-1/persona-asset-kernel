@@ -40,19 +40,7 @@ func TestWP04CodeGateBlockedPublishesNothingAndNeverFallback(t *testing.T) {
 	client := &stubAgentLLM{agentPool: true, fn: func(req llm.CompletionRequest) (llm.CompletionResponse, error) {
 		if req.Agent != nil {
 			agentSessions++
-			cmd, err := req.Agent.Launch(context.Background(), nil, []string{"/bin/true"}, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			copyPath := ""
-			for i := 0; i+2 < len(cmd.Args); i++ {
-				if cmd.Args[i] == "--bind" && cmd.Args[i+2] == "/work" {
-					copyPath = cmd.Args[i+1]
-				}
-			}
-			if copyPath == "" {
-				t.Fatal("no copy bind")
-			}
+			copyPath := copyPathFromLaunch(t, req.Agent)
 			if err := os.WriteFile(filepath.Join(copyPath, "scripts", "app.mjs"), []byte("export const a = 99;\n"), 0o644); err != nil {
 				t.Fatal(err)
 			}
@@ -99,17 +87,10 @@ func TestWP04CodePublishFalseMarksDiscardedAndClosesFalse(t *testing.T) {
 		if req.Agent == nil {
 			return llm.CompletionResponse{}, errors.New("unexpected rewrite call")
 		}
-		cmd, err := req.Agent.Launch(context.Background(), nil, []string{"/bin/true"}, nil)
-		if err != nil {
+		copyPath := copyPathFromLaunch(t, req.Agent)
+		if err := os.WriteFile(filepath.Join(copyPath, "scripts", "app.mjs"), []byte("export const a = 1;\nexport const b = 3;\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		copyPath := ""
-		for i := 0; i+2 < len(cmd.Args); i++ {
-			if cmd.Args[i] == "--bind" && cmd.Args[i+2] == "/work" {
-				copyPath = cmd.Args[i+1]
-			}
-		}
-		_ = os.WriteFile(filepath.Join(copyPath, "scripts", "app.mjs"), []byte("export const a = 1;\nexport const b = 3;\n"), 0o644)
 		return llm.CompletionResponse{
 			Content: `{"status":"OK","summary":"updated app constant and tests pass","findings":[]}`,
 			Agent:   &llm.AgentRun{Turns: 4, ModelRequests: 4},
@@ -175,17 +156,10 @@ func TestWP04CodeThinkingExhaustedWithoutEditsKeepsFallback(t *testing.T) {
 		if req.Pool == "code_primary" {
 			return llm.CompletionResponse{}, fmt.Errorf("%s: thinking only", llm.CodeThinkingExhausted)
 		}
-		cmd, err := req.Agent.Launch(context.Background(), nil, []string{"/bin/true"}, nil)
-		if err != nil {
+		copyPath := copyPathFromLaunch(t, req.Agent)
+		if err := os.WriteFile(filepath.Join(copyPath, "scripts", "app.mjs"), []byte("export const a = 2;\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		copyPath := ""
-		for i := 0; i+2 < len(cmd.Args); i++ {
-			if cmd.Args[i] == "--bind" && cmd.Args[i+2] == "/work" {
-				copyPath = cmd.Args[i+1]
-			}
-		}
-		_ = os.WriteFile(filepath.Join(copyPath, "scripts", "app.mjs"), []byte("export const a = 2;\n"), 0o644)
 		return llm.CompletionResponse{
 			Content: `{"status":"OK","summary":"done","findings":[]}`,
 			Agent:   &llm.AgentRun{Turns: 2, ModelRequests: 2},

@@ -90,7 +90,11 @@ func TestW14RuntimePolicyIncludesEvalSymlinkRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	policy := newRuntimePathPolicy(alias, nil, "", false)
-	resolvedRoot := filepath.ToSlash(realRoot)
+	evalRealRoot, err := filepath.EvalSymlinks(realRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolvedRoot := filepath.ToSlash(evalRealRoot)
 	found := false
 	for _, root := range policy.repoRoots {
 		if root == resolvedRoot {

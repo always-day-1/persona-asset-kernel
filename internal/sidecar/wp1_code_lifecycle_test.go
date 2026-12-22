@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -57,26 +58,27 @@ func TestWP1CodeHarvestPublishAfterShortBudget(t *testing.T) {
 	}
 	repoK := repokernel.New(cfg, nil)
 
+	modelSleep := 700 * time.Millisecond
+	cleanupBudget := 300 * time.Millisecond
+	if runtime.GOOS == "darwin" {
+		// macOS /usr/bin/git (Xcode CLT shim) adds ~44-63ms per subprocess, so
+		// 5-7 sequential git calls during harvest/publish exceed 300ms; scale
+		// both durations while preserving modelSleep > cleanupBudget.
+		modelSleep = 2000 * time.Millisecond
+		cleanupBudget = 1500 * time.Millisecond
+	}
+
 	var copyPath string
 	agentClient := &stubAgentLLM{
 		agentPool: true,
 		fn: func(req llm.CompletionRequest) (llm.CompletionResponse, error) {
 			if req.Agent != nil {
 				// Model work outlasts the short entry budget.
-				time.Sleep(700 * time.Millisecond)
-				cmd, err := req.Agent.Launch(context.Background(), nil, []string{"/bin/true"}, nil)
-				if err != nil {
+				time.Sleep(modelSleep)
+				copyPath = copyPathFromLaunch(t, req.Agent)
+				if err := os.WriteFile(filepath.Join(copyPath, "scripts", "shot.mjs"),
+					[]byte("export const wait = true;\n"), 0o644); err != nil {
 					t.Fatal(err)
-				}
-				for i := 0; i+2 < len(cmd.Args); i++ {
-					if cmd.Args[i] == "--bind" && cmd.Args[i+2] == "/work" {
-						copyPath = cmd.Args[i+1]
-						break
-					}
-				}
-				if copyPath != "" {
-					_ = os.WriteFile(filepath.Join(copyPath, "scripts", "shot.mjs"),
-						[]byte("export const wait = true;\n"), 0o644)
 				}
 				return llm.CompletionResponse{
 					Agent:      &llm.AgentRun{Turns: 3, ModelRequests: 3},
@@ -91,7 +93,7 @@ func TestWP1CodeHarvestPublishAfterShortBudget(t *testing.T) {
 	}
 
 	worker := NewWorker(cfg, nil, repoK, agentClient, nil)
-	worker.cleanupBudget = 300 * time.Millisecond
+	worker.cleanupBudget = cleanupBudget
 	res, err := worker.Run(context.Background(), mcp.SidecarWorkerRequest{
 		Mode: "code", AssetRef: "repo_main", AssetType: "repo", TargetPath: repoDir,
 		Pool: "agent_pool", TaskBrief: "fix wait", AllowedPaths: []string{"scripts/"},
@@ -126,8 +128,17 @@ func TestWP1LegacyInPlaceHarvestFreshContext(t *testing.T) {
 	cfg.Sidecar.CodePublish = &publishTrue
 	repoK := repokernel.New(cfg, nil)
 
+	modelSleep := 500 * time.Millisecond
+	cleanupBudget := 200 * time.Millisecond
+	if runtime.GOOS == "darwin" {
+		// Scale proportionally on macOS for Xcode CLT git shim overhead while
+		// preserving modelSleep > cleanupBudget.
+		modelSleep = 1600 * time.Millisecond
+		cleanupBudget = 1200 * time.Millisecond
+	}
+
 	exec := funcExecutor{fn: func(ctx context.Context, _ mcp.SidecarWorkerRequest, _ *dockernel.WorkspaceSnapshot) (SessionOutput, error) {
-		time.Sleep(500 * time.Millisecond)
+		time.Sleep(modelSleep)
 		if err := os.WriteFile(filepath.Join(repoDir, "scripts", "shot.mjs"),
 			[]byte("export const wait = true;\n"), 0o644); err != nil {
 			t.Fatal(err)
@@ -144,7 +155,7 @@ func TestWP1LegacyInPlaceHarvestFreshContext(t *testing.T) {
 	}}
 
 	worker := NewWorker(cfg, nil, repoK, nil, exec)
-	worker.cleanupBudget = 200 * time.Millisecond
+	worker.cleanupBudget = cleanupBudget
 	res, err := worker.Run(context.Background(), mcp.SidecarWorkerRequest{
 		Mode: "code", AssetRef: "repo_main", AssetType: "repo", TargetPath: repoDir,
 		TaskBrief: "fix wait", AllowedPaths: []string{"scripts/"},
