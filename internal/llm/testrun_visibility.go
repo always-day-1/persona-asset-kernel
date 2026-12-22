@@ -25,10 +25,20 @@ var (
 	shellGroupLossy = regexp.MustCompile(`(?:[)}]|\b(?:done|fi|esac)\b)\s*(?:\d?>|&>|\|(?:[^|]|$))`)
 	shellSeparator  = regexp.MustCompile(`&&|\|\||[;\n()]`)
 	shellPassThru   = regexp.MustCompile(`^\s*(?:tee|cat)\b`)
-	shellPrints     = regexp.MustCompile(`^\s*(?:echo|printf)\b`)
+	// shellSubstituted is the command inside $(...) or backquotes.
+	shellSubstituted = regexp.MustCompile("\\$\\(([^()]*)\\)|`([^`]*)`")
+	// shellHarmless is every command known to run no test: shell builtins and
+	// keywords, readers, filters and build tools. Any other, such as make -s
+	// test or a script, may have run tests that left no trace.
+	shellHarmless = regexp.MustCompile(launchPrefix + `(?:(?:\w+=\S*|then|else|do|done|fi|\{|\})?|for \w+ in [^&]*|(?:` +
+		`cd|export|unset|set|echo|printf|pwd|true|false|exit|mkdir|ls|cat|tee|grep|head|tail|wc|sort|date|nproc|git (?:status|diff|log|rev-parse)|` +
+		launchDir + `(?:go (?:vet|build|list|version)|gofmt|cargo (?:\+\S+ )?(?:build|check|clippy|fmt)|(?:` + launchNPX + `)?tsc))(?: [^&]*)?)$`)
 	// shellIndirect runs a test tool with arguments not shown here, or its
-	// tests through another program (go test -exec).
-	shellIndirect = regexp.MustCompile(`\b(?:xargs|eval)\b|\s--?exec\b|` + shellNested)
+	// tests through another program: go test -exec, a cargo runner by --config.
+	shellIndirect = regexp.MustCompile(`\b(?:xargs|eval)\b|\s--?exec\b|\bcargo .*--config\b|` + shellNested)
+	// runnerVariable sets options of a runner outside its command line. They may
+	// name a program between the tests and this result, a plugin or a filter.
+	runnerVariable = regexp.MustCompile(`\b(?:GOFLAGS|GOENV|CARGO_TARGET_\w+_RUNNER|CARGO_TERM_QUIET|(?:CARGO_BUILD_)?RUSTC(?:_WORKSPACE)?_WRAPPER|PYTEST_ADDOPTS|PYTEST_PLUGINS|NODE_OPTIONS)\+?=`)
 	// outputTruncated matches the agent CLI markers of a shortened tool result.
 	outputTruncated = regexp.MustCompile(`(?m)\[\d+ (?:lines|characters) truncated\]|^<persisted-output>|^Output too large \(`)
 
@@ -36,8 +46,7 @@ var (
 	cargoIgnored     = regexp.MustCompile(`(?m)^test .* \.\.\. ignored`)
 	cargoQuiet       = regexp.MustCompile(`^(?:-\w*q\w*|--quiet|--format.*)$`)
 	// cargoDocTest is a documentation test that ran, listed or under "successes:".
-	cargoDocTest    = regexp.MustCompile(`(?m)^(?:test|   ) .+ - .*\(line \d+\)(?: \.\.\. ok)?$`)
-	pytestSkipCount = regexp.MustCompile(`\b(\d+) skipped\b`)
+	cargoDocTest = regexp.MustCompile(`(?m)^(?:test|   ) .+ - .*\(line \d+\)(?: \.\.\. ok)?$`)
 	// Only the -rs/-rA summary has whole skip reasons; -v shows a first line.
 	pytestSkipSummary = regexp.MustCompile(`(?m)^SKIPPED \[(\d+)\] `)
 	pytestNoCapture   = regexp.MustCompile(`^-[vqxl]*s`)
@@ -58,7 +67,7 @@ var (
 	unittestSkipLine = regexp.MustCompile(`(?m)\.\.\. skipped `)
 
 	// runnerSigns has one result line per runner; go also when it ran quietly.
-	runnerSigns = []*regexp.Regexp{cargoResult, regexp.MustCompile(`(?m)^ok  \t|` + goTestCase.String()), regexp.MustCompile(pytestSummary.String() + "|" + pytestQuiet.String()), tapCount, jsSummaryLine, unittestRan}
+	runnerSigns = []*regexp.Regexp{cargoResult, regexp.MustCompile(`(?m)^ok  \t|` + goTestCase.String()), pytestClosing, tapCount, jsSummaryLine, unittestRan}
 )
 
 // launchers match a command from its first word up to the arguments its runner
@@ -69,6 +78,7 @@ const (
 	launchPrefix = `^(?:(?:if|then|else|do|\{) )*(?:(?:\w+=\S*|env|time|timeout [\d.]+[smhd]?|(?:uv|poetry|pipenv) run(?: --)?) )*`
 	launchDir    = `(?:[^\s=]*/)?`
 	launchPython = launchDir + `python[\d.]* (?:(?:-[bBdEiIOPqRsSuvx]+|-[WX] ?\S+) )*-[bBdEiIOPqRsSuvx]*m `
+	launchNPX    = `npx(?: -y| --yes| --no-install)? |pnpm exec `
 	launchGo     = launchPrefix + launchDir + `go test(?: |$)`
 )
 
@@ -81,15 +91,14 @@ var launchers = map[string]*regexp.Regexp{
 	// Only options, some with a separate value, may precede --test: a script
 	// there would receive it instead.
 	formatNode: regexp.MustCompile(launchPrefix + launchDir + `node (?:(?:--import|--loader|--experimental-loader|--require|-r|--env-file|--test-reporter) \S+ |--?[\w-]+(?:=\S*)? )*?--test(?: |$)`),
-	formatJS:   regexp.MustCompile(launchPrefix + `(?:(?:npx(?: -y| --yes| --no-install)?|pnpm exec) )?` + launchDir + `(?:jest|vitest)(?: |$)`),
+	formatJS:   regexp.MustCompile(launchPrefix + `(?:` + launchNPX + `)?` + launchDir + `(?:jest|vitest)(?: |$)`),
 }
 
 // runnerArgs returns the arguments that provably reach the runner of a format,
 // call by call, or nil unless every call starts that runner directly.
 func runnerArgs(format string, calls []string) (args [][]string) {
 	rx := launchers[format]
-	for _, call := range calls {
-		line := strings.Join(strings.FieldsFunc(call, func(r rune) bool { return strings.ContainsRune(" \t\n", r) }), " ")
+	for _, line := range calls {
 		if rx == nil || !rx.MatchString(line) {
 			return nil
 		}
@@ -98,15 +107,13 @@ func runnerArgs(format string, calls []string) (args [][]string) {
 	return args
 }
 
-// buildCommandCategories never execute tests.
-var buildCommandCategories = map[string]bool{"go_vet": true, "go_build": true, "cargo_build": true, "tsc": true}
-
 // shellNested stands for a quoted command, as in bash -c "go test".
 const shellNested = "_nested_test_"
 
 // resolveShell removes quoting, so each argument reads as the tool receives it.
 // Quoted characters that could pass for syntax or for another argument become
-// "_"; "$" marks a value only the shell knows.
+// "_"; "$" marks a value only the shell knows, and "$(" a substitution that may
+// have run tests, whose output went into a variable or an argument.
 func resolveShell(command string) string {
 	return shellOpaque.ReplaceAllStringFunc(command, func(part string) string {
 		value, unknown := "", ""
@@ -125,34 +132,47 @@ func resolveShell(command string) string {
 		default:
 			return " "
 		}
+		if unknown != "" && slices.ContainsFunc(shellSubstituted.FindAllStringSubmatch(part, -1), func(m []string) bool { return !shellRunsNoTest(m[1] + m[2]) }) {
+			return "$("
+		}
 		if strings.ContainsAny(value, " \t\n") && classifyTestCommand(value) != "" {
-			if unknown != "" {
-				return "$(" // its output went into a variable or an argument
-			}
 			return shellNested
 		}
 		return unknown + shellOdd.ReplaceAllString(value, "_")
 	})
 }
 
+// shellWords puts single spaces between the words of a simple command.
+func shellWords(stage string) string {
+	return strings.Join(strings.FieldsFunc(stage, func(r rune) bool { return strings.ContainsRune(" \t\n", r) }), " ")
+}
+
+// shellRunsNoTest reports whether every command of a substitution is harmless.
+func shellRunsNoTest(commands string) bool {
+	return !slices.ContainsFunc(shellSeparator.Split(strings.ReplaceAll(commands, "|", "\n"), -1), func(stage string) bool {
+		return !shellHarmless.MatchString(shellWords(stage))
+	})
+}
+
 // testInvocations returns the simple commands that run a test tool, and the
-// whole resolved command line. There are none when no call is directly visible,
-// when they mix tools, or when one loses output to a filter, redirect or
-// capture.
+// whole resolved command line. There are none when any command is neither such
+// a call nor harmless, when calls mix tools or have options outside the command
+// line, or when one loses output to a filter, redirect or capture.
 func testInvocations(command string) (calls []string, plain string) {
 	plain = resolveShell(command)
-	if shellUnmodeled.MatchString(plain) || shellGroupLossy.MatchString(plain) {
+	if shellUnmodeled.MatchString(plain) || shellGroupLossy.MatchString(plain) || runnerVariable.MatchString(plain) {
 		return nil, plain
 	}
 	tool := ""
 	for _, unit := range shellSeparator.Split(plain, -1) {
 		stages := strings.Split(unit, "|")
 		for i, stage := range stages {
-			category := testToolOf(stage)
-			if category == "" || shellPrints.MatchString(stage) {
+			stage = shellWords(stage)
+			if shellHarmless.MatchString(stage) {
 				continue
 			}
-			if tool != "" && tool != category || shellIndirect.MatchString(stage) || strings.ContainsAny(strings.Join(stages[i:], ""), ">&") {
+			category := classifyTestCommand(stage)
+			if category == "" || tool != "" && tool != category || shellIndirect.MatchString(stage) || strings.ContainsAny(strings.Join(stages[i:], ""), ">&") {
 				return nil, plain
 			}
 			for _, next := range stages[i+1:] {
@@ -165,21 +185,6 @@ func testInvocations(command string) (calls []string, plain string) {
 		}
 	}
 	return calls, plain
-}
-
-// testToolOf returns the test categories a simple command runs, ignoring build
-// tools, or "".
-func testToolOf(stage string) string {
-	if strings.Contains(stage, shellNested) {
-		return shellNested
-	}
-	var tools []string
-	for _, category := range strings.Split(classifyTestCommand(stage), "+") {
-		if !buildCommandCategories[category] {
-			tools = append(tools, category)
-		}
-	}
-	return strings.Join(tools, "+")
 }
 
 // passingOutputShown reports whether output printed by passing tests, and the
@@ -283,7 +288,7 @@ func goOutputShown(output string) bool {
 // pytestOptions reads the last --capture, --show-capture and -r as pytest does,
 // argument by argument. An option given on the call overrides every config file
 // and PYTEST_ADDOPTS; one that is missing may still be set there. ok is false
-// when an argument may stand for others.
+// when an argument may stand for others or loads a plugin.
 func pytestOptions(args []string) (capture, show, report string, ok bool) {
 	for i := 0; i < len(args) && args[i] != "--"; i++ {
 		name, value, joined := strings.Cut(args[i], "=")
@@ -299,7 +304,7 @@ func pytestOptions(args []string) (capture, show, report string, ok bool) {
 		}
 		letters := pytestReport.FindStringSubmatch(args[i])
 		switch {
-		case pytestIndirect.MatchString(args[i]):
+		case pytestIndirect.MatchString(args[i]), strings.HasPrefix(args[i], "-p") && !strings.HasPrefix(args[i][2:]+next, "no:"):
 			return "", "", "", false
 		case name == "--capture":
 			capture = value
@@ -317,30 +322,31 @@ func pytestOptions(args []string) (capture, show, report string, ok bool) {
 	return capture, show, report, true
 }
 
-// pytestReported returns the -r letters pytest provably received from a
-// command, or "".
-func pytestReported(command string) (report string) {
+// pytestReported returns the -r letters pytest provably received, or "", and
+// whether the command is one direct pytest call.
+func pytestReported(command string) (report string, direct bool) {
 	calls, _ := testInvocations(command)
-	if args := runnerArgs(formatPytest, calls); len(args) == 1 {
-		_, _, report, _ = pytestOptions(args[0])
+	args := runnerArgs(formatPytest, calls)
+	if len(args) == 1 {
+		_, _, report, direct = pytestOptions(args[0])
 	}
-	return report
+	return report, direct
 }
 
-// pytestOutputShown accepts live output (-s) or a complete -rP/-rA section
-// under an explicit --show-capture=all. Without that option a config file may
-// drop one stream, or both, and leave only part of a block or none.
+// pytestOutputShown accepts live output (-s), or complete sections of what was
+// captured under an explicit --show-capture=all. Without that option a config
+// file may drop one stream, or both, and leave only part of a block or none.
 func pytestOutputShown(args []string, output string) bool {
-	unexplained := 0
-	summary := pytestSummary.FindStringIndex(output)
-	if m := pytestSkipCount.FindStringSubmatch(output[summary[0]:summary[1]]); m != nil {
-		unexplained = atoiOrZero(m[1])
+	capture, show, report, ok := pytestOptions(args)
+	run := pytestSummaries(output, true)[0]
+	counts := countWords(run.closing)
+	unexplained := counts["skipped"]
+	if strings.Contains(report, "s") {
+		for _, m := range pytestSkipSummary.FindAllStringSubmatch(run.records, -1) {
+			unexplained -= atoiOrZero(m[1])
+		}
 	}
-	for _, m := range pytestSkipSummary.FindAllStringSubmatch(output, -1) {
-		unexplained -= atoiOrZero(m[1])
-	}
-	capture, show, _, ok := pytestOptions(args)
-	if !ok || unexplained > 0 {
+	if !ok || unexplained != 0 {
 		return false
 	}
 	// xdist workers drop what is not captured, by option or by config.
@@ -348,12 +354,21 @@ func pytestOutputShown(args []string, output string) bool {
 	if capture == "no" || capture == "tee-sys" && !distributed {
 		return !distributed
 	}
-	_, passes, found := strings.Cut(output[:summary[0]], "= PASSES =")
-	if show != "all" || !found || distributed && !pytestCaptures.MatchString(passes) {
+	// No option of -r shows what an expected failure or a subtest printed.
+	return show == "all" && counts["xfailed"] == 0 && !strings.Contains(run.closing, " subtests passed") &&
+		(counts["passed"] == 0 || strings.Contains(report, "P") && pytestSectionShown(output, "= PASSES =", distributed)) &&
+		(counts["xpassed"] == 0 || strings.Contains(report, "X") && pytestSectionShown(output, "= XPASSES =", distributed))
+}
+
+// pytestSectionShown requires a captured block below every test title from the
+// header on.
+func pytestSectionShown(output, header string, distributed bool) bool {
+	_, section, found := strings.Cut(output, header)
+	if !found || distributed && !pytestCaptures.MatchString(section) {
 		return false
 	}
 	pending := false
-	for _, line := range strings.Split(passes, "\n") {
+	for _, line := range strings.Split(section, "\n") {
 		if pending && !strings.HasPrefix(line, "[gw") {
 			if !pytestCaptured.MatchString(line) {
 				return false

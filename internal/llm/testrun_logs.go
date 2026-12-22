@@ -27,8 +27,10 @@ var (
 	goLogLocation = regexp.MustCompile(`( {4})\S+\.go:\d+: `)
 
 	// pytestSkipRecord opens a skip of the summary, folded or by test.
-	pytestSkipRecord = regexp.MustCompile(`(?m)^(?:SUBSKIPPED.*|SKIPPED) (?:\[\d+\] |\S+::)`)
-	pytestQuiet      = regexp.MustCompile(`(?m)^\d+ (?:passed|failed|skipped|errors?|xfailed|xpassed|deselected)\b.* in [0-9.]+s`)
+	pytestSkipRecord  = regexp.MustCompile(`(?m)^(?:SUBSKIPPED.*|SKIPPED) (?:\[\d+\] |\S+::)`)
+	pytestQuiet       = regexp.MustCompile(`(?m)^\d+ (?:passed|failed|skipped|errors?|xfailed|xpassed|deselected)\b.* in [0-9.]+s`)
+	pytestClosing     = regexp.MustCompile(pytestSummary.String() + "|" + pytestQuiet.String())
+	pytestSummaryHead = regexp.MustCompile(`(?m)^=+ short test summary info =+$`)
 	// pytestRecords has the -r letter that prints each other summary record, by
 	// its first word, and the name of that outcome in the closing line.
 	pytestRecords = map[string][2]string{"PASSED": {"p", "passed"}, "FAILED": {"f", "failed"}, "ERROR": {"E", "error"}, "XFAIL": {"x", "xfailed"}, "XPASS": {"X", "xpassed"}}
@@ -115,35 +117,71 @@ func goLog(events []goEvent) (text string, skipNamesDB bool) {
 	return goLogLocation.ReplaceAllString(text, "$1"), skipNamesDB
 }
 
-// pytestSkipNamesDB reports whether a skip reason in the pytest summary names
-// a database. Reasons are printed raw, so any line after the first skip may
+// pytestRun is the end of one pytest run: the records of its summary, with
+// their header if it was printed, and the closing line that counts them.
+type pytestRun struct{ records, closing string }
+
+// pytestSummaries returns the runs in an output. What tests print comes before
+// the header, and a skip reason may copy a header or a closing line. So a
+// single direct call has one summary, from its first header to the last closing
+// line, and no records without one; otherwise every header may start another run.
+func pytestSummaries(output string, direct bool) (runs []pytestRun) {
+	starts := []int{0}
+	for _, at := range pytestSummaryHead.FindAllStringIndex(output, -1) {
+		starts = append(starts, at[0])
+	}
+	headless := len(starts) == 1
+	if direct && !headless {
+		starts = starts[1:2]
+	}
+	for i, start := range starts {
+		part := output[start:]
+		if i+1 < len(starts) {
+			part = output[start:starts[i+1]]
+		}
+		run := pytestRun{records: part}
+		if closings := pytestClosing.FindAllStringIndex(part, -1); closings != nil {
+			last := closings[len(closings)-1]
+			run = pytestRun{part[:last[0]], part[last[0]:last[1]]}
+		}
+		if direct && headless {
+			run.records = ""
+		}
+		runs = append(runs, run)
+	}
+	return runs
+}
+
+// countWords returns the count of each outcome in a closing line.
+func countWords(closing string) map[string]int {
+	counts := map[string]int{}
+	for _, m := range countWord.FindAllStringSubmatch(closing, -1) {
+		counts[strings.TrimSuffix(m[2], "s")] += atoiOrZero(m[1])
+	}
+	return counts
+}
+
+// pytestSkipNamesDB reports whether a skip reason in a pytest summary names a
+// database. Reasons are printed raw, so any line after the first skip may
 // continue one, however much it looks like another record. pytest prints one
 // record for each counted outcome that -r asks for, in the order of its letters:
 // lines are records only when reported has their letter and there are exactly as
 // many as the closing line counted. One more, and any of them may be forged.
-func pytestSkipNamesDB(output, reported string) bool {
-	closings, start := pytestSummary.FindAllStringIndex(output, -1), 0
-	if closings == nil {
-		closings = pytestQuiet.FindAllStringIndex(output, -1)
-	}
+func pytestSkipNamesDB(output, reported string, direct bool) bool {
 	firstWord := func(line string) string { word, _, _ := strings.Cut(line, " "); return word }
-	for _, at := range append(closings, []int{len(output), len(output)}) {
-		section, closing := output[start:at[0]], output[at[0]:at[1]]
-		start = at[1]
-		first := pytestSkipRecord.FindStringIndex(section)
+	for _, run := range pytestSummaries(output, direct) {
+		first := pytestSkipRecord.FindStringIndex(run.records)
 		if first == nil {
 			continue
 		}
-		surplus := map[string]int{} // lines opening like a record, less the counted ones
-		for _, line := range strings.Split(section, "\n") {
-			surplus[pytestRecords[firstWord(line)][1]]++
+		opened := map[string]int{} // lines opening like a record, by outcome
+		for _, line := range strings.Split(run.records, "\n") {
+			opened[pytestRecords[firstWord(line)][1]]++
 		}
-		for _, m := range countWord.FindAllStringSubmatch(closing, -1) {
-			surplus[strings.TrimSuffix(m[2], "s")] -= atoiOrZero(m[1])
-		}
-		for _, line := range strings.Split(section[first[0]:], "\n") {
+		counts := countWords(run.closing)
+		for _, line := range strings.Split(run.records[first[0]:], "\n") {
 			record, known := pytestRecords[firstWord(line)]
-			real := known && strings.Contains(reported, record[0]) && surplus[record[1]] == 0
+			real := known && strings.Contains(reported, record[0]) && opened[record[1]] == counts[record[1]]
 			if !real && dbNamed.MatchString(line) {
 				return true
 			}

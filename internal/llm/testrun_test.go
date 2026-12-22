@@ -29,6 +29,9 @@ func TestClassifyTestCommand(t *testing.T) {
 		"node --test scripts/app.test.mjs":              "node_test",
 		"npm run test -- --ci":                          "js_test",
 		"make check":                                    "make_check",
+		"make -s -C web -j 4 V=1 test":                  "make_check",
+		"npm --silent --prefix web run -s test":         "js_test",
+		"make -C test install":                          "",
 		`python3 -m "unittest" '-b' tests.test_a`:       "python_unittest",
 		"ls -la && cat go.mod":                          "",
 	} {

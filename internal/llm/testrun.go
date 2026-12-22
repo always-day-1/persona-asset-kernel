@@ -72,6 +72,9 @@ func HeadlineUnitOf(run TestRunSummary) string {
 
 const maxTestRuns = 8
 
+// toolOptions may stand between make or npm and the target or script it runs.
+const toolOptions = `(?:(?:(?:-[CfIFjw]|--(?:directory|file|makefile|prefix|filter|dir|cwd|workspace))\s+\S+|-[CfIFw]\S+|-[^\sCfIFw]\S*|\w+=\S*)\s+)*`
+
 var testCommandCategories = []struct {
 	category string
 	rx       *regexp.Regexp
@@ -84,8 +87,8 @@ var testCommandCategories = []struct {
 	{"pytest", regexp.MustCompile(`\bpytest\b`)},
 	{"python_unittest", regexp.MustCompile(`\bpython3?\s+-m\s+unittest\b`)},
 	{"node_test", regexp.MustCompile(`\bnode\s+(?:\S+\s+)*--test\b`)},
-	{"js_test", regexp.MustCompile(`\b(?:npm|pnpm|yarn)\s+(?:run\s+)?test\b|\b(?:jest|vitest|playwright\s+test)\b`)},
-	{"make_check", regexp.MustCompile(`\bmake\s+(?:ut|test|check|verify|ci)\b`)},
+	{"js_test", regexp.MustCompile(`\b(?:npm|pnpm|yarn)\s+` + toolOptions + `(?:run\s+` + toolOptions + `)?test\b|\b(?:jest|vitest|playwright\s+test)\b`)},
+	{"make_check", regexp.MustCompile(`\bmake\s+` + toolOptions + `(?:ut|test|check|verify|ci)\b`)},
 	{"tsc", regexp.MustCompile(`\btsc\b`)},
 }
 
@@ -107,6 +110,10 @@ func classifyTestCommand(command string) string {
 // directions. Connection variables count with any prefix (TEST_DATABASE_URL).
 const dbTerm = `(?:database|db|postgres(?:ql)?|mysql|mariadb|sqlite3?|mongo(?:db)?|redis|[a-z_]*dsn|(?:[a-z0-9]+_)*(?:database|db|postgres(?:ql)?|pg|mysql|mariadb|sqlite|mongo(?:db)?|redis)_(?:url|uri|host|addr))`
 
+// wordStart opens a word. pytest and unittest print a letter for each finished
+// test, and what the next one prints follows on the same line.
+const wordStart = `(?:\b|^(?:\S+ )?[.fesxu]+)`
+
 var (
 	ansiEscapeRX   = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
 	exitCodeLine   = regexp.MustCompile(`(?m)^(?:Error:\s*)?Exit code:?\s*(-?\d+)`)
@@ -126,14 +133,14 @@ var (
 	// a DB term followed by not-set/unavailable/skip wording, or skip wording
 	// followed by a DB term. Per line, case-insensitive. "no <DB term>" is
 	// decided separately by dbNoTermUnverified.
-	dbUnverifiedLine = regexp.MustCompile(`(?im)\b` + dbTerm + `\b[^\n]{0,80}?\b(?:not (?:set|configured|available|reachable|found)|unavailable|unset|missing|skip(?:ped|ping)?|returning early|early return)\b|\bskip(?:ped|ping)?\b[^\n]{0,80}?\b` + dbTerm + `\b`)
+	dbUnverifiedLine = regexp.MustCompile(`(?im)` + wordStart + dbTerm + `\b[^\n]{0,80}?\b(?:not (?:set|configured|available|reachable|found)|unavailable|unset|missing|skip(?:ped|ping)?|returning early|early return)\b|` + wordStart + `skip(?:ped|ping)?\b[^\n]{0,80}?\b` + dbTerm + `\b`)
 	// dbSkipRecord is one skip record naming a database, for the runners that
 	// print the reason on the record's own line: cargo, unittest, pytest -v,
 	// node, jest and vitest. goLog and pytestSkipNamesDB read the others.
 	dbSkipRecord = regexp.MustCompile(`(?im)(?:\.\.\. ignored,|\.\.\. skipped |\sSKIPPED \(|^\s*[﹣○↓] |# SKIP )[^\n]*(?:\b|\\n)` + dbTerm + `\b`)
 	dbNamed      = regexp.MustCompile(`(?i)\b` + dbTerm + `\b`)
 	// dbNoTerm captures the text after "no <DB term>" on the same line.
-	dbNoTerm = regexp.MustCompile(`(?im)\bno ` + dbTerm + `\b([^\n]{0,48})`)
+	dbNoTerm = regexp.MustCompile(`(?im)` + wordStart + `no ` + dbTerm + `\b([^\n]{0,48})`)
 	// dbNoTermOutcome is a success report such as "no database errors" or
 	// "no db connection failures": an absent outcome, not an absent database.
 	dbNoTermOutcome = regexp.MustCompile(`(?i)^\s+(?:[a-z_-]+\s+)?(?:errors?|failures?|failed|issues?|warnings?|leaks?|problems?|regressions?|panics?|deadlocks?|conflicts?|races?|timeouts?|mismatch(?:es)?|violations?)\b`)
@@ -174,7 +181,8 @@ func summarizeTestCommand(command, output string, isError bool) TestRunSummary {
 	format, reports := parseTestCounts(&run, clean, events)
 	run.OutputHidden = !passingOutputShown(command, run, clean, format, reports)
 	text, goSkip := goLog(events)
-	run.DBUnverified = goSkip || pytestSkipNamesDB(text, pytestReported(command)) || dbUnverifiedLine.MatchString(text) || dbNoTermUnverified(text) || run.Skipped > 0 && dbSkipRecord.MatchString(text)
+	reported, direct := pytestReported(command)
+	run.DBUnverified = goSkip || pytestSkipNamesDB(text, reported, direct) || dbUnverifiedLine.MatchString(text) || dbNoTermUnverified(text) || run.Skipped > 0 && dbSkipRecord.MatchString(text)
 	switch {
 	case run.ExitCode != 0 || run.Failed > 0:
 		run.Status = "failed"

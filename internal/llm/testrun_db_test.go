@@ -105,10 +105,29 @@ func TestPytestSkipReasonRecords(t *testing.T) {
 		skip, closing = "SKIPPED [1] a.py:3: integration unavailable\n", "=== 1 passed, 1 skipped in 0.01s ===\n"
 		passed, db    = "PASSED a.py::test_ok\n", "PASSED health.py::test_connect[postgres]\n"
 	)
+	const head, fake = "=== short test summary info ===\n", "=== 1 passed in 0.01s ===\n"
 	for _, tc := range []struct {
 		command, out string
 		want         bool
 	}{
+		// What a test printed before the summary opens no record of it.
+		{"pytest -s -rsp", "PASSED preflight\n" + head + skip + db + closing, false},
+		{"pytest -s -rs", "SKIPPED [1] x.py:1: slow\nconnected to postgres\n" + head + skip + closing, false},
+		// The letter of a finished test may precede what the next one printed.
+		{"pytest -s", "a.py sDATABASE_URL not set\n.\n" + head + closing, true},
+		{"pytest -s", ".sxXskipping postgres tests\n.\n" + head + closing, true},
+		{"pytest -s", "s..xno database\n.\n" + head + closing, true},
+		{"pytest -s", "a.py sconnected to postgres\n.\n" + head + closing, false},
+		// A reason may copy a closing line, or even a header.
+		{"pytest -s -rs", head + skip + fake + db + closing, true},
+		{"pytest -s -rA", head + passed + skip + fake + db + closing, true},
+		{"pytest -q -s -rs", head + skip + "1 passed in 0.01s\npostgres down\n1 passed, 1 skipped in 0.01s\n", true},
+		{"pytest -s -rs", head + skip + fake + head + "postgres down\n" + closing, true},
+		{"make -s test", head + skip + fake + db + closing, true},
+		// Two runs: each summary ends at its last closing line.
+		{"pytest -s -rs a; pytest -s -rs b", head + skip + closing + "connected to postgres\n" + head + skip + closing, false},
+		{"pytest -s -rs a; pytest -s -rs b", head + skip + closing + head + skip + "postgres down\n" + closing, true},
+		{"pytest -rs a | grep SKIPPED; pytest -rs b", skip + "SKIPPED [1] a.py:5: postgres\n" + head + skip + closing, true},
 		{"pytest -s -rs", skip + "ERROR connecting to postgres\n" + closing, true},
 		{"pytest -s -rs", skip + "FAILED to reach redis\n" + closing, true},
 		{"pytest -s -rs", skip + "ERROR connecting to proxy\n" + closing, false},
@@ -138,7 +157,10 @@ func TestPytestSkipReasonRecords(t *testing.T) {
 		{"make test", db + skip + closing, false},
 		{"pytest -s -rs", "SUBSKIPPED[a b] [1] a.py:3: integration\npostgres\n" + closing, true},
 	} {
-		if got := summarizeTestCommand(tc.command, "=== short test summary info ===\n"+tc.out, false).DBUnverified; got != tc.want {
+		if !strings.Contains(tc.out, head) {
+			tc.out = head + tc.out
+		}
+		if got := summarizeTestCommand(tc.command, tc.out, false).DBUnverified; got != tc.want {
 			t.Errorf("%s: db=%v want %v for %q", tc.command, got, tc.want, tc.out)
 		}
 	}

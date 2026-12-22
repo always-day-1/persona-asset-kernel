@@ -624,7 +624,7 @@
  },
  {
   "runner": "pytest",
-  "kind": "clean_output",
+  "kind": "everyday_clean",
   "command": "PYTEST_ADDOPTS=\"--capture=sys\" pytest -s test_loud.py",
   "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_loud.py rows=3\n.\n\n============================== 1 passed in 0.00s ===============================\n",
   "is_error": false
