@@ -145,7 +145,7 @@ func TestW3BuildTestEvidenceAuthoritativeDB(t *testing.T) {
 		{"trailing_vet_keeps_clean_verbose_authority", []llm.TestRunSummary{skip,
 			{Category: "go_test", Status: "passed", Passed: 9, CountUnit: "tests"},
 			{Category: "go_vet", Status: "passed"}}, false, false, 1},
-		{"no_skip_anywhere", []llm.TestRunSummary{{Category: "go_test", Status: "passed", Passed: 3}}, false, false, 0},
+		{"no_skip_anywhere", []llm.TestRunSummary{{Category: "go_test", Status: "passed", Passed: 3, CountUnit: "tests"}}, false, false, 0},
 	}
 	for _, tc := range cases {
 		ev := buildTestEvidence(tc.runs)

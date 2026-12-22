@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"math"
@@ -153,19 +154,14 @@ func countEvidenceReason(hist map[string]int, reason string) {
 	hist[reason]++
 }
 
-// verifyFindings applies the host verdict to every finding monotonically: it
+// verifyFindingsMode applies the host verdict to every finding monotonically: it
 // revokes a self-reported verified=true that the host could not confirm and
 // downgrades a P0 label on any finding the host did not verify. It never adds
 // text to a finding (an extra string between claims would perturb the gate's
 // cross-object reconstruction join), never upgrades anything and never copies
-// file content. Per-finding verdicts are returned index-aligned instead.
-func verifyFindings(payload map[string]any, check anchorChecker, questions int) evidenceReport {
-	return verifyFindingsMode(payload, check, questions, false)
-}
-
-// verifyFindingsMode is verifyFindings with the research-only clean-claim
-// check, which runs after anchor statuses are known and before coverage is
-// reconciled so a downgraded answer is counted once.
+// file content. Per-finding verdicts are returned index-aligned instead. The
+// research-only clean-claim check runs after anchor statuses are known and
+// before coverage is reconciled so a downgraded answer is counted once.
 func verifyFindingsMode(payload map[string]any, check anchorChecker, questions int, cleanClaims bool) evidenceReport {
 	rep := evidenceReport{refutedReasons: map[string]int{}, blockedReasons: map[string]int{}}
 	findings, _ := payload["findings"].([]any)
@@ -782,12 +778,12 @@ func buildDocEvidence(payload map[string]any, snap *dockernel.WorkspaceSnapshot,
 // testEvidence is the closed test-domain receipt. DBUnverified follows the
 // authoritative run: it is true when that run reported its database-backed
 // path was not exercised, and it stays true for an earlier skipped run unless
-// the authoritative run is a fresh, passing per-test run with zero skips (a
-// package-level or build-only run cannot show a hidden skip). DBSkippedRuns
-// keeps the count of every run that reported a skip.
+// the authoritative run is a fresh, passing per-test run with zero skips. It is
+// dbUnknown when that run could not have shown a skip (no per-test counts, or
+// passing output captured). DBSkippedRuns counts every run reporting a skip.
 type testEvidence struct {
 	Runs            int  `json:"runs"`
-	DBUnverified    bool `json:"db_unverified"`
+	DBUnverified    any  `json:"db_unverified"`
 	DBSkippedRuns   int  `json:"db_unverified_runs"`
 	StaleRuns       int  `json:"stale_runs"`
 	AuthoritativeDB bool `json:"authoritative_db_unverified"`
@@ -803,19 +799,37 @@ func buildTestEvidence(runs []llm.TestRunSummary) testEvidence {
 			ev.StaleRuns++
 		}
 	}
-	if len(runs) == 0 {
-		return ev
-	}
 	auth := selectAuthoritativeTestRun(runs)
 	ev.AuthoritativeDB = auth.DBUnverified
-	clearsHistory := auth.Status == "passed" && !auth.Stale && auth.CountUnit == "tests" && auth.Passed > 0 && auth.Skipped == 0
+	visible := auth.CountUnit == "tests" && !auth.OutputHidden
+	clearsHistory := visible && auth.Status == "passed" && !auth.Stale && auth.Passed > 0 && auth.Skipped == 0
 	ev.DBUnverified = ev.AuthoritativeDB || (ev.DBSkippedRuns > 0 && !clearsHistory)
+	if ev.DBUnverified == false && !visible {
+		ev.DBUnverified = dbUnknown
+	}
 	return ev
 }
 
 // dbUnverifiedGap is the fixed, content-free gap for a run whose tests did
 // not exercise a configured database.
-const dbUnverifiedGap = "测试输出显示数据库路径未实际执行（未配置数据库、跳过或提前返回），相关数据库行为与并发未验证，通过计数不代表真实数据库验证。"
+const dbUnverifiedGap = "测试输出或 Worker 自报显示数据库路径未实际执行（未配置数据库、跳过或提前返回），相关数据库行为与并发未验证，通过计数不代表真实数据库验证。"
+
+// dbUnknown is the db_unverified value of a run that could not show a skip.
+const dbUnknown, dbUnknownGap = "unknown", "测试命令未能证明通过用例的输出全部可见，无法判断数据库路径是否被跳过，数据库验证状态未知；请直接运行（不经 make、npm test 或脚本）一个能显示通过用例输出和跳过原因的命令（如 go test -v、cargo test --tests -- --show-output、pytest -rA --show-capture=all），不要过滤、重定向或静默输出。"
+
+// selfReportedDBSkip reports whether the raw worker draft declares that database
+// paths were not exercised. Only that declaration counts: a claim that they were
+// is never evidence.
+func selfReportedDBSkip(raw map[string]any) bool {
+	for key, claim := range raw {
+		nested, _ := claim.(map[string]any)
+		if name := hostKeyName(key); name == "verification" && selfReportedDBSkip(nested) ||
+			name == "dbunverified" && strings.EqualFold(strings.TrimSpace(fmt.Sprint(claim)), "true") {
+			return true
+		}
+	}
+	return false
+}
 
 // evidenceInputs carries the host facts one run can verify against.
 type evidenceInputs struct {
@@ -828,6 +842,8 @@ type evidenceInputs struct {
 	registered map[string]bool
 	testRuns   []llm.TestRunSummary
 	hasTests   bool
+	// dbSkipClaimed: the worker itself reported db_unverified=true.
+	dbSkipClaimed bool
 }
 
 // applyEvidenceVerify runs the single host verification primitive for the
@@ -881,17 +897,22 @@ func applyEvidenceVerify(payload, meta map[string]any, in evidenceInputs) {
 	if in.mode == "doc" {
 		receipt["doc"] = buildDocEvidence(payload, in.docSnap, in.docPreview, in.docUpdates, in.registered)
 	}
-	if in.mode == "code" && in.hasTests {
+	if in.mode == "code" && (in.hasTests || in.dbSkipClaimed) {
 		tests := buildTestEvidence(in.testRuns)
+		if in.dbSkipClaimed {
+			tests.DBUnverified = true
+		}
 		receipt["tests"] = tests
 		meta["db_unverified"] = tests.DBUnverified
-		if tests.DBUnverified {
+		if tests.DBUnverified == true {
 			downgradeOfflineTestRun(meta)
 			appendPayloadGap(payload, dbUnverifiedGap)
 			// A worker self-report cannot claim the database was exercised.
 			if _, claimed := payload["db_unverified"]; claimed {
 				payload["db_unverified"] = true
 			}
+		} else if ready, set := meta["verification_ready"]; set && ready == nil {
+			appendPayloadGap(payload, dbUnknownGap)
 		}
 	}
 	meta["evidence_verify"] = receipt
@@ -915,13 +936,6 @@ func downgradeOfflineTestRun(meta map[string]any) {
 		}
 		run.VerificationScope = testScopeOfflineDBUnverified
 		meta["test_run_summary"] = run
-	case *llm.TestRunSummary:
-		if run != nil {
-			if run.Status == "passed" {
-				run.Status = testStatusPassedOfflineOnly
-			}
-			run.VerificationScope = testScopeOfflineDBUnverified
-		}
 	case map[string]any:
 		if run["status"] == "passed" {
 			run["status"] = testStatusPassedOfflineOnly

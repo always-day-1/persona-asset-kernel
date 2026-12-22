@@ -10,6 +10,14 @@ import (
 	"github.com/always-day-1/persona-asset-kernel/internal/config"
 )
 
+// summarizeTestRun reads an output on its own, leaving the visibility verdict,
+// which needs the command, out of the comparison.
+func summarizeTestRun(category, output string, isError bool) TestRunSummary {
+	run := summarizeTestCommand("", output, isError)
+	run.Category, run.OutputHidden = category, false
+	return run
+}
+
 func TestClassifyTestCommand(t *testing.T) {
 	for command, want := range map[string]string{
 		"cd pkg && go test -race ./... 2>&1 | tail -20": "go_test",
@@ -21,6 +29,10 @@ func TestClassifyTestCommand(t *testing.T) {
 		"node --test scripts/app.test.mjs":              "node_test",
 		"npm run test -- --ci":                          "js_test",
 		"make check":                                    "make_check",
+		"make -s -C web -j 4 V=1 test":                  "make_check",
+		"npm --silent --prefix web run -s test":         "js_test",
+		"make -C test install":                          "",
+		`python3 -m "unittest" '-b' tests.test_a`:       "python_unittest",
 		"ls -la && cat go.mod":                          "",
 	} {
 		if got := classifyTestCommand(command); got != want {
@@ -86,7 +98,7 @@ func TestParseAgentStreamRecordsContentFreeTestRuns(t *testing.T) {
 	if len(stream.TestRuns) != 2 {
 		t.Fatalf("expected 2 test runs, got %+v", stream.TestRuns)
 	}
-	want := TestRunSummary{Category: "cargo_test", Status: "failed", ExitCode: 101, Passed: 3, Failed: 1, CountUnit: "tests"}
+	want := TestRunSummary{Category: "cargo_test", Status: "failed", ExitCode: 101, Passed: 3, Failed: 1, CountUnit: "tests", OutputHidden: true}
 	if stream.TestRuns[1] != want || stream.TestRuns[0].Category != "go_test" || stream.TestRuns[0].Status != "passed" {
 		t.Fatalf("unexpected test runs %+v", stream.TestRuns)
 	}

@@ -13,7 +13,7 @@ func TestCodeClosureReadyRequiresGreenCountedPostEditReceipt(t *testing.T) {
 		{Category: "go_test", Status: "passed", Passed: 14, CountUnit: "tests"},
 		{Category: "go_vet", Status: "passed"},
 	}
-	if !codeClosureReady(changed, green, false, false) {
+	if evaluateCodeClosure(changed, green, false, false).VerificationReady != true {
 		t.Fatal("passing counted post-edit receipt with changes must be closure ready")
 	}
 	cases := []struct {
@@ -32,7 +32,7 @@ func TestCodeClosureReadyRequiresGreenCountedPostEditReceipt(t *testing.T) {
 		{"zero tests passed", changed, []llm.TestRunSummary{{Category: "go_test", Status: "passed", CountUnit: "packages"}}, false, false},
 	}
 	for _, tc := range cases {
-		if codeClosureReady(tc.harvest, tc.runs, tc.synth, tc.tout) {
+		if evaluateCodeClosure(tc.harvest, tc.runs, tc.synth, tc.tout).VerificationReady != false {
 			t.Fatalf("%s: must not be closure ready", tc.name)
 		}
 	}

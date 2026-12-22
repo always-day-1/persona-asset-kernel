@@ -83,7 +83,7 @@ func TestCodeClosureOKToPartialWhenTestMissing(t *testing.T) {
 	if len(codes) != 1 || codes[0] != closureBlockerMissing {
 		t.Fatalf("expected only %s, got %v", closureBlockerMissing, codes)
 	}
-	if ev.VerificationReady {
+	if ev.VerificationReady != false {
 		t.Fatal("verification_ready must be false with no runs")
 	}
 	if payload["next_action"] != codeClosureNextAction {
@@ -183,7 +183,7 @@ func TestCodeClosureNoChangesDoesNotOverrideOK(t *testing.T) {
 	if len(ev.Blockers) != 0 {
 		t.Fatalf("no blockers without changes, got %+v", ev.Blockers)
 	}
-	if ev.VerificationReady {
+	if ev.VerificationReady != false {
 		t.Fatal("verification_ready stays false without a change set")
 	}
 }

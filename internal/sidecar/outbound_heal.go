@@ -92,18 +92,13 @@ func unsafeMetadataViolations(payload map[string]any) []redaction.Violation {
 	return out
 }
 
-// inspectOutbound is the worker's complete outbound verdict: the unchanged
+// inspectOutboundView is the worker's complete outbound verdict: the unchanged
 // frozen gate on the full draft plus the forwarded L1 unsafe-metadata
 // predicate. It never relaxes the gate; it only adds violations the outer
-// layer would reject.
-func inspectOutbound(g *redaction.Gate, payload map[string]any) redaction.Verdict {
-	return inspectOutboundView(g, payload, nil)
-}
-
-// inspectOutboundView is inspectOutbound with the unsafe-metadata scan run on
-// the outbound view: view receives a deep copy and prunes the sections the
-// worker deletes before the payload leaves (unrequested receipts), exactly as
-// the L1 backstop would see it. The frozen gate always inspects the full draft.
+// layer would reject. The unsafe-metadata scan runs on the outbound view:
+// view receives a deep copy and prunes the sections the worker deletes before
+// the payload leaves (unrequested receipts), exactly as the L1 backstop would
+// see it. The frozen gate always inspects the full draft.
 func inspectOutboundView(g *redaction.Gate, payload map[string]any, view func(map[string]any)) redaction.Verdict {
 	verdict := g.InspectJSON(payload)
 	extra := unsafeMetadataViolations(outboundView(payload, view))
