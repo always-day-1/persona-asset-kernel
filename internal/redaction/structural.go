@@ -28,33 +28,27 @@ const (
 	maxCodepointArrayElements = 65536
 	maxEncodedBlobChars       = 256 * 1024
 	maxDecodedBlobBytes       = 64 * 1024
-	// maxStructuralBlobs bounds the number of decoded blobs inspected per
-	// string leaf so a pathological payload cannot fan out unbounded.
+	// maxStructuralBlobs is the number of leading decoded blobs always
+	// inspected per string leaf; see canonLeadingBlobsPerText.
 	maxStructuralBlobs = 8
 )
 
-// deobfuscateZeroWidth removes the standard zero-width / invisible format
-// characters an attacker inserts inside tokens to break regexes and
-// n-gram windows. It never alters ordinary CJK or ASCII text.
-func deobfuscateZeroWidth(s string) string {
-	if s == "" {
-		return s
+// isInvisibleRune reports whether r renders as nothing: every Unicode format
+// character (zero-width spaces and joiners, soft hyphen, bidi controls, BOM,
+// tags), variation selectors and the blank fillers. An attacker inserts them
+// inside tokens to break regexes and n-gram windows.
+func isInvisibleRune(r rune) bool {
+	if r < 0xAD {
+		return false
 	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		switch r {
-		case 0x200B, // ZERO WIDTH SPACE
-			0x200C, // ZERO WIDTH NON-JOINER
-			0x200D, // ZERO WIDTH JOINER
-			0x2060, // WORD JOINER
-			0xFEFF, // ZERO WIDTH NO-BREAK SPACE / BOM
-			0x180E: // MONGOLIAN VOWEL SEPARATOR
-			continue
-		}
-		b.WriteRune(r)
+	switch {
+	case r == 0x034F, r == 0x115F, r == 0x1160, r == 0x3164, r == 0xFFA0,
+		r >= 0x180B && r <= 0x180F, r >= 0xFE00 && r <= 0xFE0F, r >= 0xE0100 && r <= 0xE01EF:
+		return true
+	case r >= 0x3400 && r <= 0x9FFF: // CJK fast path
+		return false
 	}
-	return b.String()
+	return unicode.Is(unicode.Cf, r)
 }
 
 // normalizeKeyName lowercases a JSON/map key and removes separators so
@@ -65,6 +59,9 @@ func normalizeKeyName(k string) string {
 	for _, r := range k {
 		switch r {
 		case '_', '-', ' ', '.', '/':
+			continue
+		}
+		if isInvisibleRune(r) {
 			continue
 		}
 		b.WriteRune(unicode.ToLower(r))
@@ -453,6 +450,9 @@ var retinaAssetEmailRX = regexp.MustCompile(`(?i)^[A-Za-z0-9._%+-]+@[0-9]+x\.(?:
 
 // emailMatchCount counts email-like matches excluding retina asset names.
 func emailMatchCount(s string) int {
+	if !strings.Contains(s, "@") {
+		return 0
+	}
 	n := 0
 	for _, loc := range emailRX.FindAllStringIndex(s, -1) {
 		match := s[loc[0]:loc[1]]
@@ -473,6 +473,9 @@ var credentialAssignRX = regexp.MustCompile(
 // credentialAssignCount counts assignment-style credential matches while
 // skipping explicit mask and environment-variable values.
 func credentialAssignCount(s string) int {
+	if !strings.ContainsAny(s, ":=") {
+		return 0
+	}
 	n := 0
 	for _, m := range credentialAssignRX.FindAllStringSubmatch(s, -1) {
 		if len(m) >= 2 && placeholderSecretValue(m[1]) {
@@ -546,23 +549,29 @@ func InspectStructuralJSONWithRelPaths(raw []byte, set *RelPathSet) Verdict {
 	collectFields(decoded, "", &coll)
 	for _, grp := range coll.siblingRecons {
 		scanStructuralText(grp.path, grp.compact, directMapKey(grp.path), false, rel, add)
-		for _, dec := range canonicalDecodeBlobs(grp.compact, cb) {
+		for _, dec := range canonicalRedecodeBlobs(grp.compact, cb) {
 			scanStructuralText(grp.path, dec, "", false, rel, add)
 		}
 	}
 	for _, arr := range coll.arrays {
 		scanStructuralText(arr.path, arr.compact, directMapKey(arr.path), false, rel, add)
-		for _, dec := range canonicalDecodeBlobs(arr.compact, cb) {
+		for _, dec := range canonicalRedecodeBlobs(arr.compact, cb) {
 			scanStructuralText(arr.path, dec, "", false, rel, add)
 		}
 	}
 	for _, rec := range coll.recons {
 		scanStructuralText(rec.path, rec.compact, directMapKey(rec.path), false, rel, add)
-		for _, dec := range canonicalDecodeBlobs(rec.compact, cb) {
+		for _, dec := range canonicalRedecodeBlobs(rec.compact, cb) {
 			scanStructuralText(rec.path, dec, "", false, rel, add)
 		}
 	}
-	if cb.exceeded {
+	// Sliding windows over every fragment boundary, as in the Gate.
+	for _, chain := range coll.chains {
+		scanChain(chain, chainRules{}, cb,
+			func(h chainHit) { add(chain.path, h.id, h.category, h.hint) },
+			func(decoded string) { scanStructuralValue(chain.path, decoded, "", false, rel, add) })
+	}
+	if cb.exceeded || coll.exceeded {
 		add("$", "CANONICALIZATION_BUDGET_EXCEEDED", "format",
 			"An encoded candidate exceeded the bounded canonicalization budget; remove the oversized or highly fragmented blob.")
 	}
@@ -595,9 +604,9 @@ func walkStructural(node any, path, key string, cb *canonBudget, netCtx bool, re
 		for _, k := range keys {
 			childPath := joinStructuralPath(path, k)
 			checkStructuralKeyDigits(k, childPath, add)
-			scanStructuralText(childPath, canonicalLexical(k), k, false, rel, add)
-			for _, decoded := range canonicalDecodeBlobs(canonicalLexical(k), cb) {
-				scanStructuralText(childPath, decoded, k, false, rel, add)
+			scanStructuralValue(childPath, canonicalLexical(k), k, false, rel, add)
+			for _, decoded := range canonicalDecodeBlobs(foldCompatWidth(canonicalLexical(k)), cb) {
+				scanStructuralValue(childPath, decoded, k, false, rel, add)
 			}
 			childNet := isNetworkContextKey(k) || (mapHasNetworkKey && !isAggregateMetricKey(k))
 			walkStructural(v[k], childPath, k, cb, childNet, rel, add)
@@ -608,7 +617,7 @@ func walkStructural(node any, path, key string, cb *canonBudget, netCtx bool, re
 			if p == "" {
 				p = "$"
 			}
-			scanStructuralText(p, text, key, netCtx, rel, add)
+			scanStructuralValue(p, text, key, netCtx, rel, add)
 		}
 		for i, item := range v {
 			childPath := path + "[" + strconv.Itoa(i) + "]"
@@ -629,9 +638,9 @@ func walkStructural(node any, path, key string, cb *canonBudget, netCtx bool, re
 					"Remove the packed IPv4 address in this network field; refer to the service by logical role only.")
 			}
 		}
-		scanStructuralText(pathOrDollar(path), clean, key, netCtx, rel, add)
-		for _, decoded := range canonicalDecodeBlobs(clean, cb) {
-			scanStructuralText(pathOrDollar(path), decoded, "", false, rel, add)
+		scanStructuralValue(pathOrDollar(path), clean, key, netCtx, rel, add)
+		for _, decoded := range canonicalDecodeBlobs(foldCompatWidth(clean), cb) {
+			scanStructuralValue(pathOrDollar(path), decoded, "", false, rel, add)
 		}
 	case json.Number:
 		if sensitiveCredentialKey(key) {
@@ -692,6 +701,10 @@ func checkStructuralNumber(key, raw, fp string, netCtx bool, add func(string, st
 	if n == 0 {
 		return
 	}
+	if isPhoneKey(key) && phoneCount(raw, key) > 0 {
+		add(fp, "PHONE_NUMBER_DENIED", "pii_or_identity",
+			"Remove the personal phone number in this structured field; refer to the contact by role only.")
+	}
 	switch {
 	case isIDSemanticKey(key) && n >= StructuralIDMinDigits:
 		add(fp, "STRUCTURED_IDENTIFIER_DENIED", "business_identifier",
@@ -720,6 +733,25 @@ func digitRuns(s string) []string {
 	}
 	flush()
 	return runs
+}
+
+// scanStructuralValue scans one complete value: the pattern families plus the
+// label-based credential and PII rules, on the text and on its folded form.
+func scanStructuralValue(fp, s, key string, netCtx bool, rel *relPathIndex, add func(string, string, string, string, ...int)) {
+	scanStructuralText(fp, s, key, netCtx, rel, add)
+	if n := credentialProseCount(s); n > 0 {
+		add(fp, "CREDENTIAL_PROSE_DENIED", "credential", credentialProseHint, n)
+	}
+	if hasDigitRun(s, piiMinDigitRun) {
+		for _, rule := range piiRules {
+			if n := rule.count(s, key); n > 0 {
+				add(fp, rule.id, "pii_or_identity", rule.hint, n)
+			}
+		}
+	}
+	if folded := foldCompatWidth(s); folded != s {
+		scanStructuralValue(fp, folded, key, netCtx, rel, add)
+	}
 }
 
 // scanStructuralText runs the index-free pattern families on one text value.
@@ -766,8 +798,9 @@ func scanStructuralText(fp, s, key string, netCtx bool, rel *relPathIndex, add f
 	if n := internalHostMatchCount(s); n > 0 {
 		add(fp, "INTERNAL_DOMAIN_DENIED", "network_identifier", "Remove internal, controlled or document hostnames in this field.", n)
 	}
+	folded := foldForLiterals(s)
 	for _, cp := range credentialPatterns {
-		if cp.rx.MatchString(s) {
+		if containsAnyLiteral(folded, cp.literals) && cp.rx.MatchString(s) {
 			add(fp, cp.id, "credential", "Remove all credentials, tokens, API keys or private keys in this field.")
 		}
 	}
