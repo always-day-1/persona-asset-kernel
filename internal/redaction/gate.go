@@ -1498,14 +1498,9 @@ func (x *textIndexer) indexShortLineRuns(lines []indexedLine, ngrams, anchors *h
 		x.codeHasher.scan(x.runChunks, width, 32, ngrams, anchors)
 		first = -1
 	}
+	win := runWindow{runs: runs, need: width - 1}
 	for i := 0; i+1 < len(runs); i++ {
-		punct, ignorable, after, end := runs[i].line.codePunct, runs[i].line.ignorable, 0, i+1
-		for end < len(runs) && after < width-1 {
-			punct = punct || runs[end].line.codePunct
-			ignorable = ignorable && runs[end].line.ignorable
-			after += runs[end].tokens
-			end++
-		}
+		end, punct, ignorable := win.at(i)
 		if codeOnly && (!punct || ignorable) {
 			flush()
 			continue
@@ -1537,6 +1532,48 @@ type runLine struct {
 	line   *indexedLine
 	index  int
 	tokens int
+}
+
+// runWindow yields, for each start line i, the shortest following stretch
+// runs[i+1:end] holding at least need tokens (or reaching the last line), and
+// whether runs[i:end] has code punctuation and is wholly ignorable. The end
+// never moves back as i grows, so lines without tokens, such as closing braces,
+// are visited twice in total instead of once per start line.
+type runWindow struct {
+	runs       []runLine
+	need       int
+	start, end int // runs[start:end] is counted below
+	tokens     int // tokens in runs[start+1:end]
+	punct      int // lines with code punctuation
+	kept       int // lines that are not ignorable
+}
+
+func (w *runWindow) count(l *indexedLine, by int) {
+	if l.codePunct {
+		w.punct += by
+	}
+	if !l.ignorable {
+		w.kept += by
+	}
+}
+
+// at must be called with i = 0, 1, 2, ... below len(runs)-1, and need > 0.
+func (w *runWindow) at(i int) (end int, punct, ignorable bool) {
+	if w.end == 0 {
+		w.count(w.runs[0].line, 1)
+		w.end = 1
+	}
+	for w.start < i {
+		w.count(w.runs[w.start].line, -1)
+		w.start++
+		w.tokens -= w.runs[w.start].tokens
+	}
+	for w.end < len(w.runs) && w.tokens < w.need {
+		w.count(w.runs[w.end].line, 1)
+		w.tokens += w.runs[w.end].tokens
+		w.end++
+	}
+	return w.end, w.punct > 0, w.kept == 0
 }
 
 // countTokens counts the tokens of a normalized line, stopping at limit.

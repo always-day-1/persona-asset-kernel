@@ -722,11 +722,11 @@ func (c *Config) NormalizeAndValidate() error {
 		c.InnerLLM.Pools = map[string]LLMPoolConfig{}
 	}
 	for i, h := range c.InnerLLM.AllowedEndpointHosts {
-		trimmed := strings.ToLower(strings.TrimSpace(h))
-		if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n/\\:@") {
-			return fmt.Errorf("inner_llm.allowed_endpoint_hosts[%d] must be a bare host or .suffix", i)
+		allowed, err := parseAllowedHost(h)
+		if err != nil {
+			return fmt.Errorf("inner_llm.allowed_endpoint_hosts[%d]: %w", i, err)
 		}
-		c.InnerLLM.AllowedEndpointHosts[i] = trimmed
+		c.InnerLLM.AllowedEndpointHosts[i] = allowed.String()
 	}
 	for name, pool := range c.InnerLLM.Pools {
 		if pool.TimeoutSeconds <= 0 {

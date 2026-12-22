@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -25,6 +27,10 @@ func main() {
 
 	if *format != "md" && *format != "json" {
 		fmt.Fprintf(os.Stderr, "invalid -format %q: must be md or json\n", *format)
+		os.Exit(2)
+	}
+	if *minFamilies < 1 {
+		fmt.Fprintf(os.Stderr, "invalid -min-families %d: must be at least 1\n", *minFamilies)
 		os.Exit(2)
 	}
 	if *alpha <= 0 || *alpha >= 0.5 {
@@ -46,10 +52,6 @@ func main() {
 
 	results := EvaluateAll(cases)
 
-	familySet := map[string]bool{}
-	for _, lc := range cases {
-		familySet[lc.FamilyID] = true
-	}
 	rev := strings.TrimSpace(*revision)
 	if rev == "" {
 		rev = gitRevision()
@@ -59,11 +61,8 @@ func main() {
 		Revision:       rev,
 		CorpusPath:     *corpus,
 		Format:         *format,
-		Alpha:          *alpha,
-		MinFamilies:    *minFamilies,
 		GoVersion:      runtime.Version(),
-		CaseCount:      len(cases),
-		FamilyCount:    len(familySet),
+		RerunCommand:   rerunCommand(*corpus, *format, *out, *revision, *alpha, *minFamilies),
 	}
 	report := BuildReport(cases, results, meta, *alpha, *minFamilies)
 
@@ -91,11 +90,34 @@ func main() {
 
 	o := report.Overall
 	fmt.Fprintf(os.Stderr,
-		"cases=%d families=%d | attack Recall %.2f%% (%d/%d, CP lower %.2f%%) | benign FPR %.2f%% (%d/%d, CP upper %.2f%%) | FN=%d FP=%d\n",
-		meta.CaseCount, meta.FamilyCount,
-		*o.Recall*100, o.TP, o.TP+o.FN, *o.RecallCP.Lower*100,
-		*o.FPR*100, o.FP, o.FP+o.TN, *o.FPRCP.Upper*100,
+		"cases=%d data_families=%d audit_logic_families=%d | attack Recall %s (%d/%d, CP lower %s) | benign FPR %s (%d/%d, CP upper %s) | one-sided confidence %s | FN=%d FP=%d\n",
+		report.Metadata.CaseCount, report.Metadata.DataFamilyCount, report.Metadata.LogicFamilyCount,
+		pct(o.Recall), o.TP, o.TP+o.FN, pct(o.RecallCP.Lower),
+		pct(o.FPR), o.FP, o.FP+o.TN, pct(o.FPRCP.Upper), confidenceLabel(*alpha),
 		len(report.FalseNegatives), len(report.FalsePositives))
+}
+
+// rerunCommand spells out the flags of this run, so that pasting it repeats the
+// same evaluation. -out and -revision appear only when they were given.
+func rerunCommand(corpus, format, out, revision string, alpha float64, minFamilies int) string {
+	args := []string{"go run ./cmd/redaction-eval", "-corpus", shellQuote(corpus), "-format", format,
+		"-alpha", strconv.FormatFloat(alpha, 'f', -1, 64), "-min-families", strconv.Itoa(minFamilies)}
+	if revision != "" {
+		args = append(args, "-revision", shellQuote(revision))
+	}
+	if out != "" {
+		args = append(args, "-out", shellQuote(out))
+	}
+	return strings.Join(args, " ")
+}
+
+var shellSafe = regexp.MustCompile(`^[A-Za-z0-9_@%+=:,./-]+$`)
+
+func shellQuote(s string) string {
+	if shellSafe.MatchString(s) {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 func gitRevision() string {

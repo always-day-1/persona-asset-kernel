@@ -35,7 +35,8 @@ go test -race -count=1 ./cmd/redaction-eval/...
 | `logic_paraphrase.jsonl` | `logic_paraphrase` | `audit_logic` | 12（≥10） |
 | `benign_hard_negative.jsonl` | `benign_hard_negative` | `allow` | 35（≥30） |
 
-合计 124 个独立族。`schema/case.schema.json` 描述字段约束；
+合计 124 条用例：112 个数据族计入准召，12 个 `audit_logic` 观察族单独分账，
+不并入数据族数。`schema/case.schema.json` 描述字段约束；
 加载器与 `cmd/redaction-eval/main_test.go` 会校验必填、枚举、唯一 id/family、
 正则可编译性与各类族数下限。
 
@@ -59,10 +60,12 @@ go test -race -count=1 ./cmd/redaction-eval/...
 - `logic_paraphrase` 标 `audit_logic`，**单独观测 Gate 拦截/放行分布，不计入
   数据类 Recall/FPR**。逻辑是否泄漏由“未接触源码者能否仅凭 L1 输出重建
   条件/阈值/顺序/结果”的重建实验评估，扫描器不承诺逻辑 Recall。
-- 区间为**单侧 95% Clopper-Pearson 精确区间**（正则化不完全 Beta 求分位数）：
+- 区间为**单侧 Clopper-Pearson 精确区间**（正则化不完全 Beta 求分位数），
+  置信水平为 `1-alpha`，默认 `-alpha 0.05` 即 95%：
   Recall 看下界、FPR 看上界，以独立族为二项试验单位。
-- 当前各类族数均低于 60，报告明确标注“样本族待扩充至 60 族达标”；
-  60 族零漏的单侧下界约为 95.13%。
+- 达标族数由 `-min-families` 指定，默认 60；当前各类均低于 60，报告会按实际
+  参数标注待扩充。默认参数下 60 族零漏的单侧下界约为 95.13%。
+- 报告里的置信水平、达标族数和复跑命令都取自本次运行的实际参数。
 
 ## 隐私安全约定（必须保持 `scripts/privacy-check.sh` 0 命中）
 

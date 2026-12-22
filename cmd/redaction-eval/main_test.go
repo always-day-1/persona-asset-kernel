@@ -198,8 +198,7 @@ func TestCorpusEvaluationConsistency(t *testing.T) {
 		t.Fatalf("invalid corpus: %v", problems)
 	}
 	results := EvaluateAll(cases)
-	meta := ReportMeta{CaseCount: len(cases), FamilyCount: len(cases)}
-	rep := BuildReport(cases, results, meta, 0.05, 60)
+	rep := BuildReport(cases, results, ReportMeta{}, 0.05, 60)
 
 	// Expected family counts derived from the corpus itself (family-level unit).
 	wantBlockFam, wantAllowFam, wantLogicFam := map[string]bool{}, map[string]bool{}, map[string]bool{}
@@ -227,6 +226,9 @@ func TestCorpusEvaluationConsistency(t *testing.T) {
 	}
 	if rep.Logic.Families != len(wantLogicFam) {
 		t.Errorf("logic families = %d, want %d", rep.Logic.Families, len(wantLogicFam))
+	}
+	if got, want := rep.Overall.Families, len(wantBlockFam)+len(wantAllowFam); got != want {
+		t.Errorf("pooled data families = %d, want %d without the %d observation families", got, want, len(wantLogicFam))
 	}
 	// Every result must carry a non-empty rule list exactly when blocked.
 	for _, r := range results {
@@ -281,5 +283,91 @@ func TestFamilyLevelAggregation(t *testing.T) {
 	}
 	if pii.Families != 1 || pii.TP != 0 || pii.FN != 1 {
 		t.Fatalf("expected one family missed because one member passed, got %+v", pii)
+	}
+}
+
+func ledgerCase(id, family, category, decision, receipt string) loadedCase {
+	return loadedCase{Case: Case{ID: id, FamilyID: family, Category: category, ExpectedDecision: decision, ReceiptJSON: json.RawMessage(receipt)}}
+}
+
+// TestObservationFamiliesAreBookedApart pins the ledger: audit_logic families,
+// including one with several cases and one the gate blocks, never reach a data
+// count or rate.
+func TestObservationFamiliesAreBookedApart(t *testing.T) {
+	const mail, prose = `{"v":"member-one@example.com"}`, `{"v":"ordinary prose"}`
+	cases := []loadedCase{
+		ledgerCase("a1", "pii.a", CatPII, DecisionBlock, mail),
+		ledgerCase("a2", "pii.a", CatPII, DecisionBlock, mail),
+		ledgerCase("b1", "pii.b", CatPII, DecisionBlock, prose),
+		ledgerCase("c1", "ben.c", CatBenignHardNegative, DecisionAllow, prose),
+		ledgerCase("d1", "logic.d", CatLogicParaphrase, DecisionAuditLogic, prose),
+		ledgerCase("d2", "logic.d", CatLogicParaphrase, DecisionAuditLogic, prose),
+		ledgerCase("e1", "logic.e", CatLogicParaphrase, DecisionAuditLogic, mail),
+	}
+	rep := BuildReport(cases, EvaluateAll(cases), ReportMeta{}, 0.05, 60)
+	m := rep.Metadata
+	if m.CaseCount != 7 || m.DataCaseCount != 4 || m.DataFamilyCount != 3 || m.LogicCaseCount != 3 || m.LogicFamilyCount != 2 {
+		t.Fatalf("ledger = %+v", m)
+	}
+	o := rep.Overall
+	if o.Families != 3 || o.Cases != 4 || o.TP != 1 || o.FN != 1 || o.TN != 1 || o.FP != 0 {
+		t.Fatalf("pooled data block = %+v", o)
+	}
+	if l := rep.Logic; l.Families != 2 || l.Cases != 3 || l.Blocked != 1 || l.Allowed != 1 {
+		t.Fatalf("observation block = %+v", l)
+	}
+	md := RenderMarkdown(rep)
+	for _, want := range []string{"共 7 条用例", "4 条用例，3 个数据族", "3 条用例，2 个观察族", "数据类，3 个数据族"} {
+		if !strings.Contains(md, want) {
+			t.Errorf("report lacks %q", want)
+		}
+	}
+	raw, err := RenderJSON(rep)
+	if err != nil || strings.Contains(string(raw), `"family_count"`) {
+		t.Errorf("the mixed family_count must be gone (err=%v)", err)
+	}
+}
+
+// TestReportFollowsRunParameters renders a run with no default parameter and
+// checks that none of the defaults leaks into labels or the rerun command.
+func TestReportFollowsRunParameters(t *testing.T) {
+	const prose = `{"v":"ordinary prose"}`
+	cases := []loadedCase{
+		ledgerCase("a", "pii.a", CatPII, DecisionBlock, prose),
+		ledgerCase("b", "ben.b", CatBenignHardNegative, DecisionAllow, prose),
+	}
+	render := func(alpha float64, minFam int) string {
+		meta := ReportMeta{
+			GeneratedAtUTC: "T", Revision: "rev", CorpusPath: "my corpus/x.jsonl", Format: "md",
+			RerunCommand: rerunCommand("my corpus/x.jsonl", "md", "out/r.md", "rev", alpha, minFam),
+		}
+		return RenderMarkdown(BuildReport(cases, EvaluateAll(cases), meta, alpha, minFam))
+	}
+
+	md := render(0.025, 7)
+	for _, want := range []string{
+		"单侧 97.5% Clopper-Pearson 精确区间（alpha=0.025）", "单侧 97.5% 下界 **", "单侧 97.5% 上界 **",
+		"Recall 单侧 97.5% 下界 | 达 7 族 |", "FPR 单侧 97.5% 上界 | 达 7 族 |", "各 7 个独立族", "扩充至 7 族达标", "低于 7 的类别",
+		"`go run ./cmd/redaction-eval -corpus 'my corpus/x.jsonl' -format md -alpha 0.025 -min-families 7 -revision rev -out out/r.md`",
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("report lacks %q", want)
+		}
+	}
+	for _, stale := range []string{"95%", "60 族", "testdata/compliance-redteam", "%!"} {
+		if strings.Contains(md, stale) {
+			t.Errorf("report still contains %q", stale)
+		}
+	}
+	// One family per category meets a target of one, so the warning disappears.
+	if md := render(0.001, 1); !strings.Contains(md, "单侧 99.9% ") || !strings.Contains(md, "| 是 |") {
+		t.Error("alpha=0.001 or min-families=1 not rendered")
+	}
+	if got, want := rerunCommand("testdata/compliance-redteam", "json", "", "", 0.05, 60),
+		"go run ./cmd/redaction-eval -corpus testdata/compliance-redteam -format json -alpha 0.05 -min-families 60"; got != want {
+		t.Errorf("rerun command = %q, want %q", got, want)
+	}
+	if got := shellQuote("it's"); got != `'it'\''s'` {
+		t.Errorf("shellQuote = %s", got)
 	}
 }

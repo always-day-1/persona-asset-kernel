@@ -24,7 +24,7 @@ type CaseResult struct {
 	Error            string   `json:"error,omitempty"`
 }
 
-// CpInterval carries one-sided 95% exact Clopper-Pearson bounds.
+// CpInterval carries one-sided exact Clopper-Pearson bounds at 1-alpha.
 type CpInterval struct {
 	Confidence float64  `json:"confidence"`
 	Alpha      float64  `json:"alpha"`
@@ -33,7 +33,7 @@ type CpInterval struct {
 }
 
 // Metrics is the confusion-matrix and rate block for one category or the
-// pooled data set. TP/FN are attack-family detections; FP/TN are benign
+// pooled data set. The pooled block counts data families only. TP/FN are attack-family detections; FP/TN are benign
 // family decisions. Audit-logic families are reported separately.
 type Metrics struct {
 	Scope    string `json:"scope"`
@@ -52,19 +52,23 @@ type Metrics struct {
 	Precision *float64 `json:"precision"`
 	FPR       *float64 `json:"fpr"`
 
-	// RecallCP and FPRCP are one-sided 95% exact Clopper-Pearson intervals.
-	RecallCP CpInterval `json:"recall_cp_one_sided_95"`
-	FPRCP    CpInterval `json:"fpr_cp_one_sided_95"`
+	// RecallCP and FPRCP are one-sided exact Clopper-Pearson intervals; each
+	// carries its own confidence level.
+	RecallCP CpInterval `json:"recall_cp_one_sided"`
+	FPRCP    CpInterval `json:"fpr_cp_one_sided"`
 
-	FamiliesAtLeast60 bool   `json:"families_at_least_60"`
-	FloorFamilies     int    `json:"required_floor,omitempty"`
-	Note              string `json:"note,omitempty"`
+	// MeetsMinFamilies compares Families with metadata.min_families_for_target.
+	MeetsMinFamilies bool   `json:"meets_min_families"`
+	FloorFamilies    int    `json:"required_floor,omitempty"`
+	Note             string `json:"note,omitempty"`
 }
 
 // LogicObservation is the separate audit_logic scorecard. The gate is not
-// promised to detect paraphrase, so this is observational only.
+// promised to detect paraphrase, so this is observational only. A family counts
+// as blocked when every member case is.
 type LogicObservation struct {
 	Category     string   `json:"category"`
+	Cases        int      `json:"total_cases"`
 	Families     int      `json:"families"`
 	Blocked      int      `json:"blocked_by_gate"`
 	Allowed      int      `json:"allowed_by_gate"`
@@ -104,8 +108,15 @@ type ReportMeta struct {
 	Alpha          float64 `json:"alpha"`
 	MinFamilies    int     `json:"min_families_for_target"`
 	GoVersion      string  `json:"go_version"`
-	CaseCount      int     `json:"case_count"`
-	FamilyCount    int     `json:"family_count"`
+	RerunCommand   string  `json:"rerun_command"`
+
+	// Filled by BuildReport. Data and observation counts never overlap; the
+	// two case counts add up to CaseCount.
+	CaseCount        int `json:"case_count"`
+	DataCaseCount    int `json:"data_case_count"`
+	DataFamilyCount  int `json:"data_family_count"`
+	LogicCaseCount   int `json:"audit_logic_case_count"`
+	LogicFamilyCount int `json:"audit_logic_family_count"`
 }
 
 // EvaluateAll runs every case. A fresh Gate is built per case so that
@@ -200,7 +211,7 @@ func BuildReport(cases []loadedCase, results []CaseResult, meta ReportMeta, alph
 		}
 	}
 
-	report := &Report{Metadata: meta, Results: results}
+	report := &Report{Results: results}
 
 	// Per-category family confusion counts.
 	catAgg := map[string]*confusion{}
@@ -210,11 +221,15 @@ func BuildReport(cases []loadedCase, results []CaseResult, meta ReportMeta, alph
 	var overall confusion
 
 	var fnRows, fpRows, auditBlocked []Mismatch
+	logicCases := 0
 
 	for _, fid := range famOrder {
 		f := fams[fid]
 		agg := catAgg[f.category]
 		agg.families++
+		if f.expected == DecisionAuditLogic {
+			continue // booked in the logic observation only
+		}
 		overall.families++
 
 		switch f.expected {
@@ -237,8 +252,6 @@ func BuildReport(cases []loadedCase, results []CaseResult, meta ReportMeta, alph
 				agg.fp++
 				overall.fp++
 			}
-		case DecisionAuditLogic:
-			// handled in logic observation
 		}
 	}
 
@@ -264,6 +277,7 @@ func BuildReport(cases []loadedCase, results []CaseResult, meta ReportMeta, alph
 				overall.caseTN++
 			}
 		case DecisionAuditLogic:
+			logicCases++
 			if r.Blocked {
 				auditBlocked = append(auditBlocked, toMismatch(r))
 			}
@@ -275,6 +289,9 @@ func BuildReport(cases []loadedCase, results []CaseResult, meta ReportMeta, alph
 		agg := catAgg[cat]
 		m := metricsFromConfusion(cat, cat, agg, alpha, minFamilies)
 		m.Cases = agg.caseTotal()
+		if cat == CatLogicParaphrase {
+			m.Cases = logicCases
+		}
 		if floor, ok := minFamilyFloor(cat); ok {
 			m.FloorFamilies = floor
 		}
@@ -290,23 +307,28 @@ func BuildReport(cases []loadedCase, results []CaseResult, meta ReportMeta, alph
 	report.Overall = metricsFromConfusion("overall_data", "", &overall, alpha, minFamilies)
 	report.Overall.Cases = overall.caseTotal()
 
-	// Logic observation.
-	logic := LogicObservation{Category: CatLogicParaphrase}
-	for _, cat := range []string{CatLogicParaphrase} {
-		for _, r := range results {
-			if r.Category != cat {
-				continue
-			}
-			logic.Families++
-			if r.Blocked {
-				logic.Blocked++
-			} else {
-				logic.Allowed++
-			}
+	// Logic observation, by family like every other figure.
+	logic := LogicObservation{Category: CatLogicParaphrase, Cases: logicCases}
+	for _, fid := range famOrder {
+		f := fams[fid]
+		if f.expected != DecisionAuditLogic {
+			continue
+		}
+		logic.Families++
+		if f.blocked == f.cases {
+			logic.Blocked++
+		} else {
+			logic.Allowed++
 		}
 	}
 	logic.BlockedRatio = rate(logic.Blocked, logic.Families)
 	report.Logic = logic
+
+	meta.Alpha, meta.MinFamilies = alpha, minFamilies
+	meta.CaseCount = len(cases)
+	meta.DataCaseCount, meta.DataFamilyCount = report.Overall.Cases, report.Overall.Families
+	meta.LogicCaseCount, meta.LogicFamilyCount = logic.Cases, logic.Families
+	report.Metadata = meta
 
 	sortMismatches(fnRows)
 	sortMismatches(fpRows)
@@ -354,7 +376,7 @@ func metricsFromConfusion(scope, category string, c *confusion, alpha float64, m
 		m.FPRCP = CpInterval{Confidence: 1 - alpha, Alpha: alpha, Lower: &lo, Upper: &hi}
 	}
 
-	m.FamiliesAtLeast60 = c.families >= minFamilies
+	m.MeetsMinFamilies = c.families >= minFamilies
 	return m
 }
 

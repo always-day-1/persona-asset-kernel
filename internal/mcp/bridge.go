@@ -229,18 +229,13 @@ func PreflightL1ArgsField(args json.RawMessage, policy *PreflightPolicy) string 
 		}
 	}
 	field := firstViolatingStringField(trimmed, func(s string) bool {
-		return requestPath.MatchString(s) || matchesEnterpriseHost(s) || bridgeRawToken.MatchString(s) || bypassInstructionHit(s) || policy.matches(s)
+		return rawTextDenied(s) || policy.matches(s) || bypassInstructionHit(s)
 	})
 	return field
 }
 
-func bridgeRawIdentifierDenied(id json.RawMessage, field string) *rpcResponse {
-	if strings.TrimSpace(field) == "" {
-		field = "arguments"
-	}
-	return recoveryProblem(errRawIdentifier.Error(), field, "RAW_IDENTIFIER_DENIED").
-		withAction(actionRewriteField).
-		withHint(rawIdentifierHint).
+func bridgeInboundDenied(id, args json.RawMessage, field string, policy *PreflightPolicy) *rpcResponse {
+	return inboundDenial(args, field, func(s string) bool { return rawTextDenied(s) || policy.matches(s) }).
 		response(context.Background(), id, "l2_worker_run")
 }
 
@@ -1353,7 +1348,7 @@ func (b *bridgeRunner) handleClientLine(ctx context.Context, line []byte) error 
 				map[string]any{"reason": ReasonTierMethodForbidden, "tier": "L1"}))
 		}
 		if field := PreflightL1ArgsField(call.Arguments, b.opts.Policy); field != "" {
-			return b.writeJSON(bridgeRawIdentifierDenied(replyID, field))
+			return b.writeJSON(bridgeInboundDenied(replyID, call.Arguments, field, b.opts.Policy))
 		}
 		b.mu.Lock()
 		refs := b.registeredRefs
