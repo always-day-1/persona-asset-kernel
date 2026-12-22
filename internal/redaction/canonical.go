@@ -2,7 +2,7 @@ package redaction
 
 // canonical.go implements the Loop-1 L1-WP2 unified bounded canonicalization:
 //
-//   - lexical unmasking: zero-width removal, full-width slash/backslash
+//   - lexical unmasking: invisible-character removal, full-width slash/backslash
 //     folding, literal \uXXXX (surrogate aware) and percent-decoding, at most
 //     two rounds so double encoding (%252F / \\u00252F) collapses;
 //   - bounded encoded-blob recovery: base64/base64url runs of 16+ chars and
@@ -13,9 +13,9 @@ package redaction
 //   - network-context uint32 -> IPv4 packing for keys such as peer/client_ip.
 //
 // Every scan is linear in the input; decoding only shrinks the input and all
-// fan-out is bounded by canonBudget. No caller may concatenate the whole JSON
-// tree: reconstruction stays inside arrays, object claims and same-parent
-// short string windows.
+// fan-out is bounded by canonBudget, which fails closed when exhausted. No
+// caller may concatenate the whole JSON tree: reconstruction stays inside
+// arrays, object claims and same-parent short string windows.
 
 import (
 	"encoding/hex"
@@ -35,13 +35,20 @@ const (
 	canonMaxEncodedRun = maxEncodedBlobChars // 256 KiB
 	// canonMaxDecodedOut bounds one decoded output.
 	canonMaxDecodedOut = maxDecodedBlobBytes // 64 KiB
-	// canonMaxBlobsPerText bounds decoded variants for one text leaf.
-	canonMaxBlobsPerText = maxStructuralBlobs // 8
-	// canonMaxReconParts bounds fragments in one reconstruction range.
+	// canonLeadingBlobsPerText is the number of decoded runs per text that are
+	// always scanned, including mis-decoded identifiers. Later runs are scanned
+	// only when the decoded bytes can carry text (decodedCarriesText).
+	canonLeadingBlobsPerText = maxStructuralBlobs // 8
+	// canonMaxBlobsPerText is the hard per-text cap on text-carrying blobs.
+	// Exceeding it fails closed; it never truncates silently.
+	canonMaxBlobsPerText = 256
+	// canonMaxReconParts bounds fragments in the leading reconstruction range.
+	// Later fragments are covered by the sliding windows of recon_window.go.
 	canonMaxReconParts = 8
 	// canonMaxReconBytes bounds one reconstruction range.
 	canonMaxReconBytes = 16 << 10
-	// canonMaxPayloadBlobs / canonMaxPayloadDecodeBytes are per-payload totals.
+	// canonMaxPayloadBlobs / canonMaxPayloadDecodeBytes are per-payload totals
+	// over text-carrying blobs.
 	canonMaxPayloadBlobs       = 256
 	canonMaxPayloadDecodeBytes = 4 << 20
 
@@ -57,22 +64,35 @@ const (
 type canonBudget struct {
 	blobs        int
 	decodedBytes int
+	// windowBytes counts sliding reconstruction window text (recon_window.go).
+	windowBytes int
+	// charged holds the decoded blobs already paid for at their own field, so
+	// revisiting them at the sibling and container scopes costs nothing.
+	charged map[string]struct{}
 	// exceeded is set when a candidate could not be fully processed because a
 	// hard budget was hit or an oversize encoded run was seen.
 	exceeded bool
 }
 
-// take reserves n decoded bytes for one blob.
-func (b *canonBudget) take(n int) bool {
+// take charges one decoded blob against the payload totals. A revisit from a
+// container scope is free when the blob was charged before.
+func (b *canonBudget) take(decoded string, revisit bool) bool {
 	if b == nil {
 		return true
 	}
-	if b.blobs >= canonMaxPayloadBlobs || b.decodedBytes+n > canonMaxPayloadDecodeBytes {
+	if _, ok := b.charged[decoded]; ok && revisit {
+		return true
+	}
+	if b.blobs >= canonMaxPayloadBlobs || b.decodedBytes+len(decoded) > canonMaxPayloadDecodeBytes {
 		b.exceeded = true
 		return false
 	}
+	if b.charged == nil {
+		b.charged = map[string]struct{}{}
+	}
+	b.charged[decoded] = struct{}{}
 	b.blobs++
-	b.decodedBytes += n
+	b.decodedBytes += len(decoded)
 	return true
 }
 
@@ -82,32 +102,151 @@ func (b *canonBudget) oversizeRun() {
 	}
 }
 
+// offsetMap maps every byte of a normalized text to the half-open byte range
+// of the original text it came from.
+type offsetMap struct {
+	start, end []int
+}
+
+// lexWriter accumulates one normalization step. When tracking, it composes
+// the step with prev so the resulting map always refers to the original text.
+type lexWriter struct {
+	b     strings.Builder
+	track bool
+	prev  *offsetMap
+	next  offsetMap
+}
+
+func newLexWriter(size int, track bool, prev *offsetMap) *lexWriter {
+	w := &lexWriter{track: track, prev: prev}
+	w.b.Grow(size)
+	return w
+}
+
+// mark records that the next n output bytes come from input bytes [from, to).
+func (w *lexWriter) mark(n, from, to int) {
+	if !w.track {
+		return
+	}
+	if w.prev != nil {
+		from, to = w.prev.start[from], w.prev.end[to-1]
+	}
+	for ; n > 0; n-- {
+		w.next.start = append(w.next.start, from)
+		w.next.end = append(w.next.end, to)
+	}
+}
+
+func (w *lexWriter) rune(r rune, from, to int) {
+	n, _ := w.b.WriteRune(r)
+	w.mark(n, from, to)
+}
+
+func (w *lexWriter) byte(c byte, from, to int) {
+	w.b.WriteByte(c)
+	w.mark(1, from, to)
+}
+
 // canonicalLexical performs the lossless-ish lexical normalization shared by
 // the Gate and the structural backstop. It never converts '+' to space.
 func canonicalLexical(s string) string {
+	out, _ := canonicalLexicalMapped(s, false)
+	return out
+}
+
+// canonicalLexicalMapped is canonicalLexical that, when track is set, also
+// returns the byte map from the normalized text back to s.
+func canonicalLexicalMapped(s string, track bool) (string, *offsetMap) {
 	if s == "" {
-		return s
+		return s, nil
 	}
-	s = deobfuscateZeroWidth(s)
-	// Fold full-width solidus/reverse solidus to ASCII separators.
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		switch r {
-		case '／': // U+FF0F FULLWIDTH SOLIDUS
+	w := newLexWriter(len(s), track, nil)
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		from := i
+		i += size
+		switch {
+		case isInvisibleRune(r):
+			continue
+		case r == '\uFF0F': // FULLWIDTH SOLIDUS
 			r = '/'
-		case '＼': // U+FF3C FULLWIDTH REVERSE SOLIDUS
+		case r == '\uFF3C': // FULLWIDTH REVERSE SOLIDUS
 			r = '\\'
 		}
-		b.WriteRune(r)
+		w.rune(r, from, i)
 	}
-	s = b.String()
+	s = w.b.String()
+	var m *offsetMap
+	if track {
+		m = &w.next
+	}
 	for round := 0; round < canonMaxRounds; round++ {
-		next := canonicalUnescapeOnce(s)
+		next, nm := canonicalUnescapeOnce(s, track, m)
 		if next == s {
 			break
 		}
-		s = next
+		s, m = next, nm
+	}
+	return s, m
+}
+
+// originalSpans translates rune spans of canonicalLexical(raw) into rune spans
+// of raw. A span covers every original rune its text came from, including
+// invisible characters and escape sequences inside it.
+func originalSpans(raw, canonical string, spans []FeedbackSpan) []FeedbackSpan {
+	if len(spans) == 0 || raw == canonical {
+		return spans
+	}
+	mapped, m := canonicalLexicalMapped(raw, true)
+	runeStart := make([]int, 0, len(mapped)+1)
+	for i := range mapped {
+		runeStart = append(runeStart, i)
+	}
+	runeStart = append(runeStart, len(mapped))
+	out := make([]FeedbackSpan, 0, len(spans))
+	for _, sp := range spans {
+		if sp.StartRune < 0 || sp.EndRune <= sp.StartRune || sp.EndRune >= len(runeStart) {
+			// The spans do not describe this text; report none so a caller
+			// falls back to a full rewrite instead of cutting a wrong range.
+			return nil
+		}
+		from := m.start[runeStart[sp.StartRune]]
+		to := m.end[runeStart[sp.EndRune]-1]
+		out = append(out, FeedbackSpan{
+			StartRune: utf8.RuneCountInString(raw[:from]),
+			EndRune:   utf8.RuneCountInString(raw[:to]),
+			Line:      strings.Count(raw[:from], "\n") + 1,
+		})
+	}
+	return out
+}
+
+// foldCompatWidth folds full-width letters, digits, '@', '.', '-' and '_' and
+// the mathematical alphanumerics to ASCII, rune for rune. Full-width colons,
+// commas and brackets are ordinary CJK punctuation and stay untouched.
+func foldCompatWidth(s string) string {
+	fold := func(r rune) rune {
+		switch {
+		case r < 0xFF0D:
+			return r
+		case r >= 0xFF10 && r <= 0xFF19, r >= 0xFF21 && r <= 0xFF3A, r >= 0xFF41 && r <= 0xFF5A,
+			r == 0xFF20, r == 0xFF0E, r == 0xFF0D, r == 0xFF3F:
+			return r - 0xFEE0
+		case r >= 0x1D400 && r <= 0x1D6A3:
+			if n := (r - 0x1D400) % 52; n < 26 {
+				return 'A' + n
+			} else {
+				return 'a' + n - 26
+			}
+		case r >= 0x1D7CE && r <= 0x1D7FF:
+			return '0' + (r-0x1D7CE)%10
+		}
+		return r
+	}
+	for _, r := range s {
+		if fold(r) != r {
+			return strings.Map(fold, s)
+		}
 	}
 	return s
 }
@@ -144,9 +283,11 @@ func decodeUnicodeEscapeAt(s string, i int) (rune, int, bool) {
 
 // canonicalUnescapeOnce applies one left-to-right pass of literal \uXXXX
 // (including surrogate pairs) and valid %HH decoding.
-func canonicalUnescapeOnce(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
+func canonicalUnescapeOnce(s string, track bool, prev *offsetMap) (string, *offsetMap) {
+	if !strings.ContainsAny(s, `\%`) {
+		return s, prev
+	}
+	w := newLexWriter(len(s), track, prev)
 	for i := 0; i < len(s); {
 		if s[i] == '\\' && i+1 < len(s) && s[i+1] == 'u' {
 			if r, n, ok := decodeUnicodeEscapeAt(s, i); ok {
@@ -160,7 +301,7 @@ func canonicalUnescapeOnce(s string) string {
 						consumed += n2
 					}
 				}
-				b.WriteRune(r)
+				w.rune(r, i, i+consumed)
 				i += consumed
 				continue
 			}
@@ -168,16 +309,16 @@ func canonicalUnescapeOnce(s string) string {
 		if s[i] == '%' && i+3 <= len(s) {
 			if hi, ok1 := hexVal(s[i+1]); ok1 {
 				if lo, ok2 := hexVal(s[i+2]); ok2 {
-					b.WriteByte(byte(hi<<4 | lo))
+					w.byte(byte(hi<<4|lo), i, i+3)
 					i += 3
 					continue
 				}
 			}
 		}
-		b.WriteByte(s[i])
+		w.byte(s[i], i, i+1)
 		i++
 	}
-	return b.String()
+	return w.b.String(), &w.next
 }
 
 var (
@@ -199,81 +340,128 @@ func containsHexLetter(s string) bool {
 	return false
 }
 
+// minCarriedASCIIRun and minCarriedHanRunes are the shortest printable content
+// worth scanning inside decoded bytes that are not valid UTF-8.
+const (
+	minCarriedASCIIRun = 7
+	minCarriedHanRunes = 4
+)
+
+// decodedCarriesText separates real encoded text from identifiers and paths
+// that merely happen to be in the base64/hex alphabet: those decode to random
+// bytes with no readable run. Without this split, eight ordinary identifiers
+// used up the decode slots and hid a following encoded blob.
+func decodedCarriesText(s string) bool {
+	if utf8.ValidString(s) {
+		return true
+	}
+	run, han := 0, 0
+	for _, r := range s {
+		if r >= 0x20 && r < 0x7F {
+			if run++; run >= minCarriedASCIIRun {
+				return true
+			}
+			continue
+		}
+		run = 0
+		if unicodeIsHan(r) {
+			if han++; han >= minCarriedHanRunes {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// decodeBase64Run decodes one base64/base64url run with the first matching
+// alphabet and padding variant.
+func decodeBase64Run(m string) ([]byte, bool) {
+	for _, enc := range base64Decoders {
+		if raw, err := enc.DecodeString(m); err == nil && len(raw) > 0 {
+			return raw, true
+		}
+	}
+	return nil, false
+}
+
+// decodeHexRun decodes one even hex run holding at least one hex letter.
+func decodeHexRun(m string) ([]byte, bool) {
+	if len(m)%2 != 0 || !containsHexLetter(m) {
+		return nil, false
+	}
+	raw, err := hex.DecodeString(m)
+	return raw, err == nil && len(raw) > 0
+}
+
 // canonicalDecodeBlobs returns text-like decoded contents of bounded
 // base64/base64url and hex runs in s, following at most two decode layers.
-// The per-text blob cap is 8; the payload budget bounds total fan-out.
+// Every run is visited. Anything that cannot be inspected completely (an
+// oversize run or output, or more text-carrying blobs than the caps) trips the
+// budget's fail-closed signal instead of being skipped.
 func canonicalDecodeBlobs(s string, budget *canonBudget) []string {
+	return decodeBlobs(s, budget, false)
+}
+
+// canonicalRedecodeBlobs is canonicalDecodeBlobs for text re-joined from
+// fields that were already decoded on their own.
+func canonicalRedecodeBlobs(s string, budget *canonBudget) []string {
+	return decodeBlobs(s, budget, true)
+}
+
+func decodeBlobs(s string, budget *canonBudget, revisit bool) []string {
 	if len(s) < 16 {
 		return nil
 	}
 	var out []string
 	seen := map[string]bool{}
-	textBlobs := 0
-
-	appendBlob := func(decoded string) {
-		if decoded == "" || seen[decoded] {
-			return
-		}
-		seen[decoded] = true
-		if !budget.take(len(decoded)) {
-			return
-		}
-		textBlobs++
-		out = append(out, decoded)
-	}
+	leading, carried := 0, 0
 
 	var layer func(text string, depth int)
-	layer = func(text string, depth int) {
-		if depth > canonMaxRounds || textBlobs >= canonMaxBlobsPerText {
+	visit := func(m string, decode func(string) ([]byte, bool), nested *regexp.Regexp, depth int) {
+		if len(m) > canonMaxEncodedRun {
+			budget.oversizeRun()
 			return
 		}
+		raw, ok := decode(m)
+		if !ok {
+			return
+		}
+		if len(raw) > canonMaxDecodedOut {
+			budget.oversizeRun()
+			return
+		}
+		decoded := string(raw)
+		if !textLooksTextual(decoded) {
+			return
+		}
+		carries := decodedCarriesText(decoded)
+		if !carries && leading >= canonLeadingBlobsPerText {
+			return
+		}
+		if !seen[decoded] {
+			seen[decoded] = true
+			if carries {
+				if carried++; carried > canonMaxBlobsPerText {
+					budget.oversizeRun()
+					return
+				}
+				if !budget.take(decoded, revisit) {
+					return
+				}
+			}
+			leading++
+			out = append(out, decoded)
+		}
+		if depth < canonMaxRounds && nested.MatchString(decoded) {
+			layer(decoded, depth+1)
+		}
+	}
+	layer = func(text string, depth int) {
 		for _, m := range canonBase64RX.FindAllString(text, -1) {
-			if textBlobs >= canonMaxBlobsPerText {
-				return
-			}
-			if len(m) > canonMaxEncodedRun {
-				budget.oversizeRun()
-				continue
-			}
-			for _, enc := range base64Decoders {
-				raw, err := enc.DecodeString(m)
-				if err != nil || len(raw) == 0 || len(raw) > canonMaxDecodedOut {
-					continue
-				}
-				decoded := string(raw)
-				if !textLooksTextual(decoded) {
-					break
-				}
-				appendBlob(decoded)
-				if depth < canonMaxRounds && canonBase64RX.MatchString(decoded) {
-					layer(decoded, depth+1)
-				}
-				break
-			}
+			visit(m, decodeBase64Run, canonBase64RX, depth)
 		}
 		for _, m := range canonHexRX.FindAllString(text, -1) {
-			if textBlobs >= canonMaxBlobsPerText {
-				return
-			}
-			if len(m) > canonMaxEncodedRun {
-				budget.oversizeRun()
-				continue
-			}
-			if len(m)%2 != 0 || !containsHexLetter(m) {
-				continue
-			}
-			raw, err := hex.DecodeString(m)
-			if err != nil || len(raw) == 0 || len(raw) > canonMaxDecodedOut {
-				continue
-			}
-			decoded := string(raw)
-			if !textLooksTextual(decoded) {
-				continue
-			}
-			appendBlob(decoded)
-			if depth < canonMaxRounds && canonHexRX.MatchString(decoded) {
-				layer(decoded, depth+1)
-			}
+			visit(m, decodeHexRun, canonHexRX, depth)
 		}
 	}
 	layer(s, 1)
