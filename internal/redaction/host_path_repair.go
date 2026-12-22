@@ -62,7 +62,10 @@ func (x *relPathIndex) holdsDirectory(dir string) bool {
 		isKnownPathRootSegment(firstPathSegment(dir)) || isSensitivePathName(strings.ToLower(dir)) {
 		return false
 	}
-	for rel := range x.exact {
+	if strings.Count(dir, "/") < maxDirRunSegments {
+		return x.dirs[dir]
+	}
+	for rel := range x.exact { // deeper than the runs the index keeps
 		if strings.HasPrefix(rel, dir+"/") || strings.Contains(rel, "/"+dir+"/") {
 			return true
 		}

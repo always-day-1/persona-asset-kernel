@@ -896,12 +896,16 @@ func cloneRelPathIndex(x relPathIndex) relPathIndex {
 	out := relPathIndex{
 		byPrefix: make(map[string][]string, len(x.byPrefix)),
 		exact:    make(map[string]bool, len(x.exact)),
+		dirs:     make(map[string]bool, len(x.dirs)),
 	}
 	for k, v := range x.byPrefix {
 		out.byPrefix[k] = slices.Clone(v)
 	}
 	for k, v := range x.exact {
 		out.exact[k] = v
+	}
+	for k, v := range x.dirs {
+		out.dirs[k] = v
 	}
 	return out
 }

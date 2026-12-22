@@ -626,7 +626,15 @@ func (h *textChunkHasher) scan(chunks []string, width, minJoined int, set *hashS
 type relPathIndex struct {
 	byPrefix map[string][]string
 	exact    map[string]bool
+	// dirs holds every run of up to maxDirRunSegments whole directory names
+	// inside a registered path ("modules/mail" of "app/modules/mail/smtp.go").
+	// With a run it also holds every shorter run inside it.
+	dirs map[string]bool
 }
+
+// maxDirRunSegments bounds the runs kept per directory, so one absurdly deep
+// path cannot make the index grow with the square of its depth.
+const maxDirRunSegments = 16
 
 func normalizeKnownRelPath(p string) string {
 	p = strings.TrimSpace(p)
@@ -652,17 +660,18 @@ func (x *relPathIndex) add(rel string) {
 	if x.exact == nil {
 		x.exact = map[string]bool{}
 		x.byPrefix = map[string][]string{}
+		x.dirs = map[string]bool{}
 	}
-	// Register the file path and every multi-segment directory prefix (must still hold '/').
+	x.addDirRuns(norm)
+	// Register the file path and every multi-segment directory prefix (must
+	// still hold '/'). A registered path has all of its prefixes registered.
 	cur := norm
-	for {
-		if !x.exact[cur] {
-			x.exact[cur] = true
-			slash := strings.IndexByte(cur, '/')
-			if slash > 0 {
-				key := cur[:slash+1]
-				x.byPrefix[key] = append(x.byPrefix[key], cur)
-			}
+	for !x.exact[cur] {
+		x.exact[cur] = true
+		slash := strings.IndexByte(cur, '/')
+		if slash > 0 {
+			key := cur[:slash+1]
+			x.byPrefix[key] = append(x.byPrefix[key], cur)
 		}
 		last := strings.LastIndexByte(cur, '/')
 		if last <= 0 {
@@ -673,6 +682,32 @@ func (x *relPathIndex) add(rel string) {
 			break
 		}
 		cur = parent
+	}
+}
+
+// addDirRuns registers the directory runs of one normalized path. Files of a
+// known directory cost one lookup: its runs, and those of its parents, are
+// already present.
+func (x *relPathIndex) addDirRuns(norm string) {
+	for end := strings.LastIndexByte(norm, '/'); end > 0; end = strings.LastIndexByte(norm[:end], '/') {
+		dir := norm[:end]
+		if x.dirs[dir] {
+			return
+		}
+		run, segments := len(dir), 0
+		for run > 0 && segments < maxDirRunSegments {
+			run = strings.LastIndexByte(dir[:run], '/')
+			segments++
+		}
+		run++ // start of the longest run ending here
+		for run < len(dir) && !x.dirs[dir[run:]] {
+			next := strings.IndexByte(dir[run:], '/')
+			if next < 0 {
+				break // a single name is never looked up
+			}
+			x.dirs[dir[run:]] = true
+			run += next + 1
+		}
 	}
 }
 
