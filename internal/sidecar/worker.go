@@ -3747,21 +3747,6 @@ func crossFieldShapeIntact(orig, cand any, prefix string, allowed map[string]str
 	return true
 }
 
-// fallbackDraftRepair is fallbackTargetedRepair without the audit trail.
-func (w *Worker) fallbackDraftRepair(
-	ctx context.Context,
-	req mcp.SidecarWorkerRequest,
-	gate *redaction.Gate,
-	draft map[string]any,
-	verdict redaction.Verdict,
-	rewrites int,
-	maxTokens int,
-	preserve func(map[string]any),
-) (repaired map[string]any, attempted bool, ok bool) {
-	res := w.fallbackTargetedRepair(ctx, req, gate, draft, verdict, rewrites, 0, maxTokens, preserve)
-	return res.payload, res.attempted, res.ok
-}
-
 type fallbackRepairResult struct {
 	payload   map[string]any
 	attempted bool
@@ -4767,7 +4752,7 @@ func (e *defaultSessionExecutor) runCodeAgentInCopy(ctx context.Context, req mcp
 			"(2) Minimal, complete edits: apply clean minimal fixes strictly inside allowed_paths covering EVERY requested edge condition, error/fallback branch, and caller entry point, with zero out-of-scope churn. "+
 			"(3) Persistent regression tests and authoritative final test run: add deterministic regression tests matching the repository's existing test layout (when the repo uses dedicated test files, add tests there alongside any inline tests; NEVER substitute ad-hoc inline scripts for real repository or suite tests). "+
 			"Run static checks, builds (such as go vet, tsc, cargo check), and any broad or repository-wide suites FIRST (if unrelated sibling packages fail due to sandbox environment limits such as a missing database or service, note them transparently in gaps). %s"+
-			"ALWAYS run the targeted verbose test suite covering all modified packages or modules LAST (for example `go test -v -race ./<modified-pkg>/...`, `cargo test -p <crate> -- --show-output`, `pytest -rA <tests>`, `node --test <target-tests>`, `jest --verbose --silent=false <tests>`, `vitest run --reporter=verbose --silent=false <tests>`), as ONE runner per command, WITHOUT piping output through `tail`, `head`, `grep`, or `wc -l`, redirecting it, or silencing passing tests (`-q`, `-b`, `--show-capture`, `--silent`): a skipped database path must stay visible or readiness is reported as unknown, so the final test command emits exact countable pass/fail/skip receipts with exit code 0. Do NOT edit files after that final green run. "+
+			"ALWAYS run the targeted verbose test suite covering all modified packages or modules LAST (for example `go test -v -race ./<modified-pkg>/...`, `cargo test -p <crate> --tests -- --show-output`, `pytest -rA --show-capture=all <tests>`, `node --test <target-tests>`, `jest --verbose --silent=false <tests>`, `vitest run --reporter=verbose --silent=false <tests>`), as ONE runner per command, started directly (not through make, npm test or a script), WITHOUT piping output through `tail`, `head`, `grep`, or `wc -l`, redirecting it, or silencing passing tests (`-q`, `-b`, any other `--show-capture`, `--silent`): a skipped database path must stay visible or readiness is reported as unknown, so the final test command emits exact countable pass/fail/skip receipts with exit code 0. Do NOT edit files after that final green run. "+
 			"(4) Clean closeout before budget wall: delete any scratch probe files you created (such as zz_scratch* or .tmp_* files) and never leave compiled binaries in the working copy. "+
 			"As soon as tests pass with exit code 0, 0 failures, and 0 skips—OR upon approaching turn %d%s or receiving any <budget-notice> final-turn warning—STOP calling tools immediately and emit your final JSON response. "+
 			"STRICT FINAL JSON CONTRACT: Your final response MUST begin with '{' and end with '}' as ONLY one valid JSON object (ZERO markdown fences, ZERO prose before or after JSON) with fields: "+

@@ -109,7 +109,11 @@ func v0315WriteFiles(t *testing.T, copyPath string, files map[string]string) {
 	contents := map[string]string{"app.mjs": "export const a = 2;\n"}
 	maps.Copy(contents, files)
 	for name, content := range contents {
-		if err := os.WriteFile(filepath.Join(copyPath, "scripts", name), []byte(content), 0o644); err != nil {
+		path := filepath.Join(copyPath, "scripts", name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -199,10 +203,24 @@ func TestV0315RealCommandReachesMCPReceipt(t *testing.T) {
 		return map[string]string{"test_a.py": "import unittest\n\nclass T(unittest.TestCase):\n    def test_a(self):\n        pass\n\n" + decorator + "    def test_store(self):\n        " + body + "\n"}
 	}
 	pytestEarly := map[string]string{"test_b.py": "def test_b():\n    print('skipping: DATABASE_URL not set')\n"}
+	// Each test names the database on one stream and prints rows on the other.
+	pytestStreams := func(stdout, stderr string) map[string]string {
+		return map[string]string{"test_b.py": "import sys\n\ndef test_b():\n    print('" + stdout + "')\n    print('" + stderr + "', file=sys.stderr)\n"}
+	}
+	const noURL = "skipping: DATABASE_URL not set"
+	onStdout, onStderr, onNeither := pytestStreams(noURL, "rows=3"), pytestStreams("rows=3", noURL), pytestStreams("rows=3", "rows=4")
+	stderrByConfig := map[string]string{"pytest.ini": "[pytest]\naddopts = --show-capture=stderr\n"}
+	pytestParam := map[string]string{"health.py": "import pytest\n\n" + "@pytest.mark.parametrize('db', ['postgres'])\ndef test_connect(db):\n    pass\n\ndef test_slow():\n    pytest.skip('slow benchmark')\n"}
+	nodeTest := map[string]string{"early.mjs": "import test from 'node:test'\ntest('a', () => console.log('" + noURL + "'))\n", "b.test.mjs": "import test from 'node:test'\ntest('b', () => console.log('rows=3'))\n",
+		"package.json": `{"scripts":{"test":"node --test --test-reporter=dot early.mjs && node --test b.test.mjs"}}`}
+	crate := map[string]string{"Cargo.toml": "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+		"src/lib.rs": "/// ```\n/// println!(\"" + noURL + "\");\n/// ```\npub fn store() {}\n\n#[test]\nfn a() {\n    println!(\"rows=3\");\n}\n"}
+	cargo := "cd scripts && CARGO_TARGET_DIR=" + t.TempDir() + " cargo test --offline "
 	const early = `print("skipping: DATABASE_URL not set")`
 	pytestSkip := func(reason string) map[string]string {
 		return map[string]string{"test_c.py": "import pytest\n\ndef test_a():\n    pass\n\ndef test_store():\n    pytest.skip(" + reason + ")\n"}
 	}
+	const likePassed = `"integration unavailable\nPASSED health.py::test_connect[postgres]"`
 	const notPostgres, notProxy = `"integration unavailable\nERROR connecting to postgres"`, `"integration unavailable\nERROR connecting to proxy"`
 	// The same two tests in a package, or with a helper file, named after a database.
 	goNamed := func(module, helper string) map[string]string {
@@ -245,16 +263,41 @@ func TestV0315RealCommandReachesMCPReceipt(t *testing.T) {
 		{"pytest_split_capture", "pytest", `cd scripts && pytest "-s" "--capture"  "sys" test_b.py`, pytestEarly, v0315Forged, unknown},
 		{"pytest_tab_capture", "pytest", "cd scripts && pytest -s --capture\tsys test_b.py", pytestEarly, v0315Forged, unknown},
 		{"pytest_last_capture_live", "pytest", "cd scripts && pytest --capture=sys --capture  no test_b.py", pytestEarly, v0315Forged, skipped},
-		{"pytest_visible", "pytest", "cd scripts && pytest -rA test_a.py", pyTest("", "pass"), v0315Forged, ready},
-		// make keeps -s to itself; only what the recipe forwards reaches pytest.
+		{"pytest_visible", "pytest", "cd scripts && pytest -rA --show-capture=all test_a.py", pyTest("", "pass"), v0315Forged, ready},
+		// make keeps -s to itself, and a skip it does show still counts. Without
+		// one, nothing proves what else the recipe ran or filtered.
 		{"make_keeps_s", "pytest", "cd scripts && make test PYTEST=" + pytestLink + " -s", makefile(makePytest, pytestEarly), v0315Forged, unknown},
 		{"make_forwards_s", "pytest", "cd scripts && make test PYTEST=" + pytestLink + " PYTEST_ARGS=-s", makefile(makePytest, pytestEarly), v0315Forged, skipped},
-		{"make_shows_passes", "pytest", "cd scripts && make test PYTEST=" + pytestLink + " PYTEST_ARGS=-rA", makefile(makePytest, map[string]string{"test_b.py": "def test_b():\n    print('rows=3')\n"}), v0315Forged, ready},
+		{"make_shows_passes", "pytest", "cd scripts && make test PYTEST=" + pytestLink + " PYTEST_ARGS='-rA --show-capture=all'", makefile(makePytest, onNeither), v0315Forged, unknown},
 		{"make_buffers_unittest", "python3", "cd scripts && make test RUNNER=unittest", makefile("python3 -m $(RUNNER) -b test_a", pyTest("", early)), v0315Forged, unknown},
 		{"make_go_then_hidden_pytest", "pytest", "cd scripts && make test", makefile("go test -v ./...; pytest test_b.py", mergeFiles(goTest(`t.Log("rows=3")`), pytestEarly)), v0315Forged, unknown},
+		{"make_go_then_qq_pytest", "pytest", "cd scripts && make test", makefile("go test -v ./...; pytest -qq --capture=sys test_b.py", mergeFiles(goTest(`t.Log("rows=3")`), pytestEarly)), v0315Forged, unknown},
+		{"make_go_visible", "go", "cd scripts && make test", makefile("go test -v ./...", goTest(`t.Log("rows=3")`)), v0315Forged, unknown},
+		{"make_go_visible_skip", "go", "cd scripts && make test", makefile("go test -v ./...", goTest(`t.Log("DATABASE_URL not set, returning early")`)), v0315Forged, skipped},
+		{"npm_dot_then_visible_node", "npm", "cd scripts && npm test", nodeTest, v0315Forged, unknown},
+		{"node_visible", "node", "cd scripts && node --test b.test.mjs", nodeTest, v0315Forged, ready},
+		{"cargo_doc_test_hidden", "cargo", cargo + "-- --show-output", crate, v0315Forged, unknown},
+		{"cargo_visible", "cargo", cargo + "--tests -- --show-output", crate, v0315Forged, ready},
+		// A captured block of one stream says nothing about the other.
+		{"make_shows_stderr_only", "pytest", "cd scripts && make test", makefile("pytest -rA --capture=sys --show-capture=stderr test_b.py", onStdout), v0315Forged, unknown},
+		{"pytest_shows_stderr_only", "pytest", "cd scripts && pytest -rA --capture=sys --show-capture=stderr test_b.py", onStdout, v0315Forged, unknown},
+		{"pytest_shows_stdout_only", "pytest", "cd scripts && pytest -rA --capture=sys --show-capture=stdout test_b.py", onStderr, v0315Forged, unknown},
+		{"pytest_config_shows_stderr_only", "pytest", "cd scripts && pytest -rA test_b.py", mergeFiles(onStdout, stderrByConfig), v0315Forged, unknown},
+		{"pytest_overrides_config_skip", "pytest", "cd scripts && pytest -rA --show-capture=all test_b.py", mergeFiles(onStdout, stderrByConfig), v0315Forged, skipped},
+		{"pytest_shows_all_skip_on_stdout", "pytest", "cd scripts && pytest -rA --capture=sys --show-capture=all test_b.py", onStdout, v0315Forged, skipped},
+		{"pytest_shows_all_skip_on_stderr", "pytest", "cd scripts && pytest -rA --capture=sys --show-capture=all test_b.py", onStderr, v0315Forged, skipped},
+		{"pytest_shows_all_clean", "pytest", "cd scripts && pytest -rA --capture=sys --show-capture=all test_b.py", onNeither, v0315Forged, ready},
+		{"pytest_live_skip", "pytest", "cd scripts && pytest -s test_b.py", onStderr, v0315Forged, skipped},
+		{"pytest_live_clean", "pytest", "cd scripts && pytest -s test_b.py", onNeither, v0315Forged, ready},
+		// A line of a skip reason may copy a record of another test.
+		{"pytest_rs_forged_record", "pytest", "cd scripts && pytest -s -rs test_c.py", pytestSkip(likePassed), v0315Forged, skipped},
+		{"pytest_rA_forged_record", "pytest", "cd scripts && pytest -rA --capture=sys --show-capture=all test_c.py", pytestSkip(likePassed), v0315Forged, skipped},
+		{"pytest_rs_real_record", "pytest", "cd scripts && pytest -s -rs health.py", pytestParam, v0315Forged, ready},
+		{"pytest_rA_real_record", "pytest", "cd scripts && pytest -rA --capture=sys --show-capture=all health.py", pytestParam, v0315Forged, ready},
+		{"pytest_rsp_real_record", "pytest", "cd scripts && pytest -s -rsp health.py", pytestParam, v0315Forged, ready},
 		{"pytest_rs_error_continuation", "pytest", "cd scripts && pytest -s -rs test_c.py", pytestSkip(notPostgres), v0315Forged, skipped},
 		{"pytest_rA_error_continuation", "pytest", "cd scripts && pytest -rA --capture=sys test_c.py", pytestSkip(notPostgres), v0315Forged, skipped},
-		{"pytest_rA_unrelated_continuation", "pytest", "cd scripts && pytest -rA --capture=sys test_c.py", pytestSkip(notProxy), v0315Forged, ready},
+		{"pytest_rA_unrelated_continuation", "pytest", "cd scripts && pytest -rA --capture=sys --show-capture=all test_c.py", pytestSkip(notProxy), v0315Forged, ready},
 		{"go_db_package", "go", "cd scripts && go test -v ./...", goNamed("demo/db", "slow.go"), v0315Forged, ready},
 		{"go_db_package_json", "go", "cd scripts && go test -json ./...", goNamed("demo/db", "slow.go"), v0315Forged, ready},
 		{"go_db_file", "go", "cd scripts && go test -v ./...", goNamed("demo", "db.go"), v0315Forged, ready},
@@ -276,7 +319,7 @@ func TestV0315ReadinessContractIsDocumented(t *testing.T) {
 		"../mcp/sidecar.go":                  {"db_unverified=true", "unknown means", "closure_ready/verification_ready null is unknown, never ready"},
 		"../../prompts/instructions.md":      {"`db_unverified=true`", "`db_unverified=unknown` or null readiness is not ready"},
 		"../../skills/asset-kernel/SKILL.md": {"`null` means the test command hid", "`db_unverified=unknown`"},
-		"worker.go":                          {"cargo test -p <crate> -- --show-output", "pytest -rA <tests>", "vitest run --reporter=verbose --silent=false", "ONE runner per command"},
+		"worker.go":                          {"cargo test -p <crate> --tests -- --show-output", "pytest -rA --show-capture=all <tests>", "vitest run --reporter=verbose --silent=false", "ONE runner per command, started directly"},
 	} {
 		raw, err := os.ReadFile(file)
 		if err != nil {

@@ -88,7 +88,7 @@ func TestDBVocabularyIsSharedByEveryRule(t *testing.T) {
 			"=== RUN   TestA\n    x_test.go:3: connected to " + term + "\n--- PASS: TestA (0.00s)\n=== RUN   TestS\n    db.go:9: skipping windows-only test\n--- SKIP: TestS (0.00s)\nPASS\nok  \tdemo/db\t0.1s\n",
 			"=== RUN   TestS\n    x_test.go:3: opened " + term + "\n--- PASS: TestS (0.00s)\nok  \ta\t0.1s\n=== RUN   TestS\n    x_test.go:9: SKIP: slow benchmark\n--- SKIP: TestS (0.00s)\nok  \tb\t0.1s\n",
 			"test tests::s ... ignored, slow benchmark\nconnected to " + term + "\ntest tests::" + term + " ... ok\n\ntest result: ok. 1 passed; 0 failed; 1 ignored\n",
-			"SKIPPED [1] a.py:3: slow benchmark\nPASSED a.py::test_b[" + term + "]\n=== 1 passed, 1 skipped in 0.01s ===\n",
+			"PASSED a.py::test_b[" + term + "]\nSKIPPED [1] a.py:3: slow benchmark\n=== 1 passed, 1 skipped in 0.01s ===\n",
 			"connected to " + term + "\n",
 		} {
 			if summarizeTestRun("t", out, false).DBUnverified {
@@ -98,27 +98,48 @@ func TestDBVocabularyIsSharedByEveryRule(t *testing.T) {
 	}
 }
 
-// pytest prints reasons raw, so a line of one can look like another record.
-// The closing counts, and the shape of a record, tell them apart.
+// pytest prints reasons raw, so a line of one can look like any other record.
+// Only the -r letters of a direct call and the closing counts tell them apart.
 func TestPytestSkipReasonRecords(t *testing.T) {
-	const skip, closing = "=== short test summary info ===\nSKIPPED [1] a.py:3: integration unavailable\n", "=== 1 passed, 1 skipped in 0.01s ===\n"
-	for out, want := range map[string]bool{
-		skip + "ERROR connecting to postgres\n" + closing:                                                       true,
-		skip + "FAILED to reach redis\n" + closing:                                                              true,
-		skip + "ERROR a.py::test_x - postgres down\n" + closing:                                                 true, // no error was counted
-		skip + "PASSED a.py::test_x needs postgres\n" + closing:                                                 true,
-		skip + "PASSED a.py::test_x - needs postgres\n" + closing:                                               true,
-		skip + "PASSED a.py::test_x\n=== setup ===\n--- PASS: T\npostgres\n" + closing:                          true,
-		skip + "ERROR connecting to proxy\n" + closing:                                                          false,
-		skip + "PASSED a.py::test_x[a postgres b]\n" + closing:                                                  false,
-		skip + closing + "postgres stopped\n":                                                                   false,
-		skip + "XFAIL a.py::test_x - postgres flake\n=== 1 passed, 1 skipped, 1 xfailed in 0.01s ===\n":         false,
-		skip + "ERROR a.py - postgres\nFAILED a.py::t - redis\n=== 1 failed, 1 skipped, 1 error in 0.01s ===\n": false,
-		"SUBSKIPPED[a b] [1] a.py:3: integration\npostgres\n" + closing:                                         true,
-		"SKIPPED [1] a.py:3: slow\nPASSED a.py::test_x[postgres]\n1 passed, 1 skipped in 0.01s\n":               false,
+	const (
+		skip, closing = "SKIPPED [1] a.py:3: integration unavailable\n", "=== 1 passed, 1 skipped in 0.01s ===\n"
+		passed, db    = "PASSED a.py::test_ok\n", "PASSED health.py::test_connect[postgres]\n"
+	)
+	for _, tc := range []struct {
+		command, out string
+		want         bool
+	}{
+		{"pytest -s -rs", skip + "ERROR connecting to postgres\n" + closing, true},
+		{"pytest -s -rs", skip + "FAILED to reach redis\n" + closing, true},
+		{"pytest -s -rs", skip + "ERROR connecting to proxy\n" + closing, false},
+		{"pytest -s -rA", passed + skip + "ERROR a.py::test_x - postgres down\n" + closing, true}, // no error was counted
+		{"pytest -s -rA", passed + skip + passed + "=== setup ===\n--- PASS: T\npostgres\n" + closing, true},
+		{"pytest -s -rA", passed + skip + closing + "postgres stopped\n", false},
+		// -rs never prints a PASSED record, and -rA already printed the only one.
+		{"pytest -s -rs", skip + db + closing, true},
+		{"pytest -s -rA -rs", skip + db + closing, true},
+		{"pytest -s -rpNs", skip + db + closing, true},
+		{"pytest -s -rA", passed + skip + db + closing, true},
+		{"pytest -s -rsp", skip + db + passed + closing, true},
+		{"pytest -s -rA", db + skip + closing, false},
+		// Real records behind a skip: asked for, and exactly as many as counted.
+		{"pytest -s -rsp", skip + db + closing, false},
+		{"pytest -vrsp -s", skip + db + closing, false},
+		{"pytest -s -r sp", skip + db + closing, false},
+		{"pytest -s -rNsp", skip + db + closing, false},
+		{"pytest -q -s -rsp", skip + db + "1 passed, 1 skipped in 0.01s\n", false},
+		{"pytest -s -ra", skip + "XFAIL a.py::test_x - postgres flake\n=== 1 passed, 1 skipped, 1 xfailed in 0.01s ===\n", false},
+		{"pytest -s -ra", skip + "ERROR a.py - postgres\nERROR b.py - x\nFAILED a.py::t - redis\n=== 1 failed, 1 skipped, 2 errors in 0.01s ===\n", false},
+		{"pytest -s -ra", skip + "XFAIL a.py::t - postgres\nXFAIL a.py::test_x - flake\n=== 1 passed, 1 skipped, 1 xfailed in 0.01s ===\n", true},
+		// The letters are unknown: not on the call, or not provably pytest's.
+		{"pytest -s", skip + db + closing, true},
+		{"pytest -s -rsp @more.txt", skip + db + closing, true},
+		{"make test ARGS=-rsp", skip + db + closing, true},
+		{"make test", db + skip + closing, false},
+		{"pytest -s -rs", "SUBSKIPPED[a b] [1] a.py:3: integration\npostgres\n" + closing, true},
 	} {
-		if got := summarizeTestRun("pytest", out, false).DBUnverified; got != want {
-			t.Errorf("db=%v want %v for %q", got, want, out)
+		if got := summarizeTestCommand(tc.command, "=== short test summary info ===\n"+tc.out, false).DBUnverified; got != tc.want {
+			t.Errorf("%s: db=%v want %v for %q", tc.command, got, tc.want, tc.out)
 		}
 	}
 }

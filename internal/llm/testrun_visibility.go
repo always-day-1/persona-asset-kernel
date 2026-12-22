@@ -26,22 +26,30 @@ var (
 	shellSeparator  = regexp.MustCompile(`&&|\|\||[;\n()]`)
 	shellPassThru   = regexp.MustCompile(`^\s*(?:tee|cat)\b`)
 	shellPrints     = regexp.MustCompile(`^\s*(?:echo|printf)\b`)
-	// shellIndirect runs a test tool with arguments not shown here.
-	shellIndirect = regexp.MustCompile(`\b(?:xargs|eval)\b|` + shellNested)
+	// shellIndirect runs a test tool with arguments not shown here, or its
+	// tests through another program (go test -exec).
+	shellIndirect = regexp.MustCompile(`\b(?:xargs|eval)\b|\s--?exec\b|` + shellNested)
 	// outputTruncated matches the agent CLI markers of a shortened tool result.
 	outputTruncated = regexp.MustCompile(`(?m)\[\d+ (?:lines|characters) truncated\]|^<persisted-output>|^Output too large \(`)
 
 	goTestJSONOutput = regexp.MustCompile(`"Action"\s*:\s*"output"`)
 	cargoIgnored     = regexp.MustCompile(`(?m)^test .* \.\.\. ignored`)
-	pytestSkipCount  = regexp.MustCompile(`\b(\d+) skipped\b`)
+	cargoQuiet       = regexp.MustCompile(`^(?:-\w*q\w*|--quiet|--format.*)$`)
+	// cargoDocTest is a documentation test that ran, listed or under "successes:".
+	cargoDocTest    = regexp.MustCompile(`(?m)^(?:test|   ) .+ - .*\(line \d+\)(?: \.\.\. ok)?$`)
+	pytestSkipCount = regexp.MustCompile(`\b(\d+) skipped\b`)
 	// Only the -rs/-rA summary has whole skip reasons; -v shows a first line.
 	pytestSkipSummary = regexp.MustCompile(`(?m)^SKIPPED \[(\d+)\] `)
 	pytestNoCapture   = regexp.MustCompile(`^-[vqxl]*s`)
-	// pytestIndirect may expand to options not shown here: @file or a glob.
-	pytestIndirect   = regexp.MustCompile(`^(?:@|[*?\[]|-.*[*?\[])`)
-	pytestWorkers    = regexp.MustCompile(`(?m)^(?:bringing up nodes|created: \d+/\d+ workers|\d+ workers \[|\[gw\d+\])`)
+	pytestReport      = regexp.MustCompile(`^-[vqxls]*r(.*)`)
+	// pytestIndirect may expand to options not shown here: @file, a glob, a
+	// variable or braces.
+	pytestIndirect   = regexp.MustCompile(`^(?:@|[*?\[]|-.*[*?\[])|[${]`)
+	pytestWorkers    = regexp.MustCompile(`(?m)^(?:bringing up nodes|created: \d+/\d+ worker|\d+ workers? \[|\[gw\d+\])`)
 	pytestHeadline   = regexp.MustCompile(`^_+ .+ _+$`)
-	pytestCaptured   = regexp.MustCompile(`(?m)^-+ Captured `)
+	pytestCaptured   = regexp.MustCompile(`^-+ Captured `)
+	pytestCaptures   = regexp.MustCompile(`(?m)^-+ Captured std(?:out|err) `)
+	nodeForwards     = regexp.MustCompile(`--test-reporter[=\s]+(?:spec|tap)(?:\s|$)`)
 	nodeListed       = regexp.MustCompile(`(?m)^\s*(?:✔ |﹣ |ok \d+ - )`)
 	jsConsole        = regexp.MustCompile(`(?m)^\s+console\.\w+\s*$|^(?:stdout|stderr) \| `)
 	jsPassListed     = regexp.MustCompile(`(?m)^\s*[✓✔√] `)
@@ -54,31 +62,40 @@ var (
 )
 
 // launchers match a command from its first word up to the arguments its runner
-// receives: assignments, wrappers known to pass every argument on, then the
-// runner itself. Anything else, such as make, may keep an argument or drop it.
+// receives: shell keywords, assignments, wrappers known to pass every argument
+// on, then the runner itself. Anything else, such as make, npm test or a
+// script, may also run a second tool that leaves no trace, or filter a stream.
 const (
-	launchPrefix = `^(?:(?:\w+=\S*|env|time|timeout [\d.]+[smhd]?|(?:uv|poetry|pipenv) run(?: --)?) )*`
+	launchPrefix = `^(?:(?:if|then|else|do|\{) )*(?:(?:\w+=\S*|env|time|timeout [\d.]+[smhd]?|(?:uv|poetry|pipenv) run(?: --)?) )*`
 	launchDir    = `(?:[^\s=]*/)?`
 	launchPython = launchDir + `python[\d.]* (?:(?:-[bBdEiIOPqRsSuvx]+|-[WX] ?\S+) )*-[bBdEiIOPqRsSuvx]*m `
+	launchGo     = launchPrefix + launchDir + `go test(?: |$)`
 )
 
 var launchers = map[string]*regexp.Regexp{
-	formatCargo:    regexp.MustCompile(launchPrefix + launchDir + `cargo(?: |$)`),
+	formatCargo:    regexp.MustCompile(launchPrefix + launchDir + `cargo (?:\+\S+ )?test(?: |$)`),
+	formatGo:       regexp.MustCompile(launchGo),
+	formatGoJSON:   regexp.MustCompile(launchGo),
 	formatPytest:   regexp.MustCompile(launchPrefix + `(?:` + launchPython + `|` + launchDir + `)pytest(?: |$)`),
 	formatUnittest: regexp.MustCompile(launchPrefix + launchPython + `unittest(?: |$)`),
-	formatJS:       regexp.MustCompile(launchPrefix + `(?:(?:npm|pnpm|yarn) (?:run )?test\b.* -- |(?:(?:npx(?: -y| --yes| --no-install)?|pnpm(?: exec)?|yarn) )?` + launchDir + `(?:jest|vitest)(?: |$))`),
+	// Only options, some with a separate value, may precede --test: a script
+	// there would receive it instead.
+	formatNode: regexp.MustCompile(launchPrefix + launchDir + `node (?:(?:--import|--loader|--experimental-loader|--require|-r|--env-file|--test-reporter) \S+ |--?[\w-]+(?:=\S*)? )*?--test(?: |$)`),
+	formatJS:   regexp.MustCompile(launchPrefix + `(?:(?:npx(?: -y| --yes| --no-install)?|pnpm exec) )?` + launchDir + `(?:jest|vitest)(?: |$)`),
 }
 
 // runnerArgs returns the arguments that provably reach the runner of a format,
-// or else all words of the call.
-func runnerArgs(format, call string) (args []string, proven bool) {
-	line := strings.Join(strings.FieldsFunc(call, func(r rune) bool { return strings.ContainsRune(" \t\n", r) }), " ")
-	if rx := launchers[format]; rx != nil {
-		if at := rx.FindStringIndex(line); at != nil {
-			line, proven = line[at[1]:], true
+// call by call, or nil unless every call starts that runner directly.
+func runnerArgs(format string, calls []string) (args [][]string) {
+	rx := launchers[format]
+	for _, call := range calls {
+		line := strings.Join(strings.FieldsFunc(call, func(r rune) bool { return strings.ContainsRune(" \t\n", r) }), " ")
+		if rx == nil || !rx.MatchString(line) {
+			return nil
 		}
+		args = append(args, strings.Split(line[rx.FindStringIndex(line)[1]:], " "))
 	}
-	return strings.Split(line, " "), proven
+	return args
 }
 
 // buildCommandCategories never execute tests.
@@ -167,27 +184,29 @@ func testToolOf(stage string) string {
 
 // passingOutputShown reports whether output printed by passing tests, and the
 // reason of every skipped one, provably reached this result. format and reports
-// come from parseTestCounts.
+// come from parseTestCounts. Two proofs are needed for every runner: each call
+// starts it directly, and what it printed excludes a hidden stream.
 func passingOutputShown(command string, run TestRunSummary, output, format string, reports int) bool {
 	calls, plain := testInvocations(command)
-	if len(calls) == 0 || outputTruncated.MatchString(output) {
+	args := runnerArgs(format, calls)
+	if args == nil || outputTruncated.MatchString(output) {
 		return false
 	}
-	// One command may drive several runners, as make test does; only the counts
-	// and the listing of one of them are checked below.
+	// A test may drive another runner, and calls may mix -json with text; only
+	// the counts and the listing of one format are checked below.
 	signs := 0
 	for _, sign := range runnerSigns {
 		if sign.MatchString(output) {
 			signs++
 		}
 	}
-	if signs > 1 || signs > 0 && format == formatGoJSON {
+	if signs > 1 || signs > 0 && goTestJSONOutput.MatchString(output) {
 		return false
 	}
 	count := func(rx *regexp.Regexp) int { return len(rx.FindAllString(output, -1)) }
 	switch format {
 	case formatCargo:
-		return cargoOutputShown(calls, output) && count(cargoIgnored) >= run.Skipped
+		return cargoOutputShown(args, output) && count(cargoIgnored) >= run.Skipped
 	case formatGo:
 		return goOutputShown(output)
 	case formatGoJSON:
@@ -198,37 +217,36 @@ func passingOutputShown(command string, run TestRunSummary, output, format strin
 	if reports != 1 || len(calls) != 1 || strings.ContainsAny(calls[0], "${") {
 		return false
 	}
-	args, proven := runnerArgs(format, calls[0])
 	switch format {
 	case formatPytest:
-		return pytestOutputShown(plain, args, proven, output)
+		return pytestOutputShown(args[0], output)
 	case formatNode:
-		// The spec and tap reporters forward test stdout. Requiring one listed
-		// line per test rules out a wrapper that filtered the listing.
-		return count(nodeListed) >= run.Passed+run.Skipped
+		// The spec and tap reporters forward both streams of a test. Requiring
+		// one listed line per test rules out the others.
+		return strings.Count(calls[0], "--test-reporter") == len(nodeForwards.FindAllString(calls[0], -1)) && count(nodeListed) >= run.Passed+run.Skipped
 	case formatJS:
 		// jest and vitest silence consoles by flag, by config and, for vitest,
 		// by default under an agent: only a console block, or an explicit
 		// override with every test listed, proves otherwise.
 		return count(jsSkipListed) >= run.Skipped && (jsConsole.MatchString(output) ||
-			proven && slices.Contains(args, "--silent=false") && strings.Count(plain, "--silent") == 1 && count(jsPassListed) >= run.Passed)
+			slices.Contains(args[0], "--silent=false") && strings.Count(plain, "--silent") == 1 && count(jsPassListed) >= run.Passed)
 	case formatUnittest:
-		// Only a direct call shows whether -b buffered the passing output.
-		return proven && !unittestBuffered.MatchString(" "+strings.Join(args, " ")) && count(unittestSkipLine) >= run.Skipped
+		return !unittestBuffered.MatchString(" "+strings.Join(args[0], " ")) && count(unittestSkipLine) >= run.Skipped
 	}
 	return false
 }
 
 // cargoOutputShown requires, for every test binary with a passing test, the
 // two "successes:" headers of --show-output, or --nocapture on every call.
-func cargoOutputShown(calls []string, output string) bool {
+// Neither option shows what a passing documentation test printed, and a quiet
+// --nocapture run does not even list one.
+func cargoOutputShown(args [][]string, output string) bool {
+	if cargoDocTest.MatchString(output) {
+		return false
+	}
 	live := true
-	for _, call := range calls {
-		if strings.Contains(call, "nextest") {
-			return false // prints no countable result line
-		}
-		args, proven := runnerArgs(formatCargo, call)
-		live = live && proven && slices.Contains(args, "--nocapture")
+	for _, call := range args {
+		live = live && slices.Contains(call, "--nocapture") && !slices.ContainsFunc(call, cargoQuiet.MatchString)
 	}
 	if live {
 		return true
@@ -262,35 +280,57 @@ func goOutputShown(output string) bool {
 	return runs >= cases
 }
 
-// pytestOptions reads the last --capture and --show-capture as pytest does,
-// argument by argument. Unless the arguments provably reach pytest, neither is
-// known: make -s and python3 -s keep the option to themselves. ok is false when
-// an argument may stand for others.
-func pytestOptions(args []string, proven bool) (capture, show string, ok bool) {
+// pytestOptions reads the last --capture, --show-capture and -r as pytest does,
+// argument by argument. An option given on the call overrides every config file
+// and PYTEST_ADDOPTS; one that is missing may still be set there. ok is false
+// when an argument may stand for others.
+func pytestOptions(args []string) (capture, show, report string, ok bool) {
 	for i := 0; i < len(args) && args[i] != "--"; i++ {
 		name, value, joined := strings.Cut(args[i], "=")
-		if !joined && i+1 < len(args) {
-			value = args[i+1]
+		next := ""
+		if i+1 < len(args) {
+			next = args[i+1]
 		}
+		if !joined {
+			value = next
+		}
+		if pytestNoCapture.MatchString(name) {
+			capture = "no"
+		}
+		letters := pytestReport.FindStringSubmatch(args[i])
 		switch {
 		case pytestIndirect.MatchString(args[i]):
-			return "", "", false
-		case !proven:
+			return "", "", "", false
 		case name == "--capture":
 			capture = value
 		case name == "--show-capture":
 			show = value
-		case pytestNoCapture.MatchString(name):
-			capture = "no"
+		case letters != nil:
+			if report = letters[1]; report == "" {
+				report = next
+			}
+			if at := strings.LastIndexAny(report, "aAN"); at >= 0 {
+				report = map[byte]string{'a': "sxXEf", 'A': "PpsxXEf"}[report[at]] + report[at+1:]
+			}
 		}
 	}
-	return capture, show, true
+	return capture, show, report, true
 }
 
-// pytestOutputShown accepts live output (-s) or a complete -rP/-rA section.
-// Under --show-capture=no, also when set in a config file, pytest still prints
-// a headline for each test that had output, just without its captured block.
-func pytestOutputShown(command string, args []string, proven bool, output string) bool {
+// pytestReported returns the -r letters pytest provably received from a
+// command, or "".
+func pytestReported(command string) (report string) {
+	calls, _ := testInvocations(command)
+	if args := runnerArgs(formatPytest, calls); len(args) == 1 {
+		_, _, report, _ = pytestOptions(args[0])
+	}
+	return report
+}
+
+// pytestOutputShown accepts live output (-s) or a complete -rP/-rA section
+// under an explicit --show-capture=all. Without that option a config file may
+// drop one stream, or both, and leave only part of a block or none.
+func pytestOutputShown(args []string, output string) bool {
 	unexplained := 0
 	summary := pytestSummary.FindStringIndex(output)
 	if m := pytestSkipCount.FindStringSubmatch(output[summary[0]:summary[1]]); m != nil {
@@ -299,21 +339,18 @@ func pytestOutputShown(command string, args []string, proven bool, output string
 	for _, m := range pytestSkipSummary.FindAllStringSubmatch(output, -1) {
 		unexplained -= atoiOrZero(m[1])
 	}
-	capture, show, ok := pytestOptions(args, proven)
+	capture, show, _, ok := pytestOptions(args)
 	if !ok || unexplained > 0 {
 		return false
 	}
+	// xdist workers drop what is not captured, by option or by config.
 	distributed := pytestWorkers.MatchString(output)
-	if !distributed && (capture == "no" || capture == "tee-sys") {
-		return true
-	}
-	// Without the option on the call, PYTEST_ADDOPTS="..." may still set it.
-	if show != "all" && (show != "" || strings.Contains(command, "--show-capture")) {
-		return false
+	if capture == "no" || capture == "tee-sys" && !distributed {
+		return !distributed
 	}
 	_, passes, found := strings.Cut(output[:summary[0]], "= PASSES =")
-	if !found || distributed && !pytestCaptured.MatchString(passes) {
-		return false // xdist workers drop uncaptured stdout
+	if show != "all" || !found || distributed && !pytestCaptures.MatchString(passes) {
+		return false
 	}
 	pending := false
 	for _, line := range strings.Split(passes, "\n") {

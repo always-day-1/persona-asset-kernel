@@ -154,19 +154,14 @@ func countEvidenceReason(hist map[string]int, reason string) {
 	hist[reason]++
 }
 
-// verifyFindings applies the host verdict to every finding monotonically: it
+// verifyFindingsMode applies the host verdict to every finding monotonically: it
 // revokes a self-reported verified=true that the host could not confirm and
 // downgrades a P0 label on any finding the host did not verify. It never adds
 // text to a finding (an extra string between claims would perturb the gate's
 // cross-object reconstruction join), never upgrades anything and never copies
-// file content. Per-finding verdicts are returned index-aligned instead.
-func verifyFindings(payload map[string]any, check anchorChecker, questions int) evidenceReport {
-	return verifyFindingsMode(payload, check, questions, false)
-}
-
-// verifyFindingsMode is verifyFindings with the research-only clean-claim
-// check, which runs after anchor statuses are known and before coverage is
-// reconciled so a downgraded answer is counted once.
+// file content. Per-finding verdicts are returned index-aligned instead. The
+// research-only clean-claim check runs after anchor statuses are known and
+// before coverage is reconciled so a downgraded answer is counted once.
 func verifyFindingsMode(payload map[string]any, check anchorChecker, questions int, cleanClaims bool) evidenceReport {
 	rep := evidenceReport{refutedReasons: map[string]int{}, blockedReasons: map[string]int{}}
 	findings, _ := payload["findings"].([]any)
@@ -820,7 +815,7 @@ func buildTestEvidence(runs []llm.TestRunSummary) testEvidence {
 const dbUnverifiedGap = "测试输出或 Worker 自报显示数据库路径未实际执行（未配置数据库、跳过或提前返回），相关数据库行为与并发未验证，通过计数不代表真实数据库验证。"
 
 // dbUnknown is the db_unverified value of a run that could not show a skip.
-const dbUnknown, dbUnknownGap = "unknown", "测试命令未显示通过用例的输出，无法判断数据库路径是否被跳过，数据库验证状态未知；请单独运行一个能显示通过用例输出和跳过原因的命令（如 go test -v、cargo test -- --show-output、pytest -rA），不要过滤、重定向或静默输出。"
+const dbUnknown, dbUnknownGap = "unknown", "测试命令未能证明通过用例的输出全部可见，无法判断数据库路径是否被跳过，数据库验证状态未知；请直接运行（不经 make、npm test 或脚本）一个能显示通过用例输出和跳过原因的命令（如 go test -v、cargo test --tests -- --show-output、pytest -rA --show-capture=all），不要过滤、重定向或静默输出。"
 
 // selfReportedDBSkip reports whether the raw worker draft declares that database
 // paths were not exercised. Only that declaration counts: a claim that they were

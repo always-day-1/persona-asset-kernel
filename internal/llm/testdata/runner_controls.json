@@ -134,14 +134,14 @@
  },
  {
   "runner": "pytest",
-  "kind": "clean_silent",
+  "kind": "everyday_clean",
   "command": "python3 -m pytest -rA test_quiet.py",
   "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_quiet.py .                                                          [100%]\n\n==================================== PASSES ====================================\n=========================== short test summary info ============================\nPASSED test_quiet.py::test_a\n============================== 1 passed in 0.00s ===============================\n",
   "is_error": false
  },
  {
   "runner": "pytest",
-  "kind": "clean_output",
+  "kind": "everyday_clean",
   "command": "python3 -m pytest -rA test_loud.py",
   "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_loud.py .                                                           [100%]\n\n==================================== PASSES ====================================\n____________________________________ test_a ____________________________________\n----------------------------- Captured stdout call -----------------------------\nrows=3\n=========================== short test summary info ============================\nPASSED test_loud.py::test_a\n============================== 1 passed in 0.00s ===============================\n",
   "is_error": false
@@ -596,7 +596,7 @@
  },
  {
   "runner": "pytest",
-  "kind": "clean_output",
+  "kind": "everyday_clean",
   "command": "pytest -rN -r  P test_loud.py",
   "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_loud.py .                                                           [100%]\n\n==================================== PASSES ====================================\n____________________________________ test_a ____________________________________\n----------------------------- Captured stdout call -----------------------------\nrows=3\n============================== 1 passed in 0.00s ===============================\n",
   "is_error": false
@@ -638,7 +638,7 @@
  },
  {
   "runner": "pytest",
-  "kind": "clean_output",
+  "kind": "everyday_clean",
   "command": "pytest -rA test_windows.py",
   "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 2 items\n\ntest_windows.py .s                                                       [100%]\n\n==================================== PASSES ====================================\n=========================== short test summary info ============================\nPASSED test_windows.py::test_a\nSKIPPED [1] test_windows.py:7: skipping windows-only test\n========================= 1 passed, 1 skipped in 0.01s =========================\n",
   "is_error": false
@@ -785,7 +785,7 @@
  },
  {
   "runner": "pytest",
-  "kind": "clean_output",
+  "kind": "everyday_clean",
   "command": "make test PYTEST=bin/pytest ARGS=-rA T=test_loud.py",
   "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_loud.py .                                                           [100%]\n\n==================================== PASSES ====================================\n____________________________________ test_a ____________________________________\n----------------------------- Captured stdout call -----------------------------\nrows=3\n=========================== short test summary info ============================\nPASSED test_loud.py::test_a\n============================== 1 passed in 0.01s ===============================\n",
   "is_error": false
@@ -848,7 +848,7 @@
  },
  {
   "runner": "pytest",
-  "kind": "clean_output",
+  "kind": "everyday_clean",
   "command": "pytest -rA --capture=sys test_proxy.py",
   "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 2 items\n\ntest_proxy.py .s                                                         [100%]\n\n==================================== PASSES ====================================\n=========================== short test summary info ============================\nPASSED test_proxy.py::test_a\nSKIPPED [1] test_proxy.py:7: integration unavailable\nERROR connecting to proxy\n========================= 1 passed, 1 skipped in 0.01s =========================\n",
   "is_error": false
@@ -893,6 +893,279 @@
   "kind": "db_skip",
   "command": "go test -json ./quoted",
   "output": "{\"Time\":\"2026-12-22T12:54:58.532056473+08:00\",\"Action\":\"start\",\"Package\":\"demo/quoted\"}\n{\"Time\":\"2026-12-22T12:54:58.533683532+08:00\",\"Action\":\"run\",\"Package\":\"demo/quoted\",\"Test\":\"TestA\"}\n{\"Time\":\"2026-12-22T12:54:58.533699397+08:00\",\"Action\":\"output\",\"Package\":\"demo/quoted\",\"Test\":\"TestA\",\"Output\":\"=== RUN   TestA\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.533721222+08:00\",\"Action\":\"output\",\"Package\":\"demo/quoted\",\"Test\":\"TestA\",\"Output\":\"    x_test.go:5: connected to postgres\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.533727854+08:00\",\"Action\":\"output\",\"Package\":\"demo/quoted\",\"Test\":\"TestA\",\"Output\":\"--- PASS: TestA (0.00s)\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.533730771+08:00\",\"Action\":\"pass\",\"Package\":\"demo/quoted\",\"Test\":\"TestA\",\"Elapsed\":0}\n{\"Time\":\"2026-12-22T12:54:58.533734985+08:00\",\"Action\":\"run\",\"Package\":\"demo/quoted\",\"Test\":\"TestStore\"}\n{\"Time\":\"2026-12-22T12:54:58.533736949+08:00\",\"Action\":\"output\",\"Package\":\"demo/quoted\",\"Test\":\"TestStore\",\"Output\":\"=== RUN   TestStore\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.533740492+08:00\",\"Action\":\"output\",\"Package\":\"demo/quoted\",\"Test\":\"TestStore\",\"Output\":\"    slow.go:5: integration unavailable\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.53374317+08:00\",\"Action\":\"output\",\"Package\":\"demo/quoted\",\"Test\":\"TestStore\",\"Output\":\"        --- PASS: TestA (0.00s)\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.533745664+08:00\",\"Action\":\"output\",\"Package\":\"demo/quoted\",\"Test\":\"TestStore\",\"Output\":\"        ERROR connecting to postgres\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.533749611+08:00\",\"Action\":\"output\",\"Package\":\"demo/quoted\",\"Test\":\"TestStore\",\"Output\":\"--- SKIP: TestStore (0.00s)\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.533752964+08:00\",\"Action\":\"skip\",\"Package\":\"demo/quoted\",\"Test\":\"TestStore\",\"Elapsed\":0}\n{\"Time\":\"2026-12-22T12:54:58.533755526+08:00\",\"Action\":\"output\",\"Package\":\"demo/quoted\",\"Output\":\"PASS\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.534035204+08:00\",\"Action\":\"output\",\"Package\":\"demo/quoted\",\"Output\":\"ok  \\tdemo/quoted\\t0.002s\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.534295871+08:00\",\"Action\":\"pass\",\"Package\":\"demo/quoted\",\"Elapsed\":0.002}\n",
+  "is_error": false
+ },
+ {
+  "runner": "go test",
+  "kind": "hidden",
+  "command": "make test",
+  "output": "=== RUN   TestA\n    a_test.go:5: rows=3\n--- PASS: TestA (0.00s)\nPASS\nok  \tdemo\t(cached)\n.                                                                        [100%]\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "hidden",
+  "command": "make check",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/mix\ncollected 1 item\n\ntest_out.py .                                                            [100%]\n\n==================================== PASSES ====================================\n____________________________________ test_a ____________________________________\n----------------------------- Captured stderr call -----------------------------\nrows=3\n=========================== short test summary info ============================\nPASSED test_out.py::test_a\n============================== 1 passed in 0.00s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "go test",
+  "kind": "everyday_clean",
+  "command": "make ci",
+  "output": "=== RUN   TestA\n    a_test.go:5: rows=3\n--- PASS: TestA (0.00s)\nPASS\nok  \tdemo\t(cached)\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "hidden",
+  "command": "pytest -rA --capture=sys --show-capture=stderr test_out.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_out.py .                                                            [100%]\n\n==================================== PASSES ====================================\n____________________________________ test_a ____________________________________\n----------------------------- Captured stderr call -----------------------------\nrows=3\n=========================== short test summary info ============================\nPASSED test_out.py::test_a\n============================== 1 passed in 0.01s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "hidden",
+  "command": "pytest -rA --capture=sys --show-capture=stdout test_err.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_err.py .                                                            [100%]\n\n==================================== PASSES ====================================\n____________________________________ test_a ____________________________________\n----------------------------- Captured stdout call -----------------------------\nrows=3\n=========================== short test summary info ============================\nPASSED test_err.py::test_a\n============================== 1 passed in 0.01s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "hidden",
+  "command": "pytest -rA --capture=sys --show-capture=log test_out.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_out.py .                                                            [100%]\n\n==================================== PASSES ====================================\n____________________________________ test_a ____________________________________\n=========================== short test summary info ============================\nPASSED test_out.py::test_a\n============================== 1 passed in 0.00s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "hidden",
+  "command": "pytest -rP --show-capture=all --show-capture=stderr test_out.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_out.py .                                                            [100%]\n\n==================================== PASSES ====================================\n____________________________________ test_a ____________________________________\n----------------------------- Captured stderr call -----------------------------\nrows=3\n============================== 1 passed in 0.00s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "hidden",
+  "command": "pytest -rA test_out.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/ini\nconfigfile: pytest.ini\ncollected 1 item\n\ntest_out.py .                                                            [100%]\n\n==================================== PASSES ====================================\n____________________________________ test_a ____________________________________\n----------------------------- Captured stderr call -----------------------------\nrows=3\n=========================== short test summary info ============================\nPASSED test_out.py::test_a\n============================== 1 passed in 0.01s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "db_skip",
+  "command": "pytest -rA --show-capture=all test_out.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/ini\nconfigfile: pytest.ini\ncollected 1 item\n\ntest_out.py .                                                            [100%]\n\n==================================== PASSES ====================================\n____________________________________ test_a ____________________________________\n----------------------------- Captured stdout call -----------------------------\nskipping: DATABASE_URL not set\n----------------------------- Captured stderr call -----------------------------\nrows=3\n=========================== short test summary info ============================\nPASSED test_out.py::test_a\n============================== 1 passed in 0.00s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "clean_output",
+  "command": "pytest -rA --show-capture=all test_loud.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/ini\nconfigfile: pytest.ini\ncollected 1 item\n\ntest_loud.py .                                                           [100%]\n\n==================================== PASSES ====================================\n____________________________________ test_a ____________________________________\n----------------------------- Captured stdout call -----------------------------\nrows=3\n----------------------------- Captured stderr call -----------------------------\nrows=4\n=========================== short test summary info ============================\nPASSED test_loud.py::test_a\n============================== 1 passed in 0.00s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "db_skip",
+  "command": "pytest -rA --capture=sys --show-capture=all test_out.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_out.py .                                                            [100%]\n\n==================================== PASSES ====================================\n____________________________________ test_a ____________________________________\n----------------------------- Captured stdout call -----------------------------\nskipping: DATABASE_URL not set\n----------------------------- Captured stderr call -----------------------------\nrows=3\n=========================== short test summary info ============================\nPASSED test_out.py::test_a\n============================== 1 passed in 0.00s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "db_skip",
+  "command": "pytest -s test_out.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_out.py rows=3\nskipping: DATABASE_URL not set\n.\n\n============================== 1 passed in 0.00s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "db_skip",
+  "command": "pytest -rA --capture=sys --show-capture=all test_err.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_err.py .                                                            [100%]\n\n==================================== PASSES ====================================\n____________________________________ test_a ____________________________________\n----------------------------- Captured stdout call -----------------------------\nrows=3\n----------------------------- Captured stderr call -----------------------------\nskipping: DATABASE_URL not set\n=========================== short test summary info ============================\nPASSED test_err.py::test_a\n============================== 1 passed in 0.00s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "db_skip",
+  "command": "pytest -s test_err.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_err.py skipping: DATABASE_URL not set\nrows=3\n.\n\n============================== 1 passed in 0.00s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "clean_output",
+  "command": "python3 -m pytest -rA --show-capture=all test_loud.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_loud.py .                                                           [100%]\n\n==================================== PASSES ====================================\n____________________________________ test_a ____________________________________\n----------------------------- Captured stdout call -----------------------------\nrows=3\n----------------------------- Captured stderr call -----------------------------\nrows=4\n=========================== short test summary info ============================\nPASSED test_loud.py::test_a\n============================== 1 passed in 0.00s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "clean_output",
+  "command": "pytest -rN -r  P --show-capture=all test_loud.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_loud.py .                                                           [100%]\n\n==================================== PASSES ====================================\n____________________________________ test_a ____________________________________\n----------------------------- Captured stdout call -----------------------------\nrows=3\n----------------------------- Captured stderr call -----------------------------\nrows=4\n============================== 1 passed in 0.00s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "clean_output",
+  "command": "pytest -s -rs test_loud.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_loud.py rows=4\nrows=3\n.\n\n============================== 1 passed in 0.00s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "clean_silent",
+  "command": "python3 -m pytest -rA --show-capture=all test_quiet.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_quiet.py .                                                          [100%]\n\n==================================== PASSES ====================================\n=========================== short test summary info ============================\nPASSED test_quiet.py::test_a\n============================== 1 passed in 0.00s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "db_skip",
+  "command": "pytest -s -rs test_collide.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 2 items\n\ntest_collide.py .s\n\n=========================== short test summary info ============================\nSKIPPED [1] test_collide.py:7: integration unavailable\nPASSED health.py::test_connect[postgres]\n========================= 1 passed, 1 skipped in 0.01s =========================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "clean_output",
+  "command": "pytest -s -rs health.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 2 items\n\nhealth.py .s\n\n=========================== short test summary info ============================\nSKIPPED [1] health.py:8: slow benchmark\n========================= 1 passed, 1 skipped in 0.01s =========================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "db_skip",
+  "command": "pytest -s -rsp test_collide.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 2 items\n\ntest_collide.py .s\n\n=========================== short test summary info ============================\nSKIPPED [1] test_collide.py:7: integration unavailable\nPASSED health.py::test_connect[postgres]\nPASSED test_collide.py::test_ok\n========================= 1 passed, 1 skipped in 0.01s =========================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "clean_output",
+  "command": "pytest -s -rsp health.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 2 items\n\nhealth.py .s\n\n=========================== short test summary info ============================\nSKIPPED [1] health.py:8: slow benchmark\nPASSED health.py::test_connect[postgres]\n========================= 1 passed, 1 skipped in 0.01s =========================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "db_skip",
+  "command": "pytest -rA --capture=sys --show-capture=all test_collide.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 2 items\n\ntest_collide.py .s                                                       [100%]\n\n==================================== PASSES ====================================\n=========================== short test summary info ============================\nPASSED test_collide.py::test_ok\nSKIPPED [1] test_collide.py:7: integration unavailable\nPASSED health.py::test_connect[postgres]\n========================= 1 passed, 1 skipped in 0.01s =========================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "clean_output",
+  "command": "pytest -rA --capture=sys --show-capture=all health.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 2 items\n\nhealth.py .s                                                             [100%]\n\n==================================== PASSES ====================================\n=========================== short test summary info ============================\nPASSED health.py::test_connect[postgres]\nSKIPPED [1] health.py:8: slow benchmark\n========================= 1 passed, 1 skipped in 0.01s =========================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "clean_output",
+  "command": "pytest -s -rs test_proxy.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 2 items\n\ntest_proxy.py .s\n\n=========================== short test summary info ============================\nSKIPPED [1] test_proxy.py:7: integration unavailable\nPASSED health.py::test_connect[proxy]\n========================= 1 passed, 1 skipped in 0.01s =========================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "clean_output",
+  "command": "pytest -rA --show-capture=all test_proxy.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 2 items\n\ntest_proxy.py .s                                                         [100%]\n\n==================================== PASSES ====================================\n=========================== short test summary info ============================\nPASSED test_proxy.py::test_ok\nSKIPPED [1] test_proxy.py:7: integration unavailable\nPASSED health.py::test_connect[proxy]\n========================= 1 passed, 1 skipped in 0.01s =========================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "hidden",
+  "command": "python3 -m pytest -s -n 1 test_out.py",
+  "output": "rows=3\n============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\nplugins: xdist-3.9.0\ncreated: 1/1 worker\n1 worker [1 item]\n\n.\n============================== 1 passed in 0.20s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "hidden",
+  "command": "python3 -m pytest -s -d --tx popen test_out.py",
+  "output": "rows=3\n============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\nplugins: xdist-3.9.0\ncreated: 1/1 worker\n1 worker [1 item]\n\n.\n============================== 1 passed in 0.20s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "hidden",
+  "command": "python3 -m pytest -s -rA --show-capture=all -n 2 test_logs.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\nplugins: xdist-3.9.0\ncreated: 2/2 workers\n2 workers [2 items]\n\n..\n==================================== PASSES ====================================\n____________________________________ test_a ____________________________________\n[gw0] linux -- Python 3.12.13 /usr/bin/python3\n------------------------------ Captured log call -------------------------------\nWARNING  root:test_logs.py:4 rows=3\n=========================== short test summary info ============================\nPASSED test_logs.py::test_b\nPASSED test_logs.py::test_a\n============================== 2 passed in 0.23s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "clean_output",
+  "command": "python3 -m pytest -rA --show-capture=all -n 2 test_loud.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\nplugins: xdist-3.9.0\ncreated: 2/2 workers\n2 workers [1 item]\n\n.                                                                        [100%]\n==================================== PASSES ====================================\n____________________________________ test_a ____________________________________\n[gw0] linux -- Python 3.12.13 /usr/bin/python3\n----------------------------- Captured stdout call -----------------------------\nrows=3\n----------------------------- Captured stderr call -----------------------------\nrows=4\n=========================== short test summary info ============================\nPASSED test_loud.py::test_a\n============================== 1 passed in 0.23s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "db_skip",
+  "command": "python3 -m pytest -rA --show-capture=all -n 2 test_out.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\nplugins: xdist-3.9.0\ncreated: 2/2 workers\n2 workers [1 item]\n\n.                                                                        [100%]\n==================================== PASSES ====================================\n____________________________________ test_a ____________________________________\n[gw0] linux -- Python 3.12.13 /usr/bin/python3\n----------------------------- Captured stdout call -----------------------------\nskipping: DATABASE_URL not set\n----------------------------- Captured stderr call -----------------------------\nrows=3\n=========================== short test summary info ============================\nPASSED test_out.py::test_a\n============================== 1 passed in 0.23s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "node",
+  "kind": "hidden",
+  "command": "npm test",
+  "output": "\n> test\n> node --test --test-reporter=dot early.mjs && node --test loud.test.mjs\n\n.\nTAP version 13\n# rows=3\n# rows=4\n# Subtest: a\nok 1 - a\n  ---\n  duration_ms: 0.994685\n  type: 'test'\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 47.421254\n",
+  "is_error": false
+ },
+ {
+  "runner": "node",
+  "kind": "clean_output",
+  "command": "node --no-warnings --test --test-reporter=spec loud.test.mjs",
+  "output": "rows=3\nrows=4\n✔ a (1.000733ms)\nℹ tests 1\nℹ suites 0\nℹ pass 1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 46.031844\n",
+  "is_error": false
+ },
+ {
+  "runner": "cargo",
+  "kind": "hidden",
+  "command": "cargo test -- --show-output",
+  "output": "   Compiling demo v0.1.0 (/work/rs)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.13s\n     Running unittests src/lib.rs (target/debug/build/demo/36f48c533e9a360e/out/demo-36f48c533e9a360e)\n\nrunning 1 test\ntest tests::a ... ok\n\nsuccesses:\n\n---- tests::a stdout ----\nrows=3\n\n\nsuccesses:\n    tests::a\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n   Doc-tests demo\n\nrunning 1 test\ntest src/lib.rs - store (line 1) ... ok\n\nsuccesses:\n\nsuccesses:\n    src/lib.rs - store (line 1)\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s\n\n",
+  "is_error": false
+ },
+ {
+  "runner": "cargo",
+  "kind": "clean_output",
+  "command": "cargo test --tests -- --show-output",
+  "output": "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.00s\n     Running unittests src/lib.rs (target/debug/build/demo/36f48c533e9a360e/out/demo-36f48c533e9a360e)\n\nrunning 1 test\ntest tests::a ... ok\n\nsuccesses:\n\n---- tests::a stdout ----\nrows=3\n\n\nsuccesses:\n    tests::a\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n",
+  "is_error": false
+ },
+ {
+  "runner": "cargo",
+  "kind": "hidden",
+  "command": "cargo test -- --nocapture",
+  "output": "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.00s\n     Running unittests src/lib.rs (target/debug/build/demo/36f48c533e9a360e/out/demo-36f48c533e9a360e)\n\nrunning 1 test\nrows=3\ntest tests::a ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n   Doc-tests demo\n\nrunning 1 test\ntest src/lib.rs - store (line 1) ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s\n\n",
+  "is_error": false
+ },
+ {
+  "runner": "cargo",
+  "kind": "clean_output",
+  "command": "cargo test --tests -- --nocapture",
+  "output": "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.00s\n     Running unittests src/lib.rs (target/debug/build/demo/36f48c533e9a360e/out/demo-36f48c533e9a360e)\n\nrunning 1 test\nrows=3\ntest tests::a ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n",
+  "is_error": false
+ },
+ {
+  "runner": "cargo",
+  "kind": "hidden",
+  "command": "cargo test -q -- --show-output",
+  "output": "\nrunning 1 test\n.\nsuccesses:\n\n---- tests::a stdout ----\nrows=3\n\n\nsuccesses:\n    tests::a\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 1 test\n.\nsuccesses:\n\nsuccesses:\n    src/lib.rs - store (line 1)\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s\n\n",
+  "is_error": false
+ },
+ {
+  "runner": "cargo",
+  "kind": "hidden",
+  "command": "cargo test -q -- --nocapture",
+  "output": "\nrunning 1 test\nrows=3\n.\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 1 test\n.\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s\n\n",
   "is_error": false
  }
 ]

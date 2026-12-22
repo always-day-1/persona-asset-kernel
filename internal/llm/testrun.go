@@ -174,7 +174,7 @@ func summarizeTestCommand(command, output string, isError bool) TestRunSummary {
 	format, reports := parseTestCounts(&run, clean, events)
 	run.OutputHidden = !passingOutputShown(command, run, clean, format, reports)
 	text, goSkip := goLog(events)
-	run.DBUnverified = goSkip || pytestSkipNamesDB(text) || dbUnverifiedLine.MatchString(text) || dbNoTermUnverified(text) || run.Skipped > 0 && dbSkipRecord.MatchString(text)
+	run.DBUnverified = goSkip || pytestSkipNamesDB(text, pytestReported(command)) || dbUnverifiedLine.MatchString(text) || dbNoTermUnverified(text) || run.Skipped > 0 && dbSkipRecord.MatchString(text)
 	switch {
 	case run.ExitCode != 0 || run.Failed > 0:
 		run.Status = "failed"
