@@ -210,9 +210,10 @@ var categoryGuidance = map[string]string{
 	"network_identifier": "IPv4 addresses or internal, controlled or document hostnames matched. Refer to the service by its logical role " +
 		"(for example 'the model gateway' or 'the document provider').",
 	"pii_or_identity": "Personal data (email addresses, phone, identity card or bank card numbers) matched. Remove the value and refer to people, teams or roles generically.",
-	"credential":      "Credential or token material matched. Delete it entirely and state only that a credential is required.",
-	"raw_identifier":  "Long raw identifiers, host paths or document IDs matched. Describe them generically or use the registered asset_ref handle.",
-	"format":          "The payload is not valid JSON. Return exactly one valid JSON object.",
+	"credential": "Credential or token material matched. Delete it entirely and state only that a credential is required. " +
+		"For CREDENTIAL_KEY_CONTEXT_DENIED the field name marks the credential: set that value to exactly [redacted].",
+	"raw_identifier": "Long raw identifiers, host paths or document IDs matched. Describe them generically or use the registered asset_ref handle.",
+	"format":         "The payload is not valid JSON. Return exactly one valid JSON object.",
 }
 
 // BriefByCategory groups rewrite feedback by rule category in a stable order
@@ -1749,6 +1750,8 @@ type arrayContainer struct {
 	// leading and compact cover only the leading reconstruction range.
 	leading string
 	compact string
+	// lead lists the fragments joined in compact.
+	lead []string
 }
 
 // fieldCollector gathers every inspectable node of a decoded JSON tree while
@@ -1776,7 +1779,7 @@ func (c *fieldCollector) container(path string, parts []string) arrayContainer {
 		c.joinedBytes += len(p) + 1
 	}
 	lead := boundReconParts(parts)
-	out := arrayContainer{path: path, leading: strings.Join(lead, " "), compact: strings.Join(lead, "")}
+	out := arrayContainer{path: path, leading: strings.Join(lead, " "), compact: strings.Join(lead, ""), lead: lead}
 	if c.joinedBytes > reconWindowMaxText {
 		c.exceeded = true
 		out.joined, out.parts = out.leading, lead
@@ -1945,7 +1948,7 @@ func collectFields(obj any, prefix string, c *fieldCollector) {
 						p = "$"
 					}
 					c.siblingRecons = append(c.siblingRecons, arrayContainer{
-						path: p, joined: spaced, compact: compact,
+						path: p, joined: spaced, compact: compact, lead: parts,
 					})
 				}
 			}
@@ -2148,6 +2151,43 @@ type textScope struct {
 	exempt *exemptValues
 }
 
+// dropSeamArtifacts removes the matches of a joined text that exist only
+// because complete fields touch each other; see recon_seams.go. A list under a
+// credential name is refused as a whole only when one of its elements is.
+func (g *Gate) dropSeamArtifacts(arr arrayContainer, key string, found []Violation) []Violation {
+	var seams seamText
+	opened, tried := false, false
+	open := func() bool {
+		if !tried {
+			seams, opened = openSeams(arr.lead, arr.compact, &g.knownRelPaths)
+			tried = true
+		}
+		return opened
+	}
+	out := make([]Violation, 0, len(found))
+	for _, v := range found {
+		switch v.RuleID {
+		case "HOST_ABS_PATH_DENIED":
+			if open() {
+				host, legacy := seamPathHit(seams.path, key, &g.knownRelPaths)
+				if !host && !(legacy && g.strictLegacySlash) {
+					continue
+				}
+			}
+		case "INLINE_CODE_EXCERPT_DENIED":
+			if open() && !seamCodeHit(seams.code) {
+				continue
+			}
+		case "CREDENTIAL_KEY_CONTEXT_DENIED":
+			if !slices.ContainsFunc(arr.lead, func(p string) bool { return !placeholderSecretValue(canonicalLexical(p)) }) {
+				continue
+			}
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
 // anchorSplitAcross reports whether an anchored 6-token source sequence occurs
 // in the leading range, or later in the range across an element boundary.
 func (g *Gate) anchorSplitAcross(arr arrayContainer) bool {
@@ -2339,8 +2379,7 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 		contextKey, isLeaf, netCtx, skipNgrams := scope.key, scope.leaf, scope.netCtx, scope.patternsOnly
 		firstNew := len(violations)
 		if contextKey != "" && sensitiveCredentialKey(contextKey) && !placeholderSecretValue(s) {
-			add(fp, "CREDENTIAL_KEY_CONTEXT_DENIED", "credential",
-				"Remove the credential value bound to this sensitive field name; state only that a credential exists.")
+			add(fp, "CREDENTIAL_KEY_CONTEXT_DENIED", "credential", credentialKeyHint)
 		}
 		if netCtx {
 			if ip, ok := packedIPv4(s); ok && ipv4RX.MatchString(ip) {
@@ -2372,7 +2411,8 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 		pathStarts := pathViolationStarts(pathInput, pathContext{key: contextKey})
 		if len(pathStarts) > 0 {
 			add(fp, "HOST_ABS_PATH_DENIED", "plan_a_boundary",
-				"Remove host or sandbox absolute paths (/work/..., /data00/..., /home/..., ~/..., C:\\...) in this field; use repo-relative paths without leading slash.", len(pathStarts))
+				"Remove host or sandbox absolute paths (/work/..., /data00/..., /home/..., ~/..., C:\\...) in this field; use repo-relative paths without leading slash. "+
+					"A bare directory behind a locating word ('located in pkg/core') is refused as well: name the component in words, or cite a file with its extension.", len(pathStarts))
 		} else if g.strictLegacySlash && legacyAbsPathRX.MatchString(boundaryText) {
 			add(fp, "PLAN_A_ABS_PATH_DENIED", "plan_a_boundary",
 				"Rewrite slash-joined terms (such as CJK/ascii/word) using '、' or spaces instead of '/', and remove any leading-slash paths in this field.", count(legacyAbsPathRX, boundaryText))
@@ -2562,12 +2602,18 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 	// range and suppresses a parent-level rule that an individual descendant
 	// leaf already reported, so split-fragment hits are attributed to the
 	// reconstruction range while intact fields keep exact leaf feedback.
-	scanReconstruction := func(fp, compactText, key string) {
+	scanReconstruction := func(arr arrayContainer) {
+		fp, key := arr.path, directMapKey(arr.path)
 		before := len(violations)
-		scanText(fp, compactText, textScope{key: key, patternsOnly: true, exempt: exempt})
-		added := append([]Violation(nil), violations[before:]...)
-		if len(added) == 0 {
-			return
+		scanText(fp, arr.compact, textScope{key: key, patternsOnly: true, exempt: exempt})
+		found := violations[before:]
+		added := g.dropSeamArtifacts(arr, key, found)
+		// A dropped match must not keep the sliding windows from reporting a
+		// real one under the same rule and path.
+		for _, v := range found {
+			if !slices.ContainsFunc(added, func(k Violation) bool { return k.RuleID == v.RuleID }) {
+				delete(seen, v.FieldPath+"\x00"+v.RuleID)
+			}
 		}
 		kept := violations[:before]
 		var keepAdded []Violation
@@ -2658,7 +2704,7 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 		// decoding run on the reconstruction. N-gram windows stay on the
 		// spaced join above.
 		if arr.compact != "" && arr.compact != arr.joined {
-			scanReconstruction(arr.path, arr.compact, directMapKey(arr.path))
+			scanReconstruction(arr)
 			for _, decoded := range decodeReadings(arr.compact, canon, canonicalRedecodeBlobs) {
 				scanText(arr.path, decoded, textScope{derived: true})
 			}
@@ -2676,7 +2722,7 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 	// base64/hex/path/canary fragments (E01/E03/E04/E05). Spaced token
 	// sequences across siblings are covered by the root cross-field scan.
 	for _, sib := range coll.siblingRecons {
-		scanReconstruction(sib.path, sib.compact, directMapKey(sib.path))
+		scanReconstruction(sib)
 		for _, decoded := range decodeReadings(sib.compact, canon, canonicalRedecodeBlobs) {
 			scanText(sib.path, decoded, textScope{derived: true})
 		}

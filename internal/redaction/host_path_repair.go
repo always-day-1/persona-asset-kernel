@@ -1,6 +1,7 @@
 package redaction
 
 import (
+	"path"
 	"regexp"
 	"sort"
 	"strings"
@@ -24,7 +25,8 @@ type HostPathRewriteFunc func(core, lineSuffix string) (replacement string, ok b
 // classifier (the HOST_ABS_PATH_DENIED detector, with ctxKey as the direct
 // field key) flags in s: a span whose tail is a registered genuine
 // repository-relative path collapses to that relative path, keeping a trailing
-// :line suffix. A flagged span without such a tail is left untouched (never
+// :line suffix, and a directory of the repository ("located in modules/mail")
+// is spelled "modules > mail". Any other flagged span is left untouched (never
 // masked with a placeholder) so model repair or fail-closed still applies.
 //
 // It never decides a verdict and never exempts anything: callers must re-run
@@ -46,8 +48,26 @@ func (g *Gate) RelativizeHostPaths(s, ctxKey string) (string, bool) {
 				return tail + lineSuffix, true
 			}
 		}
+		if lineSuffix == "" && g.knownRelPaths.holdsDirectory(folded) {
+			return strings.ReplaceAll(folded, "/", " > "), true
+		}
 		return "", false
 	})
+}
+
+// holdsDirectory reports whether dir is a run of whole directory names inside
+// a registered path. Root directories and sensitive names never qualify.
+func (x *relPathIndex) holdsDirectory(dir string) bool {
+	if !strings.Contains(dir, "/") || path.Clean(dir) != dir || strings.IndexByte("/~.", dir[0]) >= 0 ||
+		isKnownPathRootSegment(firstPathSegment(dir)) || isSensitivePathName(strings.ToLower(dir)) {
+		return false
+	}
+	for rel := range x.exact {
+		if strings.HasPrefix(rel, dir+"/") || strings.Contains(rel, "/"+dir+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // RewriteHostPaths applies a caller-supplied deterministic replacement only to

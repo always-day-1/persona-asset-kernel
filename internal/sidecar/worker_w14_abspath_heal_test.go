@@ -142,14 +142,22 @@ func TestW14FindingSiblingGlueVerifiedAnchorHealsZeroRewrite(t *testing.T) {
 	root, file := w14AnchorRepo(t)
 	g := w14AnchorGate(root, file)
 	policy := newRuntimePathPolicy(root, nil, "", false)
-	candidate := map[string]any{
-		"findings": []any{map[string]any{
-			"path":     "model/cache_key.go",
-			"lines":    "15-30",
-			"claim":    "prefix",
-			"verified": true,
-		}},
+	glued := func(claim string) map[string]any {
+		return map[string]any{
+			"findings": []any{map[string]any{
+				"path":     "model/cache_key.go",
+				"lines":    "15-30",
+				"claim":    claim,
+				"verified": true,
+			}},
+		}
 	}
+	// A plain word in front of a registered path is a natural seam.
+	if v := g.InspectJSON(glued("prefix")); !v.Passed {
+		t.Fatalf("complete neighbours must pass without any repair: %+v", v.Violations)
+	}
+	// A slash at the seam could be a split path and stays refused.
+	candidate := glued("prefix/")
 	before := g.InspectJSON(candidate)
 	if before.Passed {
 		t.Fatal("sibling-glue precondition must be blocked by the frozen gate")

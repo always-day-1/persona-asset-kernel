@@ -551,19 +551,19 @@ func InspectStructuralJSONWithRelPaths(raw []byte, set *RelPathSet) Verdict {
 	collectFields(decoded, "", &coll)
 	ex := collectExemptValues(coll.leaves)
 	for _, grp := range coll.siblingRecons {
-		scanStructuralJoined(grp.path, grp.compact, directMapKey(grp.path), rel, ex, add)
+		scanStructuralJoined(grp, rel, ex, add)
 		for _, dec := range decodeReadings(grp.compact, cb, canonicalRedecodeBlobs) {
 			scanStructuralText(grp.path, dec, "", false, rel, nil, add)
 		}
 	}
 	for _, arr := range coll.arrays {
-		scanStructuralJoined(arr.path, arr.compact, directMapKey(arr.path), rel, ex, add)
+		scanStructuralJoined(arr, rel, ex, add)
 		for _, dec := range decodeReadings(arr.compact, cb, canonicalRedecodeBlobs) {
 			scanStructuralText(arr.path, dec, "", false, rel, nil, add)
 		}
 	}
 	for _, rec := range coll.recons {
-		scanStructuralJoined(rec.path, rec.compact, directMapKey(rec.path), rel, ex, add)
+		scanStructuralJoined(rec, rel, ex, add)
 		for _, dec := range decodeReadings(rec.compact, cb, canonicalRedecodeBlobs) {
 			scanStructuralText(rec.path, dec, "", false, rel, nil, add)
 		}
@@ -637,8 +637,7 @@ func walkStructural(node any, path, key string, cb *canonBudget, netCtx bool, re
 	case string:
 		clean := canonicalLexical(v)
 		if sensitiveCredentialKey(key) && !placeholderSecretValue(clean) {
-			add(pathOrDollar(path), "CREDENTIAL_KEY_CONTEXT_DENIED", "credential",
-				"Remove the credential value bound to this sensitive field name; state only that a credential exists.")
+			add(pathOrDollar(path), "CREDENTIAL_KEY_CONTEXT_DENIED", "credential", credentialKeyHint)
 		}
 		if netCtx {
 			if ip, ok := packedIPv4(clean); ok && ipv4RX.MatchString(ip) {
@@ -776,7 +775,19 @@ func scanStructuralValue(fp, s, key string, netCtx bool, rel *relPathIndex, ex *
 
 // scanStructuralJoined scans fragments joined without a separator, on the text
 // and on its look-alike skeleton.
-func scanStructuralJoined(fp, s, key string, rel *relPathIndex, ex *exemptValues, add func(string, string, string, string, ...int)) {
+// Path matches that only exist because complete fields touch are dropped.
+func scanStructuralJoined(arr arrayContainer, rel *relPathIndex, ex *exemptValues, report func(string, string, string, string, ...int)) {
+	fp, s, key := arr.path, arr.compact, directMapKey(arr.path)
+	add := func(path, ruleID, category, hint string, occurrences ...int) {
+		if ruleID == "HOST_ABS_PATH_DENIED" {
+			if seams, ok := openSeams(arr.lead, arr.compact, rel); ok {
+				if host, _ := seamPathHit(seams.path, key, rel); !host {
+					return
+				}
+			}
+		}
+		report(path, ruleID, category, hint, occurrences...)
+	}
 	scanStructuralText(fp, s, key, false, rel, ex, add)
 	if skeleton := foldHomoglyphs(s); skeleton != s {
 		scanStructuralText(fp, skeleton, key, false, rel, ex, add)

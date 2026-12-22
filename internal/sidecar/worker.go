@@ -2653,6 +2653,12 @@ func applyDeterministicFeedbackRepairs(draft map[string]any, feedback []redactio
 // legacy slash normalization, so a host root can never be disguised as
 // '、'-joined prose.
 func applyDeterministicFeedbackRepairsWithGate(g *redaction.Gate, draft map[string]any, feedback []redaction.RewriteFeedbackItem, policies ...*runtimePathPolicy) (map[string]any, bool) {
+	if masked, rest, ok := applyCredentialPlaceholders(draft, feedback); ok {
+		if more, ok := applyDeterministicFeedbackRepairsWithGate(g, masked, rest, policies...); ok {
+			return more, true
+		}
+		return masked, true
+	}
 	if relativized, ok := applyHostPathRelativization(g, draft, feedback, policies...); ok {
 		if more, ok := applyDeterministicFeedbackRepairs(relativized, feedback); ok {
 			return more, true
