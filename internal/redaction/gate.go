@@ -2402,9 +2402,9 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 			add(fp, "DIFF_HUNK_DENIED", "raw_source",
 				"Remove unified diff headers and hunks in this field; summarize changed relative paths and behavior only.", count(diffHunkRX, s))
 		}
-		if code := keepGreekInitials(s, written); inlineCodeStmtRX.MatchString(code) {
+		if n := inlineCodeCount(keepGreekInitials(s, written)); n > 0 {
 			add(fp, "INLINE_CODE_EXCERPT_DENIED", "raw_source",
-				"Remove raw code statements (const/let/var assignments, func/function/def signatures, import/package declarations, return calls, or arrow blocks) in this field; cite relative path, symbol name, line range, and plain prose summary only.", count(inlineCodeStmtRX, code))
+				"Remove raw code statements (const/let/var assignments, func/function/def signatures, import/package declarations, return calls, arrow blocks, or if/for/while blocks in braces) in this field; cite relative path, symbol name, line range, and plain prose summary only.", n)
 		}
 		// Mask only exact static W3C SVG/XLink namespace attributes for the
 		// URL/path family. All other rules still inspect the canonical original.

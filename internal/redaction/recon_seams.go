@@ -195,7 +195,7 @@ func seamPathHit(texts []string, key string, rel *relPathIndex) (host, legacy bo
 }
 
 func seamCodeHit(texts []string) bool {
-	return slices.ContainsFunc(texts, inlineCodeStmtRX.MatchString)
+	return slices.ContainsFunc(texts, func(s string) bool { return inlineCodeCount(s) > 0 })
 }
 
 // CredentialPlaceholder is the value a repair stores under a credential field
