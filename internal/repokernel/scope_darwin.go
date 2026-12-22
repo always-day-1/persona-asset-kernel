@@ -175,11 +175,13 @@ func darwinReadlinkat(dirfd int, name string) (string, error) {
 
 // darwinParentMismatch reports whether dir no longer refers to the directory
 // currently linked at expectedDirPath (for example, it was concurrently
-// unlinked or swapped via rename/rmdir). On macOS APFS, mkdirat/openat/
-// renameat/unlinkat on a dirfd racing with concurrent rename/rmdir can return
-// transient EINVAL instead of ENOENT; verifying inode identity maps only real
-// concurrent-removal races to errScope without masking genuine invalid-argument
-// bugs.
+// unlinked or swapped via rename/rmdir) or whether parent identity cannot be
+// confirmed (nil handle, metadata stat failure, or non-directory). On macOS
+// APFS, mkdirat/openat/renameat/unlinkat on a dirfd racing with concurrent
+// rename/rmdir can return transient EINVAL instead of ENOENT; verifying inode
+// identity maps EINVAL to errScope only when the parent directory mismatches
+// or cannot be confirmed, without masking genuine invalid-argument bugs on a
+// confirmed intact parent.
 func darwinParentMismatch(dir *os.File, expectedDirPath string) bool {
 	if dir == nil {
 		return true
