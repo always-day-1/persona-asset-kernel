@@ -782,12 +782,12 @@ func buildDocEvidence(payload map[string]any, snap *dockernel.WorkspaceSnapshot,
 // testEvidence is the closed test-domain receipt. DBUnverified follows the
 // authoritative run: it is true when that run reported its database-backed
 // path was not exercised, and it stays true for an earlier skipped run unless
-// the authoritative run is a fresh, passing per-test run with zero skips (a
-// package-level or build-only run cannot show a hidden skip). DBSkippedRuns
-// keeps the count of every run that reported a skip.
+// the authoritative run is a fresh, passing per-test run with zero skips. It is
+// dbUnknown when that run could not have shown a skip (no per-test counts, or
+// passing output captured). DBSkippedRuns counts every run reporting a skip.
 type testEvidence struct {
 	Runs            int  `json:"runs"`
-	DBUnverified    bool `json:"db_unverified"`
+	DBUnverified    any  `json:"db_unverified"`
 	DBSkippedRuns   int  `json:"db_unverified_runs"`
 	StaleRuns       int  `json:"stale_runs"`
 	AuthoritativeDB bool `json:"authoritative_db_unverified"`
@@ -803,19 +803,23 @@ func buildTestEvidence(runs []llm.TestRunSummary) testEvidence {
 			ev.StaleRuns++
 		}
 	}
-	if len(runs) == 0 {
-		return ev
-	}
 	auth := selectAuthoritativeTestRun(runs)
 	ev.AuthoritativeDB = auth.DBUnverified
-	clearsHistory := auth.Status == "passed" && !auth.Stale && auth.CountUnit == "tests" && auth.Passed > 0 && auth.Skipped == 0
+	visible := auth.CountUnit == "tests" && !auth.OutputHidden
+	clearsHistory := visible && auth.Status == "passed" && !auth.Stale && auth.Passed > 0 && auth.Skipped == 0
 	ev.DBUnverified = ev.AuthoritativeDB || (ev.DBSkippedRuns > 0 && !clearsHistory)
+	if ev.DBUnverified == false && !visible {
+		ev.DBUnverified = dbUnknown
+	}
 	return ev
 }
 
 // dbUnverifiedGap is the fixed, content-free gap for a run whose tests did
 // not exercise a configured database.
 const dbUnverifiedGap = "测试输出显示数据库路径未实际执行（未配置数据库、跳过或提前返回），相关数据库行为与并发未验证，通过计数不代表真实数据库验证。"
+
+// dbUnknown is the db_unverified value of a run that could not show a skip.
+const dbUnknown, dbUnknownGap = "unknown", "测试命令未显示通过用例的输出，无法判断数据库路径是否被跳过，数据库验证状态未知；请用能显示通过用例输出的方式重跑（如 go test -v、cargo test -- --show-output、pytest -rP）。"
 
 // evidenceInputs carries the host facts one run can verify against.
 type evidenceInputs struct {
@@ -885,13 +889,15 @@ func applyEvidenceVerify(payload, meta map[string]any, in evidenceInputs) {
 		tests := buildTestEvidence(in.testRuns)
 		receipt["tests"] = tests
 		meta["db_unverified"] = tests.DBUnverified
-		if tests.DBUnverified {
+		if tests.DBUnverified == true {
 			downgradeOfflineTestRun(meta)
 			appendPayloadGap(payload, dbUnverifiedGap)
-			// A worker self-report cannot claim the database was exercised.
-			if _, claimed := payload["db_unverified"]; claimed {
-				payload["db_unverified"] = true
-			}
+		} else if ready, set := meta["verification_ready"]; set && ready == nil {
+			appendPayloadGap(payload, dbUnknownGap)
+		}
+		// A worker self-report cannot claim the database was exercised.
+		if claim, claimed := payload["db_unverified"]; claimed && claim != true && tests.DBUnverified != false {
+			payload["db_unverified"] = tests.DBUnverified
 		}
 	}
 	meta["evidence_verify"] = receipt
@@ -915,13 +921,6 @@ func downgradeOfflineTestRun(meta map[string]any) {
 		}
 		run.VerificationScope = testScopeOfflineDBUnverified
 		meta["test_run_summary"] = run
-	case *llm.TestRunSummary:
-		if run != nil {
-			if run.Status == "passed" {
-				run.Status = testStatusPassedOfflineOnly
-			}
-			run.VerificationScope = testScopeOfflineDBUnverified
-		}
 	case map[string]any:
 		if run["status"] == "passed" {
 			run["status"] = testStatusPassedOfflineOnly

@@ -182,7 +182,7 @@ func TestW2AEvidenceVerifyDBUnverified(t *testing.T) {
 		t.Fatalf("fixed db gap missing: %s", raw)
 	}
 	clean := map[string]any{}
-	applyEvidenceVerify(map[string]any{}, clean, evidenceInputs{mode: "code", hasTests: true, testRuns: []llm.TestRunSummary{{Category: "go_test", Status: "passed", Passed: 3}}})
+	applyEvidenceVerify(map[string]any{}, clean, evidenceInputs{mode: "code", hasTests: true, testRuns: []llm.TestRunSummary{{Category: "go_test", Status: "passed", Passed: 3, CountUnit: "tests"}}})
 	if clean["db_unverified"] != false {
 		t.Fatalf("a normal run must report db_unverified=false: %+v", clean)
 	}

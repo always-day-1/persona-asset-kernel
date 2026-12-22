@@ -38,7 +38,7 @@ type closureBlocker struct {
 type codeClosureEvaluation struct {
 	Changed           bool
 	Blockers          []closureBlocker
-	VerificationReady bool
+	VerificationReady any // see codeClosureReady
 }
 
 // codeClosureTestCategories are command categories that actually execute a
@@ -127,24 +127,19 @@ func classifyCodeTestRuns(runs []llm.TestRunSummary) (string, llm.TestRunSummary
 // no-change delivery judgement.
 func evaluateCodeClosure(harvest repokernel.HarvestScopeResult, runs []llm.TestRunSummary, synthesized, timedOut bool) codeClosureEvaluation {
 	ev := codeClosureEvaluation{
-		Changed:  len(harvest.ModifiedFiles) > 0,
-		Blockers: []closureBlocker{},
+		Changed:           len(harvest.ModifiedFiles) > 0,
+		Blockers:          []closureBlocker{},
+		VerificationReady: codeClosureReady(harvest, runs, synthesized, timedOut),
 	}
 	if !ev.Changed {
 		return ev
 	}
 	if synthesized || timedOut {
-		ev.Blockers = append(ev.Blockers, closureBlocker{
-			Code:      closureBlockerSession,
-			Retryable: true,
-		})
+		ev.Blockers = append(ev.Blockers, newClosureBlocker(closureBlockerSession, llm.TestRunSummary{}))
 	}
 	if code, obs := classifyCodeTestRuns(runs); code != "" {
 		ev.Blockers = append(ev.Blockers, newClosureBlocker(code, obs))
 	}
-	// Reuse the exact boolean contract already covered by unit tests so the
-	// structured blockers and verification_ready cannot drift apart.
-	ev.VerificationReady = codeClosureReady(harvest, runs, synthesized, timedOut)
 	return ev
 }
 

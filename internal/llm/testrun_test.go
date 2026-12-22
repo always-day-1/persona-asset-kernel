@@ -40,9 +40,9 @@ func TestSummarizeTestRunParsesCommonRunners(t *testing.T) {
 		{"go packages piped", "go_test", "ok  \tdemo/calc\t0.01s\nok  \tdemo/api\t0.02s\n?   \tdemo/cmd\t[no test files]\n", false,
 			TestRunSummary{Category: "go_test", Status: "passed", Passed: 2, CountUnit: "packages"}},
 		{"cargo", "cargo_test", "Exit code 101\nrunning 4 tests\ntest result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured\n\ntest result: ok. 2 passed; 0 failed; 1 ignored; 0 measured\n", true,
-			TestRunSummary{Category: "cargo_test", Status: "failed", ExitCode: 101, Passed: 5, Failed: 1, Skipped: 1, CountUnit: "tests"}},
+			TestRunSummary{Category: "cargo_test", Status: "failed", ExitCode: 101, Passed: 5, Failed: 1, Skipped: 1, CountUnit: "tests", OutputHidden: true}},
 		{"pytest", "pytest", "collected 5 items\n\n========= 4 passed, 1 skipped in 0.12s =========\n", false,
-			TestRunSummary{Category: "pytest", Status: "passed", Passed: 4, Skipped: 1, CountUnit: "tests"}},
+			TestRunSummary{Category: "pytest", Status: "passed", Passed: 4, Skipped: 1, CountUnit: "tests", OutputHidden: true}},
 		{"node tap", "node_test", "# tests 13\n# pass 12\n# fail 0\n# skipped 1\n", false,
 			TestRunSummary{Category: "node_test", Status: "passed", Passed: 12, Skipped: 1, CountUnit: "tests"}},
 		{"node plain", "node_test", "tests 12\npass 12\nfail 0\nskipped 0", false,
@@ -86,7 +86,7 @@ func TestParseAgentStreamRecordsContentFreeTestRuns(t *testing.T) {
 	if len(stream.TestRuns) != 2 {
 		t.Fatalf("expected 2 test runs, got %+v", stream.TestRuns)
 	}
-	want := TestRunSummary{Category: "cargo_test", Status: "failed", ExitCode: 101, Passed: 3, Failed: 1, CountUnit: "tests"}
+	want := TestRunSummary{Category: "cargo_test", Status: "failed", ExitCode: 101, Passed: 3, Failed: 1, CountUnit: "tests", OutputHidden: true}
 	if stream.TestRuns[1] != want || stream.TestRuns[0].Category != "go_test" || stream.TestRuns[0].Status != "passed" {
 		t.Fatalf("unexpected test runs %+v", stream.TestRuns)
 	}

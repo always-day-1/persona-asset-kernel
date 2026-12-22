@@ -25,6 +25,9 @@ type TestRunSummary struct {
 	// exercised (no DB configured, skipped or returned early). Passing counts
 	// from such a run never prove real database behavior.
 	DBUnverified bool `json:"db_unverified,omitempty"`
+	// OutputHidden marks a runner that captured the output of passing tests,
+	// so a silent skip inside them could not have been seen.
+	OutputHidden bool `json:"-"`
 	// Granularity of go test counts: TopLevelPassed and SubtestPassed split
 	// Passed (tests only, never summed across units); PackagesPassed counts
 	// "ok" package lines printed alongside. All stay zero when the output
@@ -177,6 +180,8 @@ func parseTestCounts(run *TestRunSummary, output string) {
 			run.Skipped += atoi(m[3])
 		}
 		run.CountUnit = "tests"
+		// --show-output prints two "successes:" headers per test binary.
+		run.OutputHidden = strings.Count(output, "\nsuccesses:\n") < 2*len(matches)
 		return
 	}
 	if cases := goTestCase.FindAllStringSubmatch(output, -1); cases != nil {
@@ -226,6 +231,7 @@ func parseTestCounts(run *TestRunSummary, output string) {
 	if line := pytestSummary.FindAllString(output, -1); line != nil {
 		addCountWords(run, line[len(line)-1])
 		run.CountUnit = "tests"
+		run.OutputHidden = !strings.Contains(output, "= PASSES =") // pytest -rP
 		return
 	}
 	if matches := tapCount.FindAllStringSubmatch(output, -1); matches != nil {

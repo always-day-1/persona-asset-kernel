@@ -923,9 +923,12 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest, lc *
 					deterministicMeta["stop_reason"] = out.Agent.StopReason
 				}
 			}
-			workerStatus, _ := parsedPayload["status"].(string)
-			closureReady := strings.EqualFold(strings.TrimSpace(workerStatus), "OK") &&
-				codeClosureReady(harvestRes, resp.AgentTestRuns, synthesized, timedOut)
+			closureEval = evaluateCodeClosure(harvestRes, resp.AgentTestRuns, synthesized, timedOut)
+			applyCodeClosureReceipt(deterministicMeta, closureEval)
+			closureReady := closureEval.VerificationReady
+			if !strings.EqualFold(strings.TrimSpace(fmt.Sprint(parsedPayload["status"])), "OK") || parsedPayload["db_unverified"] == true {
+				closureReady = false
+			}
 			if !publish {
 				// No persistent artifact exists in this mode: the harvested
 				// delta is destroyed with the copy. Never claim closure for a
@@ -934,8 +937,6 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest, lc *
 				appendPayloadGap(parsedPayload, codeDiscardedGap)
 			}
 			deterministicMeta["closure_ready"] = closureReady
-			closureEval = evaluateCodeClosure(harvestRes, resp.AgentTestRuns, synthesized, timedOut)
-			applyCodeClosureReceipt(deterministicMeta, closureEval)
 			evidence.codeRoot = workCopy
 			evidence.testRuns = resp.AgentTestRuns
 			evidence.hasTests = true
@@ -1638,13 +1639,18 @@ const testEnvSandboxIsolated = "sandbox_isolated"
 // authoritative test receipt passed with parsed counts, zero failures and no
 // later file edit. The caller also requires the worker's own status=OK. It
 // proves verification closure only, never requirement completeness: L1 still
-// owns the judgement on unmet deliverables.
-func codeClosureReady(harvest repokernel.HarvestScopeResult, runs []llm.TestRunSummary, synthesized, timedOut bool) bool {
+// owns the judgement on unmet deliverables. A green run yields false when its
+// database paths were skipped, nil (JSON null) when a skip was unobservable.
+func codeClosureReady(harvest repokernel.HarvestScopeResult, runs []llm.TestRunSummary, synthesized, timedOut bool) any {
 	if synthesized || timedOut || len(harvest.ModifiedFiles) == 0 || len(runs) == 0 {
 		return false
 	}
-	auth := selectAuthoritativeTestRun(runs)
-	return auth.Status == "passed" && !auth.Stale && auth.CountUnit != "" && auth.Failed == 0 && auth.Passed > 0
+	auth, db := selectAuthoritativeTestRun(runs), buildTestEvidence(runs).DBUnverified
+	green := auth.Status == "passed" && !auth.Stale && auth.CountUnit != "" && auth.Failed == 0 && auth.Passed > 0
+	if green && db == dbUnknown {
+		return nil
+	}
+	return green && db == false
 }
 
 // codeDiscardedGap is the truthful delivery gap recorded when code_publish is
