@@ -1,5 +1,12 @@
 # persona-asset-kernel：2 工具轻量 Sidecar + L2 原生 Worker 资产内核
 
+> **使用说明与边界提示（小范围试用口径）**
+> - **效果与开销预期**：不保证「外场模型统筹 + 内场模型执行」能达到完全原生外场模型的效果，部分场景会产生额外的内场 Token 消耗；按现阶段评测参考，综合表现约 **80～86 分**（满分 100）。
+> - **定位与合规声明**：仅作为开源插件与插件化架构思路，**不对合规做任何强保障**，请一律以所在组织的安全合规政策为准。
+> - **网络可用性前提**：在外部模型域名彻底拉闸的情况下，本方案仍然不可用。
+> - **当前支持范围**：宿主 Harness 支持 **Persona** 与 **BotMux**（L1 已覆盖 `Claude Code` / `Codex` / `agy` / `Pi`）；操作系统支持 **Linux**（`bwrap`）与 **macOS**（Seatbelt），暂不支持 Windows。
+> - **Agent 自包含使用指南**：外场 L1 Agent 无法读取组织内部文档时，直接阅读 [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md) 与 [skills/asset-kernel/SKILL.md](skills/asset-kernel/SKILL.md) 即可完成部署与调用。
+
 **结论**：`persona-asset-kernel` 将受控代码仓与受控云文档收口在**纯 2 工具轻量 Sidecar**（`list_assets` + `l2_worker_run`）之后。外部 L1 只凭逻辑句柄 `asset_ref` 派发任务；源码、文档正文与凭据留在隔离的 L2 原生 Worker 域内，所有回包经确定性 `OutboundRedactionGate` 强门禁放行或 fail-closed 拦截。
 
 详细架构与威胁模型见 [DESIGN.md](DESIGN.md)；BotMux 宿主隔离插件说明见 [integrations/botmux/README.md](integrations/botmux/README.md)。
