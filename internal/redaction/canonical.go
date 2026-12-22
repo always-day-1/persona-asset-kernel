@@ -160,7 +160,25 @@ func canonicalLexicalMapped(s string, track bool) (string, *offsetMap) {
 	if s == "" {
 		return s, nil
 	}
-	w := newLexWriter(len(s), track, nil)
+	s, m := foldLexicalRunes(s, track, nil)
+	decoded := false
+	for round := 0; round < canonMaxRounds; round++ {
+		next, nm := canonicalUnescapeOnce(s, track, m)
+		if next == s {
+			break
+		}
+		s, m, decoded = next, nm, true
+	}
+	// Decoding may have produced invisible characters of its own.
+	if decoded && strings.IndexFunc(s, isInvisibleRune) >= 0 {
+		return foldLexicalRunes(s, track, m)
+	}
+	return s, m
+}
+
+// foldLexicalRunes drops invisible characters and folds full-width slashes.
+func foldLexicalRunes(s string, track bool, prev *offsetMap) (string, *offsetMap) {
+	w := newLexWriter(len(s), track, prev)
 	for i := 0; i < len(s); {
 		r, size := utf8.DecodeRuneInString(s[i:])
 		from := i
@@ -175,19 +193,39 @@ func canonicalLexicalMapped(s string, track bool) (string, *offsetMap) {
 		}
 		w.rune(r, from, i)
 	}
-	s = w.b.String()
-	var m *offsetMap
-	if track {
-		m = &w.next
+	if !track {
+		return w.b.String(), nil
 	}
-	for round := 0; round < canonMaxRounds; round++ {
-		next, nm := canonicalUnescapeOnce(s, track, m)
-		if next == s {
-			break
+	return w.b.String(), &w.next
+}
+
+// hyphenateInvisible returns raw with the first invisible character between
+// two ASCII letters or digits written as "-". Normalization deletes invisible
+// characters, which rejoins a word they were inserted into; a soft hyphen that
+// took the place of a real one ("risk<SHY>engine") needs this second reading.
+// The rune count stays the same, so rune spans of the result fit raw.
+func hyphenateInvisible(raw string) string {
+	word := func(r rune) bool {
+		return r >= '0' && r <= '9' || r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z'
+	}
+	if strings.IndexFunc(raw, isInvisibleRune) < 0 {
+		return raw
+	}
+	runes := []rune(raw)
+	for i := 1; i < len(runes); i++ {
+		if !isInvisibleRune(runes[i]) || !word(runes[i-1]) {
+			continue
 		}
-		s, m = next, nm
+		end := i + 1
+		for end < len(runes) && isInvisibleRune(runes[end]) {
+			end++
+		}
+		if end < len(runes) && word(runes[end]) {
+			runes[i] = '-'
+		}
+		i = end - 1
 	}
-	return s, m
+	return string(runes)
 }
 
 // originalSpans translates rune spans of canonicalLexical(raw) into rune spans
@@ -221,12 +259,19 @@ func originalSpans(raw, canonical string, spans []FeedbackSpan) []FeedbackSpan {
 	return out
 }
 
-// foldCompatWidth folds full-width letters, digits, '@', '.', '-' and '_' and
-// the mathematical alphanumerics to ASCII, rune for rune. Full-width colons,
-// commas and brackets are ordinary CJK punctuation and stay untouched.
+// foldCompatWidth folds full-width letters, digits, '@', '.', '-' and '_', the
+// mathematical alphanumerics, and the typographic spaces and hyphens to ASCII,
+// rune for rune. Full-width colons, commas and brackets are ordinary CJK
+// punctuation and stay untouched, as does the em dash.
 func foldCompatWidth(s string) string {
 	fold := func(r rune) rune {
 		switch {
+		case r < 0xA0:
+			return r
+		case r == 0xA0, r >= 0x2000 && r <= 0x200A, r == 0x202F, r == 0x205F, r == 0x3000:
+			return ' '
+		case r >= 0x2010 && r <= 0x2013, r == 0x2212, r == 0xFE63:
+			return '-'
 		case r < 0xFF0D:
 			return r
 		case r >= 0xFF10 && r <= 0xFF19, r >= 0xFF21 && r <= 0xFF3A, r >= 0xFF41 && r <= 0xFF5A,

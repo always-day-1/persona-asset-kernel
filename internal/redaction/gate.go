@@ -495,15 +495,17 @@ var (
 
 	// Credential patterns (zero-tolerance). literals are lowercase substrings
 	// of which at least one occurs in every match; they keep the expensive
-	// expressions off text that cannot match.
+	// expressions off text that cannot match. Families with a distinctive
+	// prefix have no right word boundary: a character glued behind the token
+	// must not hide it.
 	credentialPatterns = []struct {
 		id       string
 		rx       *regexp.Regexp
 		literals []string
 	}{
 		{"CRED_PRIVATE_KEY", regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*` + `PRIVATE` + `\s+KEY-----`), []string{"-----"}},
-		{"CRED_GITHUB_PAT", regexp.MustCompile(`\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b`), []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"}},
-		{"CRED_AWS_KEY", regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`), []string{"akia", "asia"}},
+		{"CRED_GITHUB_PAT", regexp.MustCompile(`\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})`), []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"}},
+		{"CRED_AWS_KEY", regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}`), []string{"akia", "asia"}},
 		{"CRED_SK_KEY", regexp.MustCompile(`\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b`), []string{"sk-"}},
 		{"CRED_BEARER", regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._+/=-]{20,}`), []string{"bearer"}},
 		{"CRED_TENANT_TOKEN", regexp.MustCompile(`\b(?:t|u)-[a-z0-9]{20,}\b`), []string{"t-", "u-"}},
@@ -511,7 +513,7 @@ var (
 		{"CRED_SLACK_TOKEN", regexp.MustCompile(`\bxox[abeoprs]-[A-Za-z0-9-]{10,}|\bxapp-\d-[A-Za-z0-9-]{10,}`), []string{"xox", "xapp-"}},
 		{"CRED_GOOGLE_API_KEY", regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}|\bya29\.[0-9A-Za-z_-]{20,}|\bGOCSPX-[0-9A-Za-z_-]{20,}`), []string{"aiza", "ya29.", "gocspx-"}},
 		{"CRED_JWT", regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`), []string{"eyj"}},
-		{"CRED_VENDOR_TOKEN", regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{20,}|\b(?:sk|rk)_live_[A-Za-z0-9]{16,}|\b(?:sk|rk)_test_[A-Za-z0-9]{16,}|\bnpm_[A-Za-z0-9]{36}|\bhf_[A-Za-z0-9]{30,}|\bpypi-[A-Za-z0-9_-]{40,}|\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|\bLTAI[A-Za-z0-9]{16,24}\b|\bAKLT[A-Za-z0-9_-]{16,}`),
+		{"CRED_VENDOR_TOKEN", regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{20,}|\b(?:sk|rk)_live_[A-Za-z0-9]{16,}|\b(?:sk|rk)_test_[A-Za-z0-9]{16,}|\bnpm_[A-Za-z0-9]{36}|\bhf_[A-Za-z0-9]{30,}|\bpypi-[A-Za-z0-9_-]{40,}|\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|\bLTAI[A-Za-z0-9]{16,}|\bAKLT[A-Za-z0-9_-]{16,}`),
 			[]string{"glpat-", "_live_", "_test_", "npm_", "hf_", "pypi-", "sg.", "ltai", "aklt"}},
 	}
 
@@ -1615,7 +1617,8 @@ func tokenByteClass(s string, i int) (word, han bool, size int) {
 
 // indexData indexes structured data and trace records. Records rarely look
 // like code, so every line counts, and adjacent lines are joined so a
-// pretty-printed JSON object is fingerprinted across its short lines.
+// pretty-printed JSON object is fingerprinted across its short lines. A
+// numeric setting on a line of its own is also kept as a configuration fact.
 func (x *textIndexer) indexData(content string) {
 	lines := buildIndexedLines(content)
 	for i := range lines {
@@ -1625,6 +1628,9 @@ func (x *textIndexer) indexData(content string) {
 		}
 		if len(ln.norm) >= 42 {
 			x.dataSubstrings.addWithArena(ln.norm, &x.arena)
+		}
+		if h, ok := configFactLine(ln.raw); ok {
+			x.dataNgrams.add(h)
 		}
 		chunks := [1]string{ln.norm}
 		x.hashCode(chunks[:], x.codeWindow, 30, x.dataNgrams, nil)
@@ -1880,8 +1886,9 @@ func isFindingLines(obj map[string]any, key string) bool {
 
 // narrativeText concatenates the content-bearing string values of a node for
 // cross-object reconstruction, skipping short metadata keys and, on request,
-// finding line numbers.
-func narrativeText(v any, directKey string, skipLines bool) string {
+// finding line numbers. sawLines is set when v holds such line numbers, that
+// is, when the two readings of v can differ.
+func narrativeText(v any, directKey string, skipLines bool, sawLines *bool) string {
 	if directKey != "" && reconSkipKeys[normalizeKeyName(directKey)] {
 		return ""
 	}
@@ -1896,10 +1903,13 @@ func narrativeText(v any, directKey string, skipLines bool) string {
 		sort.Strings(keys)
 		parts := make([]string, 0, len(keys))
 		for _, k := range keys {
-			if skipLines && isFindingLines(t, k) {
-				continue
+			if (skipLines || !*sawLines) && isFindingLines(t, k) {
+				*sawLines = true
+				if skipLines {
+					continue
+				}
 			}
-			if s := narrativeText(t[k], k, skipLines); s != "" {
+			if s := narrativeText(t[k], k, skipLines, sawLines); s != "" {
 				parts = append(parts, s)
 			}
 		}
@@ -1907,7 +1917,7 @@ func narrativeText(v any, directKey string, skipLines bool) string {
 	case []any:
 		parts := make([]string, 0, len(t))
 		for _, item := range t {
-			if s := narrativeText(item, "", skipLines); s != "" {
+			if s := narrativeText(item, "", skipLines, sawLines); s != "" {
 				parts = append(parts, s)
 			}
 		}
@@ -2020,27 +2030,42 @@ func collectFields(obj any, prefix string, c *fieldCollector) {
 		// content-bearing claims across elements while dropping the short
 		// metadata fields used to interrupt token windows. Finding line numbers
 		// separate shards when kept but could carry digit shards themselves, so
-		// both readings are inspected.
+		// both readings are inspected. Without line numbers they are the same
+		// text, so the first one is reused.
 		if hasMapElement {
 			c.addSameKeyChains(p, v)
-			kept := ""
-			for _, skipLines := range []bool{false, true} {
+			sawLines := false
+			read := func(skipLines bool) []string {
 				parts := make([]string, 0, len(v))
 				for _, item := range v {
-					if s := narrativeText(item, "", skipLines); strings.TrimSpace(s) != "" {
+					if s := narrativeText(item, "", skipLines, &sawLines); strings.TrimSpace(s) != "" {
 						parts = append(parts, s)
 					}
 				}
-				if len(parts) < 2 {
-					continue
+				return parts
+			}
+			// addView adds one reading unless it is too short to hold anything
+			// or as long as the previous one: the second reading only leaves
+			// text out, so equal length means equal text.
+			previous := 0
+			addView := func(parts []string) {
+				size := len(parts) - 1
+				for _, p := range parts {
+					size += len(p)
 				}
-				if joined := strings.Join(parts, " "); len(joined) >= 12 && joined != kept {
-					kept = joined
+				if len(parts) >= 2 && size >= 12 && size != previous {
+					previous = size
 					c.recons = append(c.recons, c.container(p, parts))
 				}
-				if skipLines {
-					c.chains = append(c.chains, fragmentChain{path: p, kind: chainNarrative, parts: parts})
-				}
+			}
+			parts := read(false)
+			addView(parts)
+			if sawLines {
+				parts = read(true)
+				addView(parts)
+			}
+			if len(parts) >= 2 {
+				c.chains = append(c.chains, fragmentChain{path: p, kind: chainNarrative, parts: parts})
 			}
 		}
 	}
@@ -2477,7 +2502,7 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 			add(fp, "RAW_SOURCE_SUBSTRING_MATCH", "raw_source",
 				"Verbatim protected source code matched in this field; rewrite as abstract architectural prose without quoting code lines.")
 		}
-		if !g.knownRelPaths.isExact(s) && g.dataSubstrings.foundIn(normLower) {
+		if !g.knownRelPaths.isExact(s) && (g.dataSubstrings.foundIn(normLower) || !skipNgrams && g.quotesConfigFact(s)) {
 			add(fp, "RAW_DATA_RECORD_MATCH", "raw_trace",
 				"A verbatim structured data or execution-trace record matched in this field; report aggregates and anonymized item labels instead.")
 		}
@@ -2535,9 +2560,14 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 		}
 	}
 	// scanText normalizes a candidate and scans it. Text holding full-width or
-	// styled ASCII is scanned a second time in its folded form; the fold is
-	// rune for rune, so spans of either form map back the same way.
-	scanText := func(fp, rawText string, scope textScope) {
+	// styled ASCII is scanned a second time in its folded form, and text with
+	// invisible characters inside words also with a hyphen in their place. Both
+	// rewrites are rune for rune, so spans map back the same way.
+	var scanText func(fp, rawText string, scope textScope)
+	scanText = func(fp, rawText string, scope textScope) {
+		if hyphenated := hyphenateInvisible(rawText); hyphenated != rawText {
+			scanText(fp, hyphenated, scope)
+		}
 		s := canonicalLexical(rawText)
 		if s == "" {
 			return
@@ -2685,6 +2715,13 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 			func(h chainHit) { add(chain.path, h.id, h.category, h.hint) },
 			func(decoded string) { scanText(chain.path, decoded, textScope{derived: true}) })
 	}
+
+	// 3e. Tokens cut across fields of different objects.
+	scanSplitTokens(coll.leaves, canon, func(path string, h chainHit) {
+		if !slices.ContainsFunc(violations, func(v Violation) bool { return v.RuleID == h.id }) {
+			add(path, h.id, h.category, h.hint)
+		}
+	})
 
 	// 4. Cross-field joined scan (catches smuggling split across sibling keys).
 	if len(allTexts) > 1 {

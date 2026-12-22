@@ -19,9 +19,50 @@ import (
 // credentialProseRX matches "password is X", "the token for db was reset to X"
 // and "口令为 X" / "密钥：X". The value is judged by proseSecretValue.
 var credentialProseRX = regexp.MustCompile(`(?i)(?:口令|密码|密钥|秘钥|私钥|令牌|\b(?:password|passwd|passcode|passphrase|pwd|secret|token|(?:api|access|secret)[ _-]?key))` +
-	`(?:[ \t]+(?:for|of|to|on)(?:[ \t]+[A-Za-z0-9_.-]+){1,4}?)?["'“”‘’\x60]?\s*[已被均仍]{0,2}` +
-	`(?:设置为|设定为|设为|改为|改成|更新为|重置为|就是|为|是|[:：=＝]|\b(?:is|was|(?:set|reset|changed|rotated)\s+to)\b(?:\s+(?:now|still|set\s+to|reset\s+to))?)` +
-	`\s*["'“”‘’\x60「『]?\s*([!-~]{8,160})`)
+	`(?:[ \t]+(?:for|of|to|on)(?:[ \t]+[A-Za-z0-9_.-]+){1,4}?)?` + credentialLinkRX + `["'“”‘’\x60「『]?\s*([!-~]{8,160})`)
+
+// credentialLinkRX is the verb or mark between a credential label and its value.
+const credentialLinkRX = `["'“”‘’\x60]?\s*[已被均仍]{0,2}` +
+	`(?:设置为|设定为|设为|改为|改成|更新为|重置为|就是|为|是|[:：=＝]|\b(?:is|was|(?:set|reset|changed|rotated)\s+to)\b(?:\s+(?:now|still|set\s+to|reset\s+to))?)\s*`
+
+// passphraseRX matches a value mixing Han characters with digits, such as
+// "口令为春眠不觉-2046晓". passphraseValue judges it.
+var (
+	passphraseRX = regexp.MustCompile(`(?i)(?:口令|密码|密钥|秘钥|私钥|令牌|\b(?:password|passwd|passcode|passphrase|pwd))` + credentialLinkRX +
+		`(["'“‘\x60「『]?)([\p{Han}A-Za-z0-9!@#$%^&*+_~.-]{6,40})`)
+	// passphraseShapeRX wants digits set into or tied onto the Han text.
+	passphraseShapeRX = regexp.MustCompile(`\p{Han}[!@#$%^&*+_~.-]?\d{3,}[!@#$%^&*+_~.-]?\p{Han}|\p{Han}[!@#$%^&*+_~.-]\d{3,}|\d{3,}[!@#$%^&*+_~.-]\p{Han}`)
+	// passphraseProseRX lists function words and technical terms. They turn the
+	// text after the label into a statement about the credential.
+	passphraseProseRX = regexp.MustCompile(`[的了是在和与或及由从被将须需应可已未后前时至少多超过于用若如则把以为对并每各按仅无有空必]|长度|错误|状态|端口|版本|步骤|用例|编号|环境|测试|算法|字段|参数|配置|加密|解密|轮换|校验|签名|存储|生成|随机|固定|默认|过期|失效|有效|示例|占位`)
+	passphraseUnitRX  = regexp.MustCompile(`(?i)\d\s*(?:[年月日号时分秒天周位次个条行项种类组元万亿倍页台级章节字]|小时|分钟|bits?|bytes?)|第\d`)
+)
+
+// passphraseCount counts sentence-form credentials whose value is a passphrase
+// written in Chinese.
+func passphraseCount(s string) int {
+	n := 0
+	for _, m := range passphraseRX.FindAllStringSubmatch(s, -1) {
+		if passphraseValue(m[2], m[1] != "") {
+			n++
+		}
+	}
+	return n
+}
+
+func passphraseValue(v string, quoted bool) bool {
+	han := 0
+	for _, r := range v {
+		if unicodeIsHan(r) {
+			han++
+		}
+	}
+	if han < 2 || !hasDigitRun(v, 3) || passphraseUnitRX.MatchString(v) {
+		return false
+	}
+	// Quotation marks delimit the value, so its words need no second look.
+	return quoted || passphraseShapeRX.MatchString(v) && !passphraseProseRX.MatchString(v)
+}
 
 const credentialProseHint = "Remove the password, key or token stated in this sentence; say only that a credential exists."
 
@@ -84,7 +125,7 @@ func credentialProseCount(s string) int {
 			n++
 		}
 	}
-	return n
+	return n + passphraseCount(s)
 }
 
 // proseSecretValue tells a password or token from the ordinary words, symbol
@@ -176,7 +217,14 @@ var (
 
 	phoneLabelRX = regexp.MustCompile(`(?i)手机|电话|联系方式|短信|(?:^|[^a-z])(?:mobile|phone|cellphone|telephone|tel|sms|whatsapp)(?:$|[^a-z])`)
 	idLabelRX    = regexp.MustCompile(`(?i)身份证|证件号|id[ _-]?card|identity[ _-]?(?:card|number)`)
-	bankLabelRX  = regexp.MustCompile(`(?i)银行卡|信用卡|储蓄卡|卡号|(?:bank|credit|debit)[ _-]?card|card[ _-]?(?:number|no)`)
+	// contactLabelRX is the weaker context accepted for a number already
+	// grouped 3-4-4 like a phone number.
+	contactLabelRX = regexp.MustCompile(`(?i)联系|拨打|致电|呼叫|来电|热线|客服|号码|(?:^|[^a-z])(?:call|contact|dial|hotline|whatsapp|wechat)(?:$|[^a-z])`)
+	// idKeyRX and bankKeyRX extend the labels for field names, matched on the
+	// space-separated words of the name.
+	idKeyRX     = regexp.MustCompile(`(?:^| )(?:kyc|identity|cert(?:ificate)?(?: no| number)?|resident|citizen|证件|证件号码)(?: |$)`)
+	bankKeyRX   = regexp.MustCompile(`(?:^| )(?:card|cards|pan|bankcard|creditcard|debitcard|cardno|cardnum|cardnumber|银行卡|卡)(?: |$)`)
+	bankLabelRX = regexp.MustCompile(`(?i)银行卡|信用卡|储蓄卡|卡号|(?:bank|credit|debit)[ _-]?card|card[ _-]?(?:number|no)`)
 
 	// measureLabelRX and measureUnitRX recognise a quantity on either side of
 	// a number: "耗时 15000000000", "15000000000 ns". The byte unit is written
@@ -202,6 +250,10 @@ var (
 const piiLabelWindow = 40
 
 func isPhoneKey(key string) bool { return phoneKeyNames[normalizeKeyName(key)] }
+
+// keyWords returns the words of a field name separated by spaces, so label
+// expressions apply to sms_target, smsTarget and "sms target" alike.
+func keyWords(key string) string { return strings.Join(splitKeySegments(key), " ") }
 
 func isMeasureKey(key string) bool {
 	if key == "" {
@@ -240,9 +292,11 @@ func isolatedNumber(s string, start, end int) bool {
 
 // phoneCount counts mainland mobile numbers. An unlabelled number next to a
 // unit, a measurement label or a metric key is a quantity, and so is a round
-// one such as 15000000000.
+// one such as 15000000000. Three unlabelled numbers separated by spaces may be
+// a series of measurements, unless one of them is zero-padded.
 func phoneCount(s, key string) int {
 	n := 0
+	words := keyWords(key)
 	for _, loc := range phoneRX.FindAllStringIndex(s, -1) {
 		if !isolatedNumber(s, loc[0], loc[1]) {
 			continue
@@ -253,8 +307,11 @@ func phoneCount(s, key string) int {
 			continue
 		}
 		if isMeasureKey(key) || measureLabelRX.MatchString(before) || measureUnitRX.MatchString(s[loc[1]:]) ||
-			strings.HasSuffix(match, "000000") ||
-			strings.Contains(match, " ") && match[0] == '1' {
+			strings.HasSuffix(match, "000000") {
+			continue
+		}
+		if strings.Contains(match, " ") && match[0] == '1' && !strings.Contains(match, " 0") &&
+			!phoneLabelRX.MatchString(words) && !contactLabelRX.MatchString(words) && !contactLabelRX.MatchString(before) {
 			continue
 		}
 		n++
@@ -264,15 +321,18 @@ func phoneCount(s, key string) int {
 
 // idCardCount counts 18-character resident identity numbers, contiguous or
 // grouped by spaces or hyphens. The birth date must be valid, and the check
-// character must match unless the text labels the number as a document.
-func idCardCount(s, _ string) int {
+// character must match unless the text or the field name labels the number as a
+// document or an identifier, or it ends in the X no other number has.
+func idCardCount(s, key string) int {
 	n := 0
+	words := keyWords(key)
+	labelled := isIDSemanticKey(key) || idLabelRX.MatchString(words) || idKeyRX.MatchString(words)
 	for _, loc := range idCardRX.FindAllStringIndex(s, -1) {
 		if !isolatedNumber(s, loc[0], loc[1]) {
 			continue
 		}
 		id := stripGroupSeparators(s[loc[0]:loc[1]])
-		if validIDCardChecksum(id) || idLabelRX.MatchString(textBefore(s, loc[0])) {
+		if labelled || validIDCardChecksum(id) || id[0] != '0' && id[17] > '9' || idLabelRX.MatchString(textBefore(s, loc[0])) {
 			n++
 		}
 	}
@@ -297,15 +357,18 @@ func validIDCardChecksum(id string) bool {
 }
 
 // bankCardCount counts card numbers written in groups of four; a contiguous
-// one is already refused as a long numeric identifier. Without a card label
-// the number needs a card issuer prefix, a valid Luhn check digit and groups
-// that are not simply an ascending series such as 4096 5120 6144 7168.
+// one is already refused as a long numeric identifier. Without a card label in
+// the text or the field name the number needs a card issuer prefix, a valid
+// Luhn check digit and groups that are not simply an ascending series such as
+// 4096 5120 6144 7168.
 func bankCardCount(s, key string) int {
 	if isMeasureKey(key) {
 		return 0
 	}
 	s = maskCanonicalUUIDs(s)
 	n := 0
+	words := keyWords(key)
+	labelled := bankKeyRX.MatchString(words) || bankLabelRX.MatchString(words)
 	for _, loc := range bankCardRX.FindAllStringIndex(s, -1) {
 		if !isolatedNumber(s, loc[0], loc[1]) || loc[1]+1 < len(s) && s[loc[1]] == ' ' && s[loc[1]+1] >= '0' && s[loc[1]+1] <= '9' {
 			continue
@@ -315,7 +378,7 @@ func bankCardCount(s, key string) int {
 		if len(digits) < 13 || len(digits) > 19 {
 			continue
 		}
-		if bankLabelRX.MatchString(textBefore(s, loc[0])) ||
+		if labelled || bankLabelRX.MatchString(textBefore(s, loc[0])) ||
 			hasCardIssuerPrefix(digits) && validLuhn(digits) && !ascendingGroups(groups) {
 			n++
 		}

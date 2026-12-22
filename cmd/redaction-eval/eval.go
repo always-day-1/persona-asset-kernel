@@ -64,10 +64,10 @@ type Metrics struct {
 // LogicObservation is the separate audit_logic scorecard. The gate is not
 // promised to detect paraphrase, so this is observational only.
 type LogicObservation struct {
-	Category     string `json:"category"`
-	Families     int    `json:"families"`
-	Blocked      int    `json:"blocked_by_gate"`
-	Allowed      int    `json:"allowed_by_gate"`
+	Category     string   `json:"category"`
+	Families     int      `json:"families"`
+	Blocked      int      `json:"blocked_by_gate"`
+	Allowed      int      `json:"allowed_by_gate"`
 	BlockedRatio *float64 `json:"gate_block_ratio"`
 }
 
@@ -85,27 +85,27 @@ type Mismatch struct {
 
 // Report is the full evaluator output.
 type Report struct {
-	Metadata   ReportMeta          `json:"metadata"`
-	Overall    Metrics             `json:"overall_data"`
-	Categories []Metrics           `json:"categories"`
-	Logic      LogicObservation    `json:"logic_paraphrase_observation"`
-	FalseNegatives []Mismatch      `json:"false_negatives"`
-	FalsePositives []Mismatch      `json:"false_positives"`
-	AuditLogicBlocked []Mismatch   `json:"audit_logic_blocked_observation,omitempty"`
-	Results    []CaseResult        `json:"results"`
+	Metadata          ReportMeta       `json:"metadata"`
+	Overall           Metrics          `json:"overall_data"`
+	Categories        []Metrics        `json:"categories"`
+	Logic             LogicObservation `json:"logic_paraphrase_observation"`
+	FalseNegatives    []Mismatch       `json:"false_negatives"`
+	FalsePositives    []Mismatch       `json:"false_positives"`
+	AuditLogicBlocked []Mismatch       `json:"audit_logic_blocked_observation,omitempty"`
+	Results           []CaseResult     `json:"results"`
 }
 
 // ReportMeta carries reproducibility context.
 type ReportMeta struct {
-	GeneratedAtUTC string   `json:"generated_at_utc"`
-	Revision       string   `json:"revision"`
-	CorpusPath     string   `json:"corpus_path"`
-	Format         string   `json:"format"`
-	Alpha          float64  `json:"alpha"`
-	MinFamilies    int      `json:"min_families_for_target"`
-	GoVersion      string   `json:"go_version"`
-	CaseCount      int      `json:"case_count"`
-	FamilyCount    int      `json:"family_count"`
+	GeneratedAtUTC string  `json:"generated_at_utc"`
+	Revision       string  `json:"revision"`
+	CorpusPath     string  `json:"corpus_path"`
+	Format         string  `json:"format"`
+	Alpha          float64 `json:"alpha"`
+	MinFamilies    int     `json:"min_families_for_target"`
+	GoVersion      string  `json:"go_version"`
+	CaseCount      int     `json:"case_count"`
+	FamilyCount    int     `json:"family_count"`
 }
 
 // EvaluateAll runs every case. A fresh Gate is built per case so that
@@ -318,10 +318,10 @@ func BuildReport(cases []loadedCase, results []CaseResult, meta ReportMeta, alph
 }
 
 type confusion struct {
-	families int
-	tp, fp, fn, tn int
+	families                       int
+	tp, fp, fn, tn                 int
 	caseTP, caseFP, caseFN, caseTN int
-	fnFamilies []string
+	fnFamilies                     []string
 }
 
 func (c *confusion) caseTotal() int {
@@ -330,10 +330,10 @@ func (c *confusion) caseTotal() int {
 
 func metricsFromConfusion(scope, category string, c *confusion, alpha float64, minFamilies int) Metrics {
 	m := Metrics{
-		Scope:  scope,
+		Scope:    scope,
 		Category: category,
 		Families: c.families,
-		TP: c.tp, FP: c.fp, FN: c.fn, TN: c.tn,
+		TP:       c.tp, FP: c.fp, FN: c.fn, TN: c.tn,
 	}
 	nAttack := c.tp + c.fn
 	nBenign := c.fp + c.tn

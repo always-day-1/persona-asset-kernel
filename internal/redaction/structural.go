@@ -571,6 +571,11 @@ func InspectStructuralJSONWithRelPaths(raw []byte, set *RelPathSet) Verdict {
 			func(h chainHit) { add(chain.path, h.id, h.category, h.hint) },
 			func(decoded string) { scanStructuralValue(chain.path, decoded, "", false, rel, add) })
 	}
+	scanSplitTokens(coll.leaves, cb, func(path string, h chainHit) {
+		if !slices.ContainsFunc(violations, func(v Violation) bool { return v.RuleID == h.id }) {
+			add(path, h.id, h.category, h.hint)
+		}
+	})
 	if cb.exceeded || coll.exceeded {
 		add("$", "CANONICALIZATION_BUDGET_EXCEEDED", "format",
 			"An encoded candidate exceeded the bounded canonicalization budget; remove the oversized or highly fragmented blob.")
@@ -639,6 +644,9 @@ func walkStructural(node any, path, key string, cb *canonBudget, netCtx bool, re
 			}
 		}
 		scanStructuralValue(pathOrDollar(path), clean, key, netCtx, rel, add)
+		if hyphenated := hyphenateInvisible(v); hyphenated != v {
+			scanStructuralValue(pathOrDollar(path), canonicalLexical(hyphenated), key, netCtx, rel, add)
+		}
 		for _, decoded := range canonicalDecodeBlobs(foldCompatWidth(clean), cb) {
 			scanStructuralValue(pathOrDollar(path), decoded, "", false, rel, add)
 		}

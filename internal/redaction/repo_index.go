@@ -71,7 +71,7 @@ const (
 
 // indexFormatVersion bumps whenever the fingerprint format/hash semantics or
 // classification rules change. It participates in the cache key.
-const indexFormatVersion = "wp4-index-v2"
+const indexFormatVersion = "wp4-index-v3"
 
 var (
 	sourceClassExts = map[string]bool{

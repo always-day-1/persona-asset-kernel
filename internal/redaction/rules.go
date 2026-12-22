@@ -137,8 +137,43 @@ func longNumericCount(s string) int {
 	// A complete canonical 8-4-4-4-12 UUID (including one whose final
 	// segment is 12 digits) is an identifier format, not a bare numeric ID.
 	// The 40-hex git SHA rule is unaffected because a UUID contains dashes.
-	s = maskCanonicalUUIDs(s)
+	s = maskRoundQuantities(maskCanonicalUUIDs(s))
 	return len(longNumericRX.FindAllStringIndex(s, -1)) + gluedLongNumericCount(s)
+}
+
+var (
+	// roundQuantityRX matches a 12 to 15 digit byte or time quantity of at most
+	// five significant digits, such as "128000000000 bytes". Letters may touch
+	// either end, because sibling fields are also judged as one glued text.
+	roundQuantityRX = regexp.MustCompile(`(?i)(^|[^0-9_.,\-])([1-9]\d{0,4}0{6,14})(\s+(?:bytes?|[nmµμ]s|us(?:$|[^a-z])|nanosec|microsec|millisec)|\s*(?:字[节]|[毫微纳]秒))`)
+	// quantityIDLabelRX marks a number as an identifier despite its unit.
+	quantityIDLabelRX = regexp.MustCompile(`(?i)(?:(?:^|[^a-z])(?:[a-z]*id|trace|log|order|account|card|serial|no)|编号|单号|账号|帐号|卡号|订单|流水|日志|工号|标识)[^0-9A-Za-z]{0,6}$`)
+)
+
+// maskRoundQuantities blanks round quantities before the long number rule. The
+// unit alone proves nothing, since anyone can append it to an identifier. What
+// makes the exemption safe is the value: with fewer significant digits than
+// StructuralIDMinDigits it holds less than the shortest number the gate treats
+// as an identifier, and an exact identifier stays refused whatever follows it.
+func maskRoundQuantities(s string) string {
+	if !strings.Contains(s, "000000") {
+		return s
+	}
+	var b strings.Builder
+	last := 0
+	for _, m := range roundQuantityRX.FindAllStringSubmatchIndex(s, -1) {
+		if n := m[5] - m[4]; n < StructuralUnknownMinDigits || n > 15 || quantityIDLabelRX.MatchString(textBefore(s, m[4])) {
+			continue
+		}
+		b.WriteString(s[last:m[4]])
+		b.WriteByte('0')
+		last = m[5]
+	}
+	if last == 0 {
+		return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
 }
 
 func regexCount(rx *regexp.Regexp) func(string) int {
