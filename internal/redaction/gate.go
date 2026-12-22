@@ -2370,6 +2370,9 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 	for _, kl := range coll.keyLeaves {
 		checkStructuralKeyDigits(kl.text, kl.path, add)
 	}
+	for _, path := range nestedCredentialPaths(decoded) {
+		add(path, "CREDENTIAL_KEY_CONTEXT_DENIED", "credential", nestedCredentialHint)
+	}
 
 	// 2. Per-field deterministic checks (exact JSON field path!).
 	var allTexts []string

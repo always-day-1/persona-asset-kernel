@@ -544,6 +544,9 @@ func InspectStructuralJSONWithRelPaths(raw []byte, set *RelPathSet) Verdict {
 
 	cb := &canonBudget{}
 	walkStructural(decoded, "", "", cb, false, rel, add)
+	for _, path := range nestedCredentialPaths(decoded) {
+		add(path, "CREDENTIAL_KEY_CONTEXT_DENIED", "credential", nestedCredentialHint)
+	}
 
 	// Cross-field reconstruction parity with the Gate: same-parent sibling
 	// compact/spaced joins, string arrays and object-array claims.
