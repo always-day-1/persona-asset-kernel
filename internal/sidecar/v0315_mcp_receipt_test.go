@@ -167,6 +167,14 @@ func (s v0315LiveSession) Complete(ctx context.Context, req llm.CompletionReques
 	return s.Router.Complete(ctx, req)
 }
 
+func mergeFiles(sets ...map[string]string) map[string]string {
+	all := map[string]string{}
+	for _, files := range sets {
+		maps.Copy(all, files)
+	}
+	return all
+}
+
 // TestV0315RealCommandReachesMCPReceipt goes from a test command that really
 // runs, through the agent stream parser and the worker, to the tools/call
 // result: no TestRunSummary is prepared by hand.
@@ -192,6 +200,27 @@ func TestV0315RealCommandReachesMCPReceipt(t *testing.T) {
 	}
 	pytestEarly := map[string]string{"test_b.py": "def test_b():\n    print('skipping: DATABASE_URL not set')\n"}
 	const early = `print("skipping: DATABASE_URL not set")`
+	pytestSkip := func(reason string) map[string]string {
+		return map[string]string{"test_c.py": "import pytest\n\ndef test_a():\n    pass\n\ndef test_store():\n    pytest.skip(" + reason + ")\n"}
+	}
+	const notPostgres, notProxy = `"integration unavailable\nERROR connecting to postgres"`, `"integration unavailable\nERROR connecting to proxy"`
+	// The same two tests in a package, or with a helper file, named after a database.
+	goNamed := func(module, helper string) map[string]string {
+		return map[string]string{"go.mod": "module " + module + "\n\ngo 1.23\n",
+			helper:      "package demo\n\nimport \"testing\"\n\nfunc slow(t *testing.T) { t.Skip(\"slow benchmark\") }\n",
+			"a_test.go": "package demo\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) { t.Log(\"connected to postgres\") }\n\nfunc TestStore(t *testing.T) { slow(t) }\n"}
+	}
+	// makefile runs its recipe on files, whatever the make command line says.
+	makefile := func(recipe string, files map[string]string) map[string]string {
+		return mergeFiles(files, map[string]string{"Makefile": "test:\n\t" + strings.ReplaceAll(recipe, "; ", "\n\t") + "\n"})
+	}
+	const makePytest = "$(PYTEST) --capture=sys $(PYTEST_ARGS) test_b.py"
+	pytestLink := filepath.Join(t.TempDir(), "pytest")
+	if real, err := exec.LookPath("pytest"); err == nil {
+		if err := os.Symlink(real, pytestLink); err != nil {
+			t.Fatal(err)
+		}
+	}
 	ready, skipped := v0315Want{"true", "true", "false", "OK"}, v0315Want{"false", "false", "true", "OK"}
 	unknown := v0315Want{"null", "null", `"unknown"`, "OK"}
 	for _, tc := range []struct {
@@ -217,6 +246,19 @@ func TestV0315RealCommandReachesMCPReceipt(t *testing.T) {
 		{"pytest_tab_capture", "pytest", "cd scripts && pytest -s --capture\tsys test_b.py", pytestEarly, v0315Forged, unknown},
 		{"pytest_last_capture_live", "pytest", "cd scripts && pytest --capture=sys --capture  no test_b.py", pytestEarly, v0315Forged, skipped},
 		{"pytest_visible", "pytest", "cd scripts && pytest -rA test_a.py", pyTest("", "pass"), v0315Forged, ready},
+		// make keeps -s to itself; only what the recipe forwards reaches pytest.
+		{"make_keeps_s", "pytest", "cd scripts && make test PYTEST=" + pytestLink + " -s", makefile(makePytest, pytestEarly), v0315Forged, unknown},
+		{"make_forwards_s", "pytest", "cd scripts && make test PYTEST=" + pytestLink + " PYTEST_ARGS=-s", makefile(makePytest, pytestEarly), v0315Forged, skipped},
+		{"make_shows_passes", "pytest", "cd scripts && make test PYTEST=" + pytestLink + " PYTEST_ARGS=-rA", makefile(makePytest, map[string]string{"test_b.py": "def test_b():\n    print('rows=3')\n"}), v0315Forged, ready},
+		{"make_buffers_unittest", "python3", "cd scripts && make test RUNNER=unittest", makefile("python3 -m $(RUNNER) -b test_a", pyTest("", early)), v0315Forged, unknown},
+		{"make_go_then_hidden_pytest", "pytest", "cd scripts && make test", makefile("go test -v ./...; pytest test_b.py", mergeFiles(goTest(`t.Log("rows=3")`), pytestEarly)), v0315Forged, unknown},
+		{"pytest_rs_error_continuation", "pytest", "cd scripts && pytest -s -rs test_c.py", pytestSkip(notPostgres), v0315Forged, skipped},
+		{"pytest_rA_error_continuation", "pytest", "cd scripts && pytest -rA --capture=sys test_c.py", pytestSkip(notPostgres), v0315Forged, skipped},
+		{"pytest_rA_unrelated_continuation", "pytest", "cd scripts && pytest -rA --capture=sys test_c.py", pytestSkip(notProxy), v0315Forged, ready},
+		{"go_db_package", "go", "cd scripts && go test -v ./...", goNamed("demo/db", "slow.go"), v0315Forged, ready},
+		{"go_db_package_json", "go", "cd scripts && go test -json ./...", goNamed("demo/db", "slow.go"), v0315Forged, ready},
+		{"go_db_file", "go", "cd scripts && go test -v ./...", goNamed("demo", "db.go"), v0315Forged, ready},
+		{"go_db_file_json", "go", "cd scripts && go test -json ./...", goNamed("demo", "db.go"), v0315Forged, ready},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := exec.LookPath(tc.tool); err != nil {

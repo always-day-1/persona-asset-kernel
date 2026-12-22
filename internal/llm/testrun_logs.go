@@ -1,0 +1,143 @@
+package llm
+
+import (
+	"encoding/json"
+	"regexp"
+	"strings"
+)
+
+// The log of each framework is read by its own rules, because a line that
+// opens a record in one is plain text in another: go test as events, whether
+// printed with -v or -json, and pytest by the records of its summary.
+
+// goEvent is one step of a go test run, as go test -json reports it.
+type goEvent struct {
+	Action, Package, ImportPath, Test, Output string
+	decoded                                   bool // read from -json, not derived from -v
+}
+
+// goLogContinued indents every line of a log message after its first.
+const goLogContinued = "        "
+
+var (
+	goActions = regexp.MustCompile(`^(?:start|run|pause|cont|pass|bench|fail|output|skip|attr|artifacts|build-output|build-fail)$`)
+	// goMark is a marker of go test -v, which always ends its line.
+	goMark = regexp.MustCompile(`(?:=== (RUN|PAUSE|CONT|NAME) +(\S+)|--- (PASS|FAIL|SKIP): (\S+) \(\d+\.\d+s\))\s*$`)
+	// goLogLocation is the source position before a log message.
+	goLogLocation = regexp.MustCompile(`( {4})\S+\.go:\d+: `)
+
+	// pytestSkipRecord opens a skip of the summary, folded or by test.
+	pytestSkipRecord = regexp.MustCompile(`(?m)^(?:SUBSKIPPED.*|SKIPPED) (?:\[\d+\] |\S+::)`)
+	// pytestRecord is any other summary record: a test and, unless it passed, a message.
+	pytestRecord  = regexp.MustCompile(`^(?:(PASSED)|(FAILED|ERROR|XFAIL|XPASS)) (?:\S+::[^\s\[]+|\S+\.py)(?:\[.*\])?( - .*)?$`)
+	pytestQuiet   = regexp.MustCompile(`(?m)^\d+ (?:passed|failed|skipped|errors?|xfailed|xpassed|deselected)\b.* in [0-9.]+s`)
+	pytestCounted = map[string]string{"PASSED": " passed", "FAILED": " failed", "ERROR": " error", "XFAIL": " xfailed", "XPASS": " xpassed"}
+)
+
+// goEvents decodes the events of go test -json. Every other line is read as
+// go test -v, whose markers name the test that the following output belongs to.
+func goEvents(output string) (events []goEvent) {
+	test, ended, logging := "", false, false
+	for _, line := range strings.SplitAfter(output, "\n") {
+		var event goEvent
+		if strings.HasPrefix(line, "{") && json.Unmarshal([]byte(line), &event) == nil && goActions.MatchString(event.Action) && event.Package+event.ImportPath != "" {
+			event.Output, event.decoded = ansiEscapeRX.ReplaceAllString(event.Output, ""), true
+			events = append(events, event)
+			continue
+		}
+		m := goMark.FindStringSubmatch(line)
+		before := line // the output, possibly unterminated, that precedes a marker
+		if m != nil {
+			before = line[:len(line)-len(m[0])]
+			// A log message may quote a marker, on its first line or on a
+			// continuation line, indented deeper than the result of that test.
+			quoted := logging && strings.HasPrefix(before, goLogContinued) && (m[1] != "" || len(before) > 4*strings.Count(m[4], "/"))
+			if quoted || goLogLocation.MatchString(before) {
+				before, m = line, nil
+			}
+		}
+		event = goEvent{Action: "output", Test: test, Output: before}
+		if ended && !strings.HasPrefix(line, " ") { // go before 1.14 logs below the result
+			event.Test = ""
+		}
+		events = append(events, event)
+		if m != nil {
+			test, ended = m[2]+m[4], m[3] != ""
+			events = append(events, goEvent{Action: strings.ToLower(m[1] + m[3]), Test: test, Output: m[0]})
+		}
+		logging = goLogLocation.MatchString(before) || logging && m == nil && strings.HasPrefix(line, goLogContinued)
+	}
+	return events
+}
+
+// goLog returns what a run printed, package by package and without source
+// positions, and whether the name or the log of a skipped test names a database,
+// in any wording. JSON keys, package and file names are never part of it.
+func goLog(events []goEvent) (text string, skipNamesDB bool) {
+	type key struct{ pkg, test string }
+	var packages []string
+	printed, logs, skipped := map[string]*strings.Builder{}, map[key]*strings.Builder{}, map[key]bool{}
+	settle := func(k key) {
+		if skipped[k] {
+			skipNamesDB = skipNamesDB || dbNamed.MatchString(k.test) || logs[k] != nil && dbNamed.MatchString(goLogLocation.ReplaceAllString(logs[k].String(), "$1"))
+		}
+		delete(logs, k)
+		delete(skipped, k)
+	}
+	for _, event := range events {
+		k := key{event.Package + event.ImportPath, event.Test}
+		if printed[k.pkg] == nil {
+			printed[k.pkg] = &strings.Builder{}
+			packages = append(packages, k.pkg)
+		}
+		printed[k.pkg].WriteString(event.Output)
+		if k.test == "" {
+			continue
+		}
+		switch event.Action {
+		case "run": // the same name in another package or -count round
+			settle(k)
+		case "skip":
+			skipped[k] = true
+		case "output":
+			if logs[k] == nil {
+				logs[k] = &strings.Builder{}
+			}
+			logs[k].WriteString(event.Output)
+		}
+	}
+	for k := range skipped {
+		settle(k)
+	}
+	for _, pkg := range packages {
+		text += printed[pkg].String() + "\n"
+	}
+	return goLogLocation.ReplaceAllString(text, "$1"), skipNamesDB
+}
+
+// pytestSkipNamesDB reports whether a skip reason in the pytest summary names
+// a database. Reasons are printed raw, so any line after the first skip may
+// continue one, unless it is a record of another outcome and the closing line
+// counted that outcome.
+func pytestSkipNamesDB(output string) bool {
+	closings, start := pytestSummary.FindAllStringIndex(output, -1), 0
+	if closings == nil {
+		closings = pytestQuiet.FindAllStringIndex(output, -1)
+	}
+	for _, at := range append(closings, []int{len(output), len(output)}) {
+		section, closing := output[start:at[0]], output[at[0]:at[1]]
+		start = at[1]
+		first := pytestSkipRecord.FindStringIndex(section)
+		if first == nil {
+			continue
+		}
+		for _, line := range strings.Split(section[first[0]:], "\n") {
+			record := pytestRecord.FindStringSubmatch(line)
+			real := record != nil && strings.Contains(" "+closing, pytestCounted[record[1]+record[2]]) && (record[1] == "" || record[3] == "")
+			if !real && dbNamed.MatchString(line) {
+				return true
+			}
+		}
+	}
+	return false
+}

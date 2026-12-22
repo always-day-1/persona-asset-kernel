@@ -1,6 +1,10 @@
 package llm
 
-import "testing"
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
 
 // "no <DB term>" success reports must not be read as an unexercised database.
 func TestW3DBNoTermSuccessOutputNotFlagged(t *testing.T) {
@@ -89,6 +93,72 @@ func TestDBVocabularyIsSharedByEveryRule(t *testing.T) {
 		} {
 			if summarizeTestRun("t", out, false).DBUnverified {
 				t.Errorf("%s flagged in %q", term, out)
+			}
+		}
+	}
+}
+
+// pytest prints reasons raw, so a line of one can look like another record.
+// The closing counts, and the shape of a record, tell them apart.
+func TestPytestSkipReasonRecords(t *testing.T) {
+	const skip, closing = "=== short test summary info ===\nSKIPPED [1] a.py:3: integration unavailable\n", "=== 1 passed, 1 skipped in 0.01s ===\n"
+	for out, want := range map[string]bool{
+		skip + "ERROR connecting to postgres\n" + closing:                                                       true,
+		skip + "FAILED to reach redis\n" + closing:                                                              true,
+		skip + "ERROR a.py::test_x - postgres down\n" + closing:                                                 true, // no error was counted
+		skip + "PASSED a.py::test_x needs postgres\n" + closing:                                                 true,
+		skip + "PASSED a.py::test_x - needs postgres\n" + closing:                                               true,
+		skip + "PASSED a.py::test_x\n=== setup ===\n--- PASS: T\npostgres\n" + closing:                          true,
+		skip + "ERROR connecting to proxy\n" + closing:                                                          false,
+		skip + "PASSED a.py::test_x[a postgres b]\n" + closing:                                                  false,
+		skip + closing + "postgres stopped\n":                                                                   false,
+		skip + "XFAIL a.py::test_x - postgres flake\n=== 1 passed, 1 skipped, 1 xfailed in 0.01s ===\n":         false,
+		skip + "ERROR a.py - postgres\nFAILED a.py::t - redis\n=== 1 failed, 1 skipped, 1 error in 0.01s ===\n": false,
+		"SUBSKIPPED[a b] [1] a.py:3: integration\npostgres\n" + closing:                                         true,
+		"SKIPPED [1] a.py:3: slow\nPASSED a.py::test_x[postgres]\n1 passed, 1 skipped in 0.01s\n":               false,
+	} {
+		if got := summarizeTestRun("pytest", out, false).DBUnverified; got != want {
+			t.Errorf("db=%v want %v for %q", got, want, out)
+		}
+	}
+}
+
+// The same run gives the same verdict with -v and -json. A package, a file or
+// a JSON key named after a database says nothing about the skipped test.
+func TestGoTextAndJSONAgree(t *testing.T) {
+	type event struct{ Action, Package, Test, Output string }
+	for _, tc := range []struct {
+		name, log string // what TestStore logs before it is skipped
+		want      bool
+	}{
+		{"unrelated", "    db.go:7: slow benchmark\n", false},
+		{"unrelated_after_partial_stdout", "loading    db.go:7: slow benchmark\n", false},
+		{"multi_line", "    db.go:7: integration unavailable\n        ERROR connecting to postgres\n", true},
+		{"quoted_result", "    db.go:7: integration unavailable\n        --- PASS: TestA (0.00s)\n        postgres down\n", true},
+		{"quoted_run", "    db.go:7: see === RUN   TestA\n        === RUN   TestA\n        postgres down\n", true},
+		{"error_on_stdout", "ERROR connecting to postgres\n    db.go:7: integration unavailable\n", true},
+		{"unterminated_stdout", "postgres down", true},
+		{"colored", "    db.go:7: \x1b[31mpostgres\x1b[0m down\n", true},
+	} {
+		text := "=== RUN   TestA\n    db.go:3: connected to postgres\n--- PASS: TestA (0.00s)\n=== RUN   TestStore\n" + tc.log + "--- SKIP: TestStore (0.00s)\nPASS\nok  \tdemo/db\t0.01s\n"
+		events := []event{{"start", "demo/db", "", ""}, {"run", "demo/db", "TestA", ""}, {"output", "demo/db", "TestA", "=== RUN   TestA\n"},
+			{"output", "demo/db", "TestA", "    db.go:3: connected to postgres\n"}, {"output", "demo/db", "TestA", "--- PASS: TestA (0.00s)\n"}, {"pass", "demo/db", "TestA", ""},
+			{"run", "demo/db", "TestStore", ""}, {"output", "demo/db", "TestStore", "=== RUN   TestStore\n"}}
+		for _, line := range strings.SplitAfter(tc.log, "\n") {
+			events = append(events, event{"output", "demo/db", "TestStore", line})
+		}
+		events = append(events, event{"output", "demo/db", "TestStore", "--- SKIP: TestStore (0.00s)\n"}, event{"skip", "demo/db", "TestStore", ""},
+			event{"output", "demo/db", "", "ok  \tdemo/db\t0.01s\n"}, event{"pass", "demo/db", "", ""},
+			event{"output", "demo/db/none", "", "?   \tdemo/db/none\t[no test files]\n"}, event{"skip", "demo/db/none", "", ""})
+		var stream strings.Builder
+		for _, e := range events {
+			if err := json.NewEncoder(&stream).Encode(e); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for mode, out := range map[string]string{"-v": text, "-json": stream.String()} {
+			if run := summarizeTestCommand("go test "+mode+" ./db", out, false); run.DBUnverified != tc.want || run.Status != "passed" {
+				t.Errorf("%s %s: got %+v want db=%v", tc.name, mode, run, tc.want)
 			}
 		}
 	}

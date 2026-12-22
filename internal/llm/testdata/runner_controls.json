@@ -726,5 +726,173 @@
   "command": "go test -json ./dbpass",
   "output": "{\"Time\":\"2026-12-22T12:15:30.27437127+08:00\",\"Action\":\"start\",\"Package\":\"demo/dbpass\"}\n{\"Time\":\"2026-12-22T12:15:30.275961948+08:00\",\"Action\":\"run\",\"Package\":\"demo/dbpass\",\"Test\":\"TestA\"}\n{\"Time\":\"2026-12-22T12:15:30.275980309+08:00\",\"Action\":\"output\",\"Package\":\"demo/dbpass\",\"Test\":\"TestA\",\"Output\":\"=== RUN   TestA\\n\"}\n{\"Time\":\"2026-12-22T12:15:30.276022023+08:00\",\"Action\":\"output\",\"Package\":\"demo/dbpass\",\"Test\":\"TestA\",\"Output\":\"    x_test.go:5: connected to postgres\\n\"}\n{\"Time\":\"2026-12-22T12:15:30.276029217+08:00\",\"Action\":\"output\",\"Package\":\"demo/dbpass\",\"Test\":\"TestA\",\"Output\":\"--- PASS: TestA (0.00s)\\n\"}\n{\"Time\":\"2026-12-22T12:15:30.276032044+08:00\",\"Action\":\"pass\",\"Package\":\"demo/dbpass\",\"Test\":\"TestA\",\"Elapsed\":0}\n{\"Time\":\"2026-12-22T12:15:30.27603562+08:00\",\"Action\":\"run\",\"Package\":\"demo/dbpass\",\"Test\":\"TestStore\"}\n{\"Time\":\"2026-12-22T12:15:30.276037908+08:00\",\"Action\":\"output\",\"Package\":\"demo/dbpass\",\"Test\":\"TestStore\",\"Output\":\"=== RUN   TestStore\\n\"}\n{\"Time\":\"2026-12-22T12:15:30.276039619+08:00\",\"Action\":\"output\",\"Package\":\"demo/dbpass\",\"Test\":\"TestStore\",\"Output\":\"    x_test.go:7: slow benchmark\\n\"}\n{\"Time\":\"2026-12-22T12:15:30.27604258+08:00\",\"Action\":\"output\",\"Package\":\"demo/dbpass\",\"Test\":\"TestStore\",\"Output\":\"--- SKIP: TestStore (0.00s)\\n\"}\n{\"Time\":\"2026-12-22T12:15:30.276044828+08:00\",\"Action\":\"skip\",\"Package\":\"demo/dbpass\",\"Test\":\"TestStore\",\"Elapsed\":0}\n{\"Time\":\"2026-12-22T12:15:30.276046737+08:00\",\"Action\":\"output\",\"Package\":\"demo/dbpass\",\"Output\":\"PASS\\n\"}\n{\"Time\":\"2026-12-22T12:15:30.276304454+08:00\",\"Action\":\"output\",\"Package\":\"demo/dbpass\",\"Output\":\"ok  \\tdemo/dbpass\\t0.002s\\n\"}\n{\"Time\":\"2026-12-22T12:15:30.276571776+08:00\",\"Action\":\"pass\",\"Package\":\"demo/dbpass\",\"Elapsed\":0.002}\n",
   "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "hidden",
+  "command": "make test PYTEST=bin/pytest -s",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_early.py .                                                          [100%]\n\n============================== 1 passed in 0.01s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "hidden",
+  "command": "make -s test PYTEST=bin/pytest",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_early.py .                                                          [100%]\n\n============================== 1 passed in 0.01s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "hidden",
+  "command": "PYTEST=bin/pytest make test -s",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_early.py .                                                          [100%]\n\n============================== 1 passed in 0.01s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "hidden",
+  "command": "env PYTEST=bin/pytest make test --silent -s",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_early.py .                                                          [100%]\n\n============================== 1 passed in 0.01s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "hidden",
+  "command": "make ci",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_loud.py .                                                           [100%]\n\n==================================== PASSES ====================================\n____________________________________ test_a ____________________________________\n----------------------------- Captured stdout call -----------------------------\nrows=3\n=========================== short test summary info ============================\nPASSED test_loud.py::test_a\n============================== 1 passed in 0.01s ===============================\n.                                                                        [100%]\n1 passed in 0.00s\n",
+  "is_error": false
+ },
+ {
+  "runner": "unittest",
+  "kind": "hidden",
+  "command": "make check RUNNER=unittest",
+  "output": ".\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "db_skip",
+  "command": "make test PYTEST=bin/pytest ARGS=-s",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_early.py skipping: DATABASE_URL not set\n.\n\n============================== 1 passed in 0.01s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "db_skip",
+  "command": "make test PYTEST=bin/pytest ARGS=-rA",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_early.py .                                                          [100%]\n\n==================================== PASSES ====================================\n____________________________________ test_a ____________________________________\n----------------------------- Captured stdout call -----------------------------\nskipping: DATABASE_URL not set\n=========================== short test summary info ============================\nPASSED test_early.py::test_a\n============================== 1 passed in 0.01s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "clean_output",
+  "command": "make test PYTEST=bin/pytest ARGS=-rA T=test_loud.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_loud.py .                                                           [100%]\n\n==================================== PASSES ====================================\n____________________________________ test_a ____________________________________\n----------------------------- Captured stdout call -----------------------------\nrows=3\n=========================== short test summary info ============================\nPASSED test_loud.py::test_a\n============================== 1 passed in 0.01s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "clean_output",
+  "command": "env A=1 bin/pytest -s test_loud.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_loud.py rows=3\n.\n\n============================== 1 passed in 0.01s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "db_skip",
+  "command": "pytest -s -rs test_pg.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 2 items\n\ntest_pg.py .s\n\n=========================== short test summary info ============================\nSKIPPED [1] test_pg.py:7: integration unavailable\nERROR connecting to postgres\n========================= 1 passed, 1 skipped in 0.01s =========================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "db_skip",
+  "command": "pytest -s -rs test_forged.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 2 items\n\ntest_forged.py .s\n\n=========================== short test summary info ============================\nSKIPPED [1] test_forged.py:7: integration unavailable\nPASSED a.py::t needs postgres\n========================= 1 passed, 1 skipped in 0.01s =========================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "db_skip",
+  "command": "pytest -s -rs test_rule.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 2 items\n\ntest_rule.py .s\n\n=========================== short test summary info ============================\nSKIPPED [1] test_rule.py:7: integration unavailable\n=== setup ===\npostgres missing\n========================= 1 passed, 1 skipped in 0.01s =========================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "clean_output",
+  "command": "pytest -s -rs test_proxy.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 2 items\n\ntest_proxy.py .s\n\n=========================== short test summary info ============================\nSKIPPED [1] test_proxy.py:7: integration unavailable\nERROR connecting to proxy\n========================= 1 passed, 1 skipped in 0.01s =========================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "db_skip",
+  "command": "pytest -rA --capture=sys test_pg.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 2 items\n\ntest_pg.py .s                                                            [100%]\n\n==================================== PASSES ====================================\n=========================== short test summary info ============================\nPASSED test_pg.py::test_a\nSKIPPED [1] test_pg.py:7: integration unavailable\nERROR connecting to postgres\n========================= 1 passed, 1 skipped in 0.01s =========================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "db_skip",
+  "command": "pytest -rA --capture=sys test_forged.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 2 items\n\ntest_forged.py .s                                                        [100%]\n\n==================================== PASSES ====================================\n=========================== short test summary info ============================\nPASSED test_forged.py::test_a\nSKIPPED [1] test_forged.py:7: integration unavailable\nPASSED a.py::t needs postgres\n========================= 1 passed, 1 skipped in 0.01s =========================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "db_skip",
+  "command": "pytest -rA --capture=sys test_rule.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 2 items\n\ntest_rule.py .s                                                          [100%]\n\n==================================== PASSES ====================================\n=========================== short test summary info ============================\nPASSED test_rule.py::test_a\nSKIPPED [1] test_rule.py:7: integration unavailable\n=== setup ===\npostgres missing\n========================= 1 passed, 1 skipped in 0.01s =========================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "clean_output",
+  "command": "pytest -rA --capture=sys test_proxy.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 2 items\n\ntest_proxy.py .s                                                         [100%]\n\n==================================== PASSES ====================================\n=========================== short test summary info ============================\nPASSED test_proxy.py::test_a\nSKIPPED [1] test_proxy.py:7: integration unavailable\nERROR connecting to proxy\n========================= 1 passed, 1 skipped in 0.01s =========================\n",
+  "is_error": false
+ },
+ {
+  "runner": "go test",
+  "kind": "clean_output",
+  "command": "go test -v ./db",
+  "output": "=== RUN   TestA\n    x_test.go:5: connected to postgres\n--- PASS: TestA (0.00s)\n=== RUN   TestStore\n    slow.go:5: slow benchmark\n--- SKIP: TestStore (0.00s)\nPASS\nok  \tdemo/db\t0.007s\n",
+  "is_error": false
+ },
+ {
+  "runner": "go test",
+  "kind": "clean_output",
+  "command": "go test -v ./file",
+  "output": "=== RUN   TestA\n    x_test.go:5: connected to postgres\n--- PASS: TestA (0.00s)\n=== RUN   TestStore\n    db.go:5: slow benchmark\n--- SKIP: TestStore (0.00s)\nPASS\nok  \tdemo/file\t0.002s\n",
+  "is_error": false
+ },
+ {
+  "runner": "go test",
+  "kind": "db_skip",
+  "command": "go test -v ./quoted",
+  "output": "=== RUN   TestA\n    x_test.go:5: connected to postgres\n--- PASS: TestA (0.00s)\n=== RUN   TestStore\n    slow.go:5: integration unavailable\n        --- PASS: TestA (0.00s)\n        ERROR connecting to postgres\n--- SKIP: TestStore (0.00s)\nPASS\nok  \tdemo/quoted\t0.002s\n",
+  "is_error": false
+ },
+ {
+  "runner": "go test",
+  "kind": "clean_output",
+  "command": "go test -json ./db",
+  "output": "{\"Time\":\"2026-12-22T12:54:58.278151733+08:00\",\"Action\":\"start\",\"Package\":\"demo/db\"}\n{\"Time\":\"2026-12-22T12:54:58.284674328+08:00\",\"Action\":\"run\",\"Package\":\"demo/db\",\"Test\":\"TestA\"}\n{\"Time\":\"2026-12-22T12:54:58.284696313+08:00\",\"Action\":\"output\",\"Package\":\"demo/db\",\"Test\":\"TestA\",\"Output\":\"=== RUN   TestA\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.284718967+08:00\",\"Action\":\"output\",\"Package\":\"demo/db\",\"Test\":\"TestA\",\"Output\":\"    x_test.go:5: connected to postgres\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.284724788+08:00\",\"Action\":\"output\",\"Package\":\"demo/db\",\"Test\":\"TestA\",\"Output\":\"--- PASS: TestA (0.00s)\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.284727979+08:00\",\"Action\":\"pass\",\"Package\":\"demo/db\",\"Test\":\"TestA\",\"Elapsed\":0}\n{\"Time\":\"2026-12-22T12:54:58.284731724+08:00\",\"Action\":\"run\",\"Package\":\"demo/db\",\"Test\":\"TestStore\"}\n{\"Time\":\"2026-12-22T12:54:58.284733808+08:00\",\"Action\":\"output\",\"Package\":\"demo/db\",\"Test\":\"TestStore\",\"Output\":\"=== RUN   TestStore\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.284736724+08:00\",\"Action\":\"output\",\"Package\":\"demo/db\",\"Test\":\"TestStore\",\"Output\":\"    slow.go:5: slow benchmark\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.284739577+08:00\",\"Action\":\"output\",\"Package\":\"demo/db\",\"Test\":\"TestStore\",\"Output\":\"--- SKIP: TestStore (0.00s)\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.284742883+08:00\",\"Action\":\"skip\",\"Package\":\"demo/db\",\"Test\":\"TestStore\",\"Elapsed\":0}\n{\"Time\":\"2026-12-22T12:54:58.284744762+08:00\",\"Action\":\"output\",\"Package\":\"demo/db\",\"Output\":\"PASS\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.284993012+08:00\",\"Action\":\"output\",\"Package\":\"demo/db\",\"Output\":\"ok  \\tdemo/db\\t0.007s\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.285265419+08:00\",\"Action\":\"pass\",\"Package\":\"demo/db\",\"Elapsed\":0.007}\n",
+  "is_error": false
+ },
+ {
+  "runner": "go test",
+  "kind": "clean_output",
+  "command": "go test -json ./file",
+  "output": "{\"Time\":\"2026-12-22T12:54:58.407874716+08:00\",\"Action\":\"start\",\"Package\":\"demo/file\"}\n{\"Time\":\"2026-12-22T12:54:58.409440341+08:00\",\"Action\":\"run\",\"Package\":\"demo/file\",\"Test\":\"TestA\"}\n{\"Time\":\"2026-12-22T12:54:58.409461052+08:00\",\"Action\":\"output\",\"Package\":\"demo/file\",\"Test\":\"TestA\",\"Output\":\"=== RUN   TestA\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.409485738+08:00\",\"Action\":\"output\",\"Package\":\"demo/file\",\"Test\":\"TestA\",\"Output\":\"    x_test.go:5: connected to postgres\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.409493408+08:00\",\"Action\":\"output\",\"Package\":\"demo/file\",\"Test\":\"TestA\",\"Output\":\"--- PASS: TestA (0.00s)\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.40949569+08:00\",\"Action\":\"pass\",\"Package\":\"demo/file\",\"Test\":\"TestA\",\"Elapsed\":0}\n{\"Time\":\"2026-12-22T12:54:58.409500097+08:00\",\"Action\":\"run\",\"Package\":\"demo/file\",\"Test\":\"TestStore\"}\n{\"Time\":\"2026-12-22T12:54:58.409501865+08:00\",\"Action\":\"output\",\"Package\":\"demo/file\",\"Test\":\"TestStore\",\"Output\":\"=== RUN   TestStore\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.409503794+08:00\",\"Action\":\"output\",\"Package\":\"demo/file\",\"Test\":\"TestStore\",\"Output\":\"    db.go:5: slow benchmark\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.40950715+08:00\",\"Action\":\"output\",\"Package\":\"demo/file\",\"Test\":\"TestStore\",\"Output\":\"--- SKIP: TestStore (0.00s)\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.409508812+08:00\",\"Action\":\"skip\",\"Package\":\"demo/file\",\"Test\":\"TestStore\",\"Elapsed\":0}\n{\"Time\":\"2026-12-22T12:54:58.409510371+08:00\",\"Action\":\"output\",\"Package\":\"demo/file\",\"Output\":\"PASS\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.409767102+08:00\",\"Action\":\"output\",\"Package\":\"demo/file\",\"Output\":\"ok  \\tdemo/file\\t0.002s\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.41006909+08:00\",\"Action\":\"pass\",\"Package\":\"demo/file\",\"Elapsed\":0.002}\n",
+  "is_error": false
+ },
+ {
+  "runner": "go test",
+  "kind": "db_skip",
+  "command": "go test -json ./quoted",
+  "output": "{\"Time\":\"2026-12-22T12:54:58.532056473+08:00\",\"Action\":\"start\",\"Package\":\"demo/quoted\"}\n{\"Time\":\"2026-12-22T12:54:58.533683532+08:00\",\"Action\":\"run\",\"Package\":\"demo/quoted\",\"Test\":\"TestA\"}\n{\"Time\":\"2026-12-22T12:54:58.533699397+08:00\",\"Action\":\"output\",\"Package\":\"demo/quoted\",\"Test\":\"TestA\",\"Output\":\"=== RUN   TestA\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.533721222+08:00\",\"Action\":\"output\",\"Package\":\"demo/quoted\",\"Test\":\"TestA\",\"Output\":\"    x_test.go:5: connected to postgres\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.533727854+08:00\",\"Action\":\"output\",\"Package\":\"demo/quoted\",\"Test\":\"TestA\",\"Output\":\"--- PASS: TestA (0.00s)\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.533730771+08:00\",\"Action\":\"pass\",\"Package\":\"demo/quoted\",\"Test\":\"TestA\",\"Elapsed\":0}\n{\"Time\":\"2026-12-22T12:54:58.533734985+08:00\",\"Action\":\"run\",\"Package\":\"demo/quoted\",\"Test\":\"TestStore\"}\n{\"Time\":\"2026-12-22T12:54:58.533736949+08:00\",\"Action\":\"output\",\"Package\":\"demo/quoted\",\"Test\":\"TestStore\",\"Output\":\"=== RUN   TestStore\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.533740492+08:00\",\"Action\":\"output\",\"Package\":\"demo/quoted\",\"Test\":\"TestStore\",\"Output\":\"    slow.go:5: integration unavailable\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.53374317+08:00\",\"Action\":\"output\",\"Package\":\"demo/quoted\",\"Test\":\"TestStore\",\"Output\":\"        --- PASS: TestA (0.00s)\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.533745664+08:00\",\"Action\":\"output\",\"Package\":\"demo/quoted\",\"Test\":\"TestStore\",\"Output\":\"        ERROR connecting to postgres\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.533749611+08:00\",\"Action\":\"output\",\"Package\":\"demo/quoted\",\"Test\":\"TestStore\",\"Output\":\"--- SKIP: TestStore (0.00s)\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.533752964+08:00\",\"Action\":\"skip\",\"Package\":\"demo/quoted\",\"Test\":\"TestStore\",\"Elapsed\":0}\n{\"Time\":\"2026-12-22T12:54:58.533755526+08:00\",\"Action\":\"output\",\"Package\":\"demo/quoted\",\"Output\":\"PASS\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.534035204+08:00\",\"Action\":\"output\",\"Package\":\"demo/quoted\",\"Output\":\"ok  \\tdemo/quoted\\t0.002s\\n\"}\n{\"Time\":\"2026-12-22T12:54:58.534295871+08:00\",\"Action\":\"pass\",\"Package\":\"demo/quoted\",\"Elapsed\":0.002}\n",
+  "is_error": false
  }
 ]

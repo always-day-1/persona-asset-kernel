@@ -1,7 +1,6 @@
 package llm
 
 import (
-	"encoding/json"
 	"regexp"
 	"strconv"
 	"strings"
@@ -112,7 +111,6 @@ var (
 	ansiEscapeRX   = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
 	exitCodeLine   = regexp.MustCompile(`(?m)^(?:Error:\s*)?Exit code:?\s*(-?\d+)`)
 	goTestCase     = regexp.MustCompile(`(?m)^(\s*)--- (PASS|FAIL|SKIP):`)
-	goTestJSONCase = regexp.MustCompile(`"Action"\s*:\s*"(pass|fail|skip)"[^}\n]*"Test"\s*:\s*"([^"]+)"|"Test"\s*:\s*"([^"]+)"[^}\n]*"Action"\s*:\s*"(pass|fail|skip)"`)
 	goPackageOK    = regexp.MustCompile(`(?m)^ok\s+\S+`)
 	goPackageFail  = regexp.MustCompile(`(?m)^FAIL\s+\S+`)
 	cargoResult    = regexp.MustCompile(`test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored`)
@@ -131,12 +129,9 @@ var (
 	dbUnverifiedLine = regexp.MustCompile(`(?im)\b` + dbTerm + `\b[^\n]{0,80}?\b(?:not (?:set|configured|available|reachable|found)|unavailable|unset|missing|skip(?:ped|ping)?|returning early|early return)\b|\bskip(?:ped|ping)?\b[^\n]{0,80}?\b` + dbTerm + `\b`)
 	// dbSkipRecord is one skip record naming a database, for the runners that
 	// print the reason on the record's own line: cargo, unittest, pytest -v,
-	// node, jest and vitest. skipBlockNamesDB reads the others.
+	// node, jest and vitest. goLog and pytestSkipNamesDB read the others.
 	dbSkipRecord = regexp.MustCompile(`(?im)(?:\.\.\. ignored,|\.\.\. skipped |\sSKIPPED \(|^\s*[﹣○↓] |# SKIP )[^\n]*(?:\b|\\n)` + dbTerm + `\b`)
 	dbNamed      = regexp.MustCompile(`(?i)\b` + dbTerm + `\b`)
-	// skipBlockMark starts the text of another go test or pytest summary entry.
-	skipBlockMark = regexp.MustCompile(`(?:=== (RUN|PAUSE|CONT|NAME)|^\s*--- (PASS|FAIL|SKIP):)\s+(\S+)|^(?:PASSED|FAILED|ERROR|XFAIL|XPASS|=+) `)
-	goLogLocation = regexp.MustCompile(`(?m)^( +)\S+\.go:\d+: `)
 	// dbNoTerm captures the text after "no <DB term>" on the same line.
 	dbNoTerm = regexp.MustCompile(`(?im)\bno ` + dbTerm + `\b([^\n]{0,48})`)
 	// dbNoTermOutcome is a success report such as "no database errors" or
@@ -164,37 +159,6 @@ func dbNoTermUnverified(output string) bool {
 	return false
 }
 
-// skipBlockNamesDB reports whether the reason of a skipped test names a
-// database, in any wording. The reason is all that this test logged under
-// go test -v or -json, or its possibly multi-line entry in the pytest summary.
-func skipBlockNamesDB(output string) bool {
-	named, skipped := map[string]bool{}, map[string]bool{}
-	test, ended := "", false
-	for _, line := range strings.Split(output, "\n") {
-		var event struct{ Package, Test, Output string }
-		if strings.HasPrefix(line, "{") && json.Unmarshal([]byte(line), &event) == nil && event.Package != "" {
-			line = strings.TrimSuffix(event.Output, "\n")
-			test, ended = event.Package+" "+event.Test, false
-		}
-		if strings.HasPrefix(line, "SKIPPED [") {
-			test, ended = "", false
-			named[test], skipped[test] = dbNamed.MatchString(line), true
-		} else if m := skipBlockMark.FindStringSubmatch(line); m != nil {
-			test, ended = event.Package+" "+m[3], m[1] == ""
-			if m[1] == "RUN" { // the same name in another package or -count round
-				named[test], skipped[test] = false, false
-			}
-			skipped[test] = skipped[test] || m[2] == "SKIP"
-		} else if !ended || strings.HasPrefix(line, " ") { // go before 1.14 logs below the result
-			named[test] = named[test] || dbNamed.MatchString(line)
-		}
-		if named[test] && skipped[test] {
-			return true
-		}
-	}
-	return false
-}
-
 // summarizeTestCommand builds the receipt for one finished test or build
 // command from its full tool result text. The command is inspected for the
 // visibility verdict and never kept.
@@ -206,10 +170,11 @@ func summarizeTestCommand(command, output string, isError bool) TestRunSummary {
 	} else if isError {
 		run.ExitCode = 1
 	}
-	format, reports := parseTestCounts(&run, clean)
+	events := goEvents(clean)
+	format, reports := parseTestCounts(&run, clean, events)
 	run.OutputHidden = !passingOutputShown(command, run, clean, format, reports)
-	clean = goLogLocation.ReplaceAllString(clean, "$1") // db.go:9 names a file
-	run.DBUnverified = dbUnverifiedLine.MatchString(clean) || run.Skipped > 0 && (dbSkipRecord.MatchString(clean) || skipBlockNamesDB(clean)) || dbNoTermUnverified(clean)
+	text, goSkip := goLog(events)
+	run.DBUnverified = goSkip || pytestSkipNamesDB(text) || dbUnverifiedLine.MatchString(text) || dbNoTermUnverified(text) || run.Skipped > 0 && dbSkipRecord.MatchString(text)
 	switch {
 	case run.ExitCode != 0 || run.Failed > 0:
 		run.Status = "failed"
@@ -237,7 +202,7 @@ const (
 // parseTestCounts fills the counts and returns the one format they were read
 // from, with the number of summaries that format printed. Counts without a
 // format are package-level.
-func parseTestCounts(run *TestRunSummary, output string) (format string, reports int) {
+func parseTestCounts(run *TestRunSummary, output string, events []goEvent) (format string, reports int) {
 	atoi := atoiOrZero
 	run.CountUnit = "tests"
 	if matches := cargoResult.FindAllStringSubmatch(output, -1); matches != nil {
@@ -271,16 +236,18 @@ func parseTestCounts(run *TestRunSummary, output string) (format string, reports
 		run.PackagesPassed = len(goPackageOK.FindAllString(output, -1))
 		return formatGo, len(cases)
 	}
-	if cases := goTestJSONCase.FindAllStringSubmatch(output, -1); cases != nil {
-		for _, m := range cases {
-			// One pair of groups matched, depending on the key order.
-			tally(m[1]+m[4], strings.Contains(m[2]+m[3], "/"))
+	for _, event := range events {
+		if event.decoded && event.Test != "" && (event.Action == "pass" || event.Action == "fail" || event.Action == "skip") {
+			tally(event.Action, strings.Contains(event.Test, "/"))
+			reports++
 		}
-		return formatGoJSON, len(cases)
+	}
+	if reports > 0 {
+		return formatGoJSON, reports
 	}
 	if lines := pytestSummary.FindAllString(output, -1); lines != nil {
 		addCountWords(run, lines[len(lines)-1])
-		return formatPytest, len(lines)
+		return formatPytest, len(lines) + len(pytestQuiet.FindAllString(output, -1))
 	}
 	if matches := tapCount.FindAllStringSubmatch(output, -1); matches != nil {
 		for _, m := range matches {

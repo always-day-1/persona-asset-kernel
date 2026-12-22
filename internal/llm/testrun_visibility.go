@@ -1,8 +1,8 @@
 package llm
 
 import (
-	"path"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -46,10 +46,40 @@ var (
 	jsConsole        = regexp.MustCompile(`(?m)^\s+console\.\w+\s*$|^(?:stdout|stderr) \| `)
 	jsPassListed     = regexp.MustCompile(`(?m)^\s*[✓✔√] `)
 	jsSkipListed     = regexp.MustCompile(`(?m)^\s*[○↓] `)
-	jsNotSilent      = regexp.MustCompile(`(?:\b(?:jest|vitest)|\s--)(?:\s.*)?\s--silent=false(?:\s|$)`)
 	unittestBuffered = regexp.MustCompile(`\s(?:-[a-zA-Z]*b[a-zA-Z]*|--b\w*)(?:\s|$)`)
 	unittestSkipLine = regexp.MustCompile(`(?m)\.\.\. skipped `)
+
+	// runnerSigns has one result line per runner; go also when it ran quietly.
+	runnerSigns = []*regexp.Regexp{cargoResult, regexp.MustCompile(`(?m)^ok  \t|` + goTestCase.String()), regexp.MustCompile(pytestSummary.String() + "|" + pytestQuiet.String()), tapCount, jsSummaryLine, unittestRan}
 )
+
+// launchers match a command from its first word up to the arguments its runner
+// receives: assignments, wrappers known to pass every argument on, then the
+// runner itself. Anything else, such as make, may keep an argument or drop it.
+const (
+	launchPrefix = `^(?:(?:\w+=\S*|env|time|timeout [\d.]+[smhd]?|(?:uv|poetry|pipenv) run(?: --)?) )*`
+	launchDir    = `(?:[^\s=]*/)?`
+	launchPython = launchDir + `python[\d.]* (?:(?:-[bBdEiIOPqRsSuvx]+|-[WX] ?\S+) )*-[bBdEiIOPqRsSuvx]*m `
+)
+
+var launchers = map[string]*regexp.Regexp{
+	formatCargo:    regexp.MustCompile(launchPrefix + launchDir + `cargo(?: |$)`),
+	formatPytest:   regexp.MustCompile(launchPrefix + `(?:` + launchPython + `|` + launchDir + `)pytest(?: |$)`),
+	formatUnittest: regexp.MustCompile(launchPrefix + launchPython + `unittest(?: |$)`),
+	formatJS:       regexp.MustCompile(launchPrefix + `(?:(?:npm|pnpm|yarn) (?:run )?test\b.* -- |(?:(?:npx(?: -y| --yes| --no-install)?|pnpm(?: exec)?|yarn) )?` + launchDir + `(?:jest|vitest)(?: |$))`),
+}
+
+// runnerArgs returns the arguments that provably reach the runner of a format,
+// or else all words of the call.
+func runnerArgs(format, call string) (args []string, proven bool) {
+	line := strings.Join(strings.FieldsFunc(call, func(r rune) bool { return strings.ContainsRune(" \t\n", r) }), " ")
+	if rx := launchers[format]; rx != nil {
+		if at := rx.FindStringIndex(line); at != nil {
+			line, proven = line[at[1]:], true
+		}
+	}
+	return strings.Split(line, " "), proven
+}
 
 // buildCommandCategories never execute tests.
 var buildCommandCategories = map[string]bool{"go_vet": true, "go_build": true, "cargo_build": true, "tsc": true}
@@ -143,6 +173,17 @@ func passingOutputShown(command string, run TestRunSummary, output, format strin
 	if len(calls) == 0 || outputTruncated.MatchString(output) {
 		return false
 	}
+	// One command may drive several runners, as make test does; only the counts
+	// and the listing of one of them are checked below.
+	signs := 0
+	for _, sign := range runnerSigns {
+		if sign.MatchString(output) {
+			signs++
+		}
+	}
+	if signs > 1 || signs > 0 && format == formatGoJSON {
+		return false
+	}
 	count := func(rx *regexp.Regexp) int { return len(rx.FindAllString(output, -1)) }
 	switch format {
 	case formatCargo:
@@ -150,16 +191,17 @@ func passingOutputShown(command string, run TestRunSummary, output, format strin
 	case formatGo:
 		return goOutputShown(output)
 	case formatGoJSON:
-		return goTestJSONOutput.MatchString(output) && !goPackageOK.MatchString(output)
+		return goTestJSONOutput.MatchString(output)
 	}
 	// The remaining runners only have their last summary counted, so an earlier
 	// or uncounted invocation could hide anything; so could an unknown argument.
 	if reports != 1 || len(calls) != 1 || strings.ContainsAny(calls[0], "${") {
 		return false
 	}
+	args, proven := runnerArgs(format, calls[0])
 	switch format {
 	case formatPytest:
-		return pytestOutputShown(plain, calls[0], output)
+		return pytestOutputShown(plain, args, proven, output)
 	case formatNode:
 		// The spec and tap reporters forward test stdout. Requiring one listed
 		// line per test rules out a wrapper that filtered the listing.
@@ -169,10 +211,10 @@ func passingOutputShown(command string, run TestRunSummary, output, format strin
 		// by default under an agent: only a console block, or an explicit
 		// override with every test listed, proves otherwise.
 		return count(jsSkipListed) >= run.Skipped && (jsConsole.MatchString(output) ||
-			jsNotSilent.MatchString(calls[0]) && strings.Count(plain, "--silent") == 1 && count(jsPassListed) >= run.Passed)
+			proven && slices.Contains(args, "--silent=false") && strings.Count(plain, "--silent") == 1 && count(jsPassListed) >= run.Passed)
 	case formatUnittest:
 		// Only a direct call shows whether -b buffered the passing output.
-		return strings.Contains(calls[0], "unittest") && !unittestBuffered.MatchString(calls[0]) && count(unittestSkipLine) >= run.Skipped
+		return proven && !unittestBuffered.MatchString(" "+strings.Join(args, " ")) && count(unittestSkipLine) >= run.Skipped
 	}
 	return false
 }
@@ -185,7 +227,8 @@ func cargoOutputShown(calls []string, output string) bool {
 		if strings.Contains(call, "nextest") {
 			return false // prints no countable result line
 		}
-		live = live && strings.Contains(call, " --nocapture")
+		args, proven := runnerArgs(formatCargo, call)
+		live = live && proven && slices.Contains(args, "--nocapture")
 	}
 	if live {
 		return true
@@ -220,17 +263,11 @@ func goOutputShown(output string) bool {
 }
 
 // pytestOptions reads the last --capture and --show-capture as pytest does,
-// argument by argument. Arguments before pytest belong to its launcher, such as
-// python3 -s or make -s. ok is false when an argument may stand for others.
-func pytestOptions(call string) (capture, show string, ok bool) {
-	args := strings.FieldsFunc(call, func(r rune) bool { return strings.ContainsRune(" \t\n", r) })
-	start := len(args)
-	for i, arg := range args {
-		if path.Base(arg) == "pytest" {
-			start = i + 1
-		}
-	}
-	for i := start; i < len(args) && args[i] != "--"; i++ {
+// argument by argument. Unless the arguments provably reach pytest, neither is
+// known: make -s and python3 -s keep the option to themselves. ok is false when
+// an argument may stand for others.
+func pytestOptions(args []string, proven bool) (capture, show string, ok bool) {
+	for i := 0; i < len(args) && args[i] != "--"; i++ {
 		name, value, joined := strings.Cut(args[i], "=")
 		if !joined && i+1 < len(args) {
 			value = args[i+1]
@@ -238,6 +275,7 @@ func pytestOptions(call string) (capture, show string, ok bool) {
 		switch {
 		case pytestIndirect.MatchString(args[i]):
 			return "", "", false
+		case !proven:
 		case name == "--capture":
 			capture = value
 		case name == "--show-capture":
@@ -252,7 +290,7 @@ func pytestOptions(call string) (capture, show string, ok bool) {
 // pytestOutputShown accepts live output (-s) or a complete -rP/-rA section.
 // Under --show-capture=no, also when set in a config file, pytest still prints
 // a headline for each test that had output, just without its captured block.
-func pytestOutputShown(command, call, output string) bool {
+func pytestOutputShown(command string, args []string, proven bool, output string) bool {
 	unexplained := 0
 	summary := pytestSummary.FindStringIndex(output)
 	if m := pytestSkipCount.FindStringSubmatch(output[summary[0]:summary[1]]); m != nil {
@@ -261,7 +299,7 @@ func pytestOutputShown(command, call, output string) bool {
 	for _, m := range pytestSkipSummary.FindAllStringSubmatch(output, -1) {
 		unexplained -= atoiOrZero(m[1])
 	}
-	capture, show, ok := pytestOptions(call)
+	capture, show, ok := pytestOptions(args, proven)
 	if !ok || unexplained > 0 {
 		return false
 	}
