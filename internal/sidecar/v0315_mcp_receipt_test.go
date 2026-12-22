@@ -185,11 +185,12 @@ func TestV0315RealCommandReachesMCPReceipt(t *testing.T) {
 		TimeoutSeconds: 120, AgentTimeoutSeconds: 120, AgentMaxTurns: 7, MaxTokens: 4096}}})
 
 	goTest := func(body string) map[string]string {
-		return map[string]string{"go.mod": "module demo\n\ngo 1.23\n", "a_test.go": "package demo\n\nimport \"testing\"\n\nfunc TestStore(t *testing.T) { " + body + " }\n"}
+		return map[string]string{"go.mod": "module demo\n\ngo 1.23\n", "a_test.go": "package demo\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {}\n\nfunc TestStore(t *testing.T) { " + body + " }\n"}
 	}
 	pyTest := func(decorator, body string) map[string]string {
 		return map[string]string{"test_a.py": "import unittest\n\nclass T(unittest.TestCase):\n    def test_a(self):\n        pass\n\n" + decorator + "    def test_store(self):\n        " + body + "\n"}
 	}
+	pytestEarly := map[string]string{"test_b.py": "def test_b():\n    print('skipping: DATABASE_URL not set')\n"}
 	const early = `print("skipping: DATABASE_URL not set")`
 	ready, skipped := v0315Want{"true", "true", "false", "OK"}, v0315Want{"false", "false", "true", "OK"}
 	unknown := v0315Want{"null", "null", `"unknown"`, "OK"}
@@ -201,12 +202,21 @@ func TestV0315RealCommandReachesMCPReceipt(t *testing.T) {
 	}{
 		{"go_visible", "go", "cd scripts && go test -v ./...", goTest(`t.Log("rows=3")`), v0315Forged, ready},
 		{"go_visible_skip", "go", "cd scripts && go test -v ./...", goTest(`t.Log("DATABASE_URL not set, returning early")`), v0315Forged, skipped},
-		{"go_skip_reason", "go", "cd scripts && go test -v -run 'TestStore|TestA' ./...", goTest(`t.Skip("requires postgres")`), v0315Forged, v0315Want{"false", "false", "true", "PARTIAL"}},
+		{"go_skip_reason", "go", "cd scripts && go test -v -run 'TestStore|TestA' ./...", goTest(`t.Skip("requires postgres")`), v0315Forged, skipped},
+		{"go_skip_missing_env", "go", "cd scripts && go test -v ./...", goTest(`t.Skip("missing TEST_DATABASE_URL")`), v0315Forged, skipped},
+		{"go_skip_is_required", "go", "cd scripts && go test -v ./...", goTest(`t.Skip("sqlite is required")`), v0315Forged, skipped},
+		{"go_skip_not_running_json", "go", "cd scripts && go test -json ./...", goTest(`t.Skip("postgres not running")`), v0315Forged, skipped},
+		{"go_skip_unrelated", "go", "cd scripts && go test -v ./...", goTest(`t.Skip("skipping windows-only test")`), v0315Forged, ready},
+		{"go_skip_slow", "go", "cd scripts && go test -v ./...", goTest(`t.Skip("SKIP: slow benchmark")`), v0315Forged, ready},
 		{"go_hidden_skip", "go", "cd scripts && go test ./...", goTest(`t.Log("DATABASE_URL not set, returning early")`), v0315Forged, unknown},
 		{"go_visible_without_status", "go", "cd scripts && go test -v ./...", goTest(`t.Log("rows=3")`), strings.Replace(v0315Forged, `"status":"OK",`, "", 1), v0315Want{"true", "false", "false", "PARTIAL"}},
 		{"unittest_visible", "python3", "cd scripts && python3 -m unittest test_a", pyTest("", "pass"), v0315Forged, ready},
 		{"unittest_quoted_buffer", "python3", `cd scripts && python3 -m unittest "-b" test_a`, pyTest("", early), v0315Forged, unknown},
 		{"unittest_sqlite_skip", "python3", "cd scripts && python3 -m unittest -v test_a", pyTest("    @unittest.skip('requires sqlite')\n", "pass"), v0315Forged, skipped},
+		{"pytest_split_capture", "pytest", `cd scripts && pytest "-s" "--capture"  "sys" test_b.py`, pytestEarly, v0315Forged, unknown},
+		{"pytest_tab_capture", "pytest", "cd scripts && pytest -s --capture\tsys test_b.py", pytestEarly, v0315Forged, unknown},
+		{"pytest_last_capture_live", "pytest", "cd scripts && pytest --capture=sys --capture  no test_b.py", pytestEarly, v0315Forged, skipped},
+		{"pytest_visible", "pytest", "cd scripts && pytest -rA test_a.py", pyTest("", "pass"), v0315Forged, ready},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := exec.LookPath(tc.tool); err != nil {

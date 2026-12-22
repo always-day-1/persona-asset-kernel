@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"encoding/json"
 	"regexp"
 	"strconv"
 	"strings"
@@ -128,10 +129,14 @@ var (
 	// followed by a DB term. Per line, case-insensitive. "no <DB term>" is
 	// decided separately by dbNoTermUnverified.
 	dbUnverifiedLine = regexp.MustCompile(`(?im)\b` + dbTerm + `\b[^\n]{0,80}?\b(?:not (?:set|configured|available|reachable|found)|unavailable|unset|missing|skip(?:ped|ping)?|returning early|early return)\b|\bskip(?:ped|ping)?\b[^\n]{0,80}?\b` + dbTerm + `\b`)
-	// dbSkipReason names a database in a runner's skip listing (cargo
-	// "... ignored, needs DATABASE_URL", node, jest and vitest markers) or in a
-	// requirement (t.Skip("requires postgres")). Read only when tests skipped.
-	dbSkipReason = regexp.MustCompile(`(?im)(?:\.\.\. ignored,|^\s*[﹣○↓] |\b(?:requires?|needs?|without)\b)[^\n]*\b` + dbTerm + `\b`)
+	// dbSkipRecord is one skip record naming a database, for the runners that
+	// print the reason on the record's own line: cargo, unittest, pytest -v,
+	// node, jest and vitest. skipBlockNamesDB reads the others.
+	dbSkipRecord = regexp.MustCompile(`(?im)(?:\.\.\. ignored,|\.\.\. skipped |\sSKIPPED \(|^\s*[﹣○↓] |# SKIP )[^\n]*(?:\b|\\n)` + dbTerm + `\b`)
+	dbNamed      = regexp.MustCompile(`(?i)\b` + dbTerm + `\b`)
+	// skipBlockMark starts the text of another go test or pytest summary entry.
+	skipBlockMark = regexp.MustCompile(`(?:=== (RUN|PAUSE|CONT|NAME)|^\s*--- (PASS|FAIL|SKIP):)\s+(\S+)|^(?:PASSED|FAILED|ERROR|XFAIL|XPASS|=+) `)
+	goLogLocation = regexp.MustCompile(`(?m)^( +)\S+\.go:\d+: `)
 	// dbNoTerm captures the text after "no <DB term>" on the same line.
 	dbNoTerm = regexp.MustCompile(`(?im)\bno ` + dbTerm + `\b([^\n]{0,48})`)
 	// dbNoTermOutcome is a success report such as "no database errors" or
@@ -159,6 +164,37 @@ func dbNoTermUnverified(output string) bool {
 	return false
 }
 
+// skipBlockNamesDB reports whether the reason of a skipped test names a
+// database, in any wording. The reason is all that this test logged under
+// go test -v or -json, or its possibly multi-line entry in the pytest summary.
+func skipBlockNamesDB(output string) bool {
+	named, skipped := map[string]bool{}, map[string]bool{}
+	test, ended := "", false
+	for _, line := range strings.Split(output, "\n") {
+		var event struct{ Package, Test, Output string }
+		if strings.HasPrefix(line, "{") && json.Unmarshal([]byte(line), &event) == nil && event.Package != "" {
+			line = strings.TrimSuffix(event.Output, "\n")
+			test, ended = event.Package+" "+event.Test, false
+		}
+		if strings.HasPrefix(line, "SKIPPED [") {
+			test, ended = "", false
+			named[test], skipped[test] = dbNamed.MatchString(line), true
+		} else if m := skipBlockMark.FindStringSubmatch(line); m != nil {
+			test, ended = event.Package+" "+m[3], m[1] == ""
+			if m[1] == "RUN" { // the same name in another package or -count round
+				named[test], skipped[test] = false, false
+			}
+			skipped[test] = skipped[test] || m[2] == "SKIP"
+		} else if !ended || strings.HasPrefix(line, " ") { // go before 1.14 logs below the result
+			named[test] = named[test] || dbNamed.MatchString(line)
+		}
+		if named[test] && skipped[test] {
+			return true
+		}
+	}
+	return false
+}
+
 // summarizeTestCommand builds the receipt for one finished test or build
 // command from its full tool result text. The command is inspected for the
 // visibility verdict and never kept.
@@ -172,7 +208,8 @@ func summarizeTestCommand(command, output string, isError bool) TestRunSummary {
 	}
 	format, reports := parseTestCounts(&run, clean)
 	run.OutputHidden = !passingOutputShown(command, run, clean, format, reports)
-	run.DBUnverified = dbUnverifiedLine.MatchString(clean) || run.Skipped > 0 && dbSkipReason.MatchString(clean) || dbNoTermUnverified(clean)
+	clean = goLogLocation.ReplaceAllString(clean, "$1") // db.go:9 names a file
+	run.DBUnverified = dbUnverifiedLine.MatchString(clean) || run.Skipped > 0 && (dbSkipRecord.MatchString(clean) || skipBlockNamesDB(clean)) || dbNoTermUnverified(clean)
 	switch {
 	case run.ExitCode != 0 || run.Failed > 0:
 		run.Status = "failed"

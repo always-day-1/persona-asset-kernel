@@ -67,6 +67,10 @@ func TestDBVocabularyIsSharedByEveryRule(t *testing.T) {
 			"test_s (t.S.test_s) ... skipped 'requires " + term + "'\n\nRan 2 tests in 0.000s\n\nOK (skipped=1)\n",
 			"=== RUN   TestS\n    x_test.go:3: requires " + term + "\n--- SKIP: TestS (0.00s)\nok  \tdemo\t0.1s\n",
 			"test tests::s ... ignored, " + term + "\n\ntest result: ok. 1 passed; 0 failed; 1 ignored\n",
+			"=== RUN   TestS\n    x_test.go:3: " + term + " is required\n--- SKIP: TestS (0.00s)\nok  \tdemo\t0.1s\n",
+			"--- SKIP: TestS (0.00s)\n    x_test.go:3: missing " + term + "\nok  \tdemo\t0.1s\n",
+			"SKIPPED [1] a.py:3: integration\n" + term + " not running\n=== 1 passed, 1 skipped in 0.01s ===\n",
+			"test_s (t.S.test_s) ... skipped 'integration\\n" + term + " not running'\n\nRan 2 tests in 0.000s\n\nOK (skipped=1)\n",
 			" \u2193 b.test.mjs > store " + term + "\n\n      Tests  1 passed | 1 skipped (2)\n",
 		} {
 			if !summarizeTestRun("t", out, false).DBUnverified {
@@ -76,6 +80,11 @@ func TestDBVocabularyIsSharedByEveryRule(t *testing.T) {
 		for _, out := range []string{
 			"--- PASS: TestA (0.00s)\n    x_test.go:3: requires " + term + "\nok  \tdemo\t0.1s\n",
 			"no " + term + " errors\n",
+			// Another test, package or line names the database, not the skipped one.
+			"=== RUN   TestA\n    x_test.go:3: connected to " + term + "\n--- PASS: TestA (0.00s)\n=== RUN   TestS\n    db.go:9: skipping windows-only test\n--- SKIP: TestS (0.00s)\nPASS\nok  \tdemo/db\t0.1s\n",
+			"=== RUN   TestS\n    x_test.go:3: opened " + term + "\n--- PASS: TestS (0.00s)\nok  \ta\t0.1s\n=== RUN   TestS\n    x_test.go:9: SKIP: slow benchmark\n--- SKIP: TestS (0.00s)\nok  \tb\t0.1s\n",
+			"test tests::s ... ignored, slow benchmark\nconnected to " + term + "\ntest tests::" + term + " ... ok\n\ntest result: ok. 1 passed; 0 failed; 1 ignored\n",
+			"SKIPPED [1] a.py:3: slow benchmark\nPASSED a.py::test_b[" + term + "]\n=== 1 passed, 1 skipped in 0.01s ===\n",
 			"connected to " + term + "\n",
 		} {
 			if summarizeTestRun("t", out, false).DBUnverified {

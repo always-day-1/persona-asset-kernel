@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"path"
 	"regexp"
 	"strings"
 )
@@ -33,22 +34,21 @@ var (
 	goTestJSONOutput = regexp.MustCompile(`"Action"\s*:\s*"output"`)
 	cargoIgnored     = regexp.MustCompile(`(?m)^test .* \.\.\. ignored`)
 	pytestSkipCount  = regexp.MustCompile(`\b(\d+) skipped\b`)
-	// Skip reasons: the -rs/-rA summary, or an untruncated -v result line.
+	// Only the -rs/-rA summary has whole skip reasons; -v shows a first line.
 	pytestSkipSummary = regexp.MustCompile(`(?m)^SKIPPED \[(\d+)\] `)
-	pytestSkipInline  = regexp.MustCompile(`(?m) SKIPPED \(.*(?:[^.]|[^.]\.{1,2})\)\s*(?:\[\s*\d+%\])?\s*$`)
-	pytestLive        = regexp.MustCompile(`\s(?:-[vqxl]*s[vqxl]*|--capture[= ](?:no|tee-sys))(?:\s|$)`)
-	pytestRecaptured  = regexp.MustCompile(`--capture[= ](?:fd|sys)\b`)
-	pytestShowCapture = regexp.MustCompile(`--show-capture[= ]?(\w*)`)
-	pytestWorkers     = regexp.MustCompile(`(?m)^(?:bringing up nodes|created: \d+/\d+ workers|\d+ workers \[|\[gw\d+\])`)
-	pytestHeadline    = regexp.MustCompile(`^_+ .+ _+$`)
-	pytestCaptured    = regexp.MustCompile(`(?m)^-+ Captured `)
-	nodeListed        = regexp.MustCompile(`(?m)^\s*(?:✔ |﹣ |ok \d+ - )`)
-	jsConsole         = regexp.MustCompile(`(?m)^\s+console\.\w+\s*$|^(?:stdout|stderr) \| `)
-	jsPassListed      = regexp.MustCompile(`(?m)^\s*[✓✔√] `)
-	jsSkipListed      = regexp.MustCompile(`(?m)^\s*[○↓] `)
-	jsNotSilent       = regexp.MustCompile(`(?:\b(?:jest|vitest)|\s--)(?:\s.*)?\s--silent=false(?:\s|$)`)
-	unittestBuffered  = regexp.MustCompile(`\s(?:-[a-zA-Z]*b[a-zA-Z]*|--b\w*)(?:\s|$)`)
-	unittestSkipLine  = regexp.MustCompile(`(?m)\.\.\. skipped `)
+	pytestNoCapture   = regexp.MustCompile(`^-[vqxl]*s`)
+	// pytestIndirect may expand to options not shown here: @file or a glob.
+	pytestIndirect   = regexp.MustCompile(`^(?:@|[*?\[]|-.*[*?\[])`)
+	pytestWorkers    = regexp.MustCompile(`(?m)^(?:bringing up nodes|created: \d+/\d+ workers|\d+ workers \[|\[gw\d+\])`)
+	pytestHeadline   = regexp.MustCompile(`^_+ .+ _+$`)
+	pytestCaptured   = regexp.MustCompile(`(?m)^-+ Captured `)
+	nodeListed       = regexp.MustCompile(`(?m)^\s*(?:✔ |﹣ |ok \d+ - )`)
+	jsConsole        = regexp.MustCompile(`(?m)^\s+console\.\w+\s*$|^(?:stdout|stderr) \| `)
+	jsPassListed     = regexp.MustCompile(`(?m)^\s*[✓✔√] `)
+	jsSkipListed     = regexp.MustCompile(`(?m)^\s*[○↓] `)
+	jsNotSilent      = regexp.MustCompile(`(?:\b(?:jest|vitest)|\s--)(?:\s.*)?\s--silent=false(?:\s|$)`)
+	unittestBuffered = regexp.MustCompile(`\s(?:-[a-zA-Z]*b[a-zA-Z]*|--b\w*)(?:\s|$)`)
+	unittestSkipLine = regexp.MustCompile(`(?m)\.\.\. skipped `)
 )
 
 // buildCommandCategories never execute tests.
@@ -219,31 +219,59 @@ func goOutputShown(output string) bool {
 	return runs >= cases
 }
 
+// pytestOptions reads the last --capture and --show-capture as pytest does,
+// argument by argument. Arguments before pytest belong to its launcher, such as
+// python3 -s or make -s. ok is false when an argument may stand for others.
+func pytestOptions(call string) (capture, show string, ok bool) {
+	args := strings.FieldsFunc(call, func(r rune) bool { return strings.ContainsRune(" \t\n", r) })
+	start := len(args)
+	for i, arg := range args {
+		if path.Base(arg) == "pytest" {
+			start = i + 1
+		}
+	}
+	for i := start; i < len(args) && args[i] != "--"; i++ {
+		name, value, joined := strings.Cut(args[i], "=")
+		if !joined && i+1 < len(args) {
+			value = args[i+1]
+		}
+		switch {
+		case pytestIndirect.MatchString(args[i]):
+			return "", "", false
+		case name == "--capture":
+			capture = value
+		case name == "--show-capture":
+			show = value
+		case pytestNoCapture.MatchString(name):
+			capture = "no"
+		}
+	}
+	return capture, show, true
+}
+
 // pytestOutputShown accepts live output (-s) or a complete -rP/-rA section.
 // Under --show-capture=no, also when set in a config file, pytest still prints
 // a headline for each test that had output, just without its captured block.
 func pytestOutputShown(command, call, output string) bool {
-	skipped, explained := 0, len(pytestSkipInline.FindAllString(output, -1))
+	unexplained := 0
 	summary := pytestSummary.FindStringIndex(output)
 	if m := pytestSkipCount.FindStringSubmatch(output[summary[0]:summary[1]]); m != nil {
-		skipped = atoiOrZero(m[1])
+		unexplained = atoiOrZero(m[1])
 	}
-	listed := 0
 	for _, m := range pytestSkipSummary.FindAllStringSubmatch(output, -1) {
-		listed += atoiOrZero(m[1])
+		unexplained -= atoiOrZero(m[1])
 	}
-	if max(explained, listed) < skipped {
+	capture, show, ok := pytestOptions(call)
+	if !ok || unexplained > 0 {
 		return false
 	}
 	distributed := pytestWorkers.MatchString(output)
-	if !distributed && pytestLive.MatchString(call) && !pytestRecaptured.MatchString(call) {
+	if !distributed && (capture == "no" || capture == "tee-sys") {
 		return true
 	}
-	// The whole command also covers PYTEST_ADDOPTS="...".
-	for _, m := range pytestShowCapture.FindAllStringSubmatch(command, -1) {
-		if m[1] != "all" {
-			return false
-		}
+	// Without the option on the call, PYTEST_ADDOPTS="..." may still set it.
+	if show != "all" && (show != "" || strings.Contains(command, "--show-capture")) {
+		return false
 	}
 	_, passes, found := strings.Cut(output[:summary[0]], "= PASSES =")
 	if !found || distributed && !pytestCaptured.MatchString(passes) {
