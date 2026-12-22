@@ -33,18 +33,23 @@ func darwinOpenat(dirfd int, name string, flags int, mode uint32) (int, error) {
 	if err != nil {
 		return -1, err
 	}
-	r1, _, errno := syscall.Syscall6(
-		darwinSysOpenat,
-		uintptr(dirfd),
-		uintptr(unsafe.Pointer(p)),
-		uintptr(flags),
-		uintptr(mode),
-		0, 0,
-	)
-	if errno != 0 {
-		return -1, errno
+	for {
+		r1, _, errno := syscall.Syscall6(
+			darwinSysOpenat,
+			uintptr(dirfd),
+			uintptr(unsafe.Pointer(p)),
+			uintptr(flags),
+			uintptr(mode),
+			0, 0,
+		)
+		if errno == syscall.EINTR {
+			continue
+		}
+		if errno != 0 {
+			return -1, errno
+		}
+		return int(r1), nil
 	}
-	return int(r1), nil
 }
 
 func darwinMkdirat(dirfd int, name string, mode uint32) error {
@@ -52,16 +57,21 @@ func darwinMkdirat(dirfd int, name string, mode uint32) error {
 	if err != nil {
 		return err
 	}
-	_, _, errno := syscall.Syscall(
-		darwinSysMkdirat,
-		uintptr(dirfd),
-		uintptr(unsafe.Pointer(p)),
-		uintptr(mode),
-	)
-	if errno != 0 {
-		return errno
+	for {
+		_, _, errno := syscall.Syscall(
+			darwinSysMkdirat,
+			uintptr(dirfd),
+			uintptr(unsafe.Pointer(p)),
+			uintptr(mode),
+		)
+		if errno == syscall.EINTR {
+			continue
+		}
+		if errno != 0 {
+			return errno
+		}
+		return nil
 	}
-	return nil
 }
 
 func darwinRenameat(olddirfd int, oldname string, newdirfd int, newname string) error {
@@ -73,18 +83,23 @@ func darwinRenameat(olddirfd int, oldname string, newdirfd int, newname string) 
 	if err != nil {
 		return err
 	}
-	_, _, errno := syscall.Syscall6(
-		darwinSysRenameat,
-		uintptr(olddirfd),
-		uintptr(unsafe.Pointer(op)),
-		uintptr(newdirfd),
-		uintptr(unsafe.Pointer(np)),
-		0, 0,
-	)
-	if errno != 0 {
-		return errno
+	for {
+		_, _, errno := syscall.Syscall6(
+			darwinSysRenameat,
+			uintptr(olddirfd),
+			uintptr(unsafe.Pointer(op)),
+			uintptr(newdirfd),
+			uintptr(unsafe.Pointer(np)),
+			0, 0,
+		)
+		if errno == syscall.EINTR {
+			continue
+		}
+		if errno != 0 {
+			return errno
+		}
+		return nil
 	}
-	return nil
 }
 
 func darwinUnlinkat(dirfd int, name string, flags int) error {
@@ -92,16 +107,21 @@ func darwinUnlinkat(dirfd int, name string, flags int) error {
 	if err != nil {
 		return err
 	}
-	_, _, errno := syscall.Syscall(
-		darwinSysUnlinkat,
-		uintptr(dirfd),
-		uintptr(unsafe.Pointer(p)),
-		uintptr(flags),
-	)
-	if errno != 0 {
-		return errno
+	for {
+		_, _, errno := syscall.Syscall(
+			darwinSysUnlinkat,
+			uintptr(dirfd),
+			uintptr(unsafe.Pointer(p)),
+			uintptr(flags),
+		)
+		if errno == syscall.EINTR {
+			continue
+		}
+		if errno != 0 {
+			return errno
+		}
+		return nil
 	}
-	return nil
 }
 
 func darwinFstatat(dirfd int, name string, st *syscall.Stat_t, flags int) error {
@@ -109,18 +129,23 @@ func darwinFstatat(dirfd int, name string, st *syscall.Stat_t, flags int) error 
 	if err != nil {
 		return err
 	}
-	_, _, errno := syscall.Syscall6(
-		darwinSysFstatat64,
-		uintptr(dirfd),
-		uintptr(unsafe.Pointer(p)),
-		uintptr(unsafe.Pointer(st)),
-		uintptr(flags),
-		0, 0,
-	)
-	if errno != 0 {
-		return errno
+	for {
+		_, _, errno := syscall.Syscall6(
+			darwinSysFstatat64,
+			uintptr(dirfd),
+			uintptr(unsafe.Pointer(p)),
+			uintptr(unsafe.Pointer(st)),
+			uintptr(flags),
+			0, 0,
+		)
+		if errno == syscall.EINTR {
+			continue
+		}
+		if errno != 0 {
+			return errno
+		}
+		return nil
 	}
-	return nil
 }
 
 func darwinReadlinkat(dirfd int, name string) (string, error) {
@@ -129,18 +154,47 @@ func darwinReadlinkat(dirfd int, name string) (string, error) {
 		return "", err
 	}
 	var buf [darwinMaxPathLen]byte
-	r1, _, errno := syscall.Syscall6(
-		darwinSysReadlinkat,
-		uintptr(dirfd),
-		uintptr(unsafe.Pointer(p)),
-		uintptr(unsafe.Pointer(&buf[0])),
-		uintptr(len(buf)),
-		0, 0,
-	)
-	if errno != 0 {
-		return "", errno
+	for {
+		r1, _, errno := syscall.Syscall6(
+			darwinSysReadlinkat,
+			uintptr(dirfd),
+			uintptr(unsafe.Pointer(p)),
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(len(buf)),
+			0, 0,
+		)
+		if errno == syscall.EINTR {
+			continue
+		}
+		if errno != 0 {
+			return "", errno
+		}
+		return string(buf[:r1]), nil
 	}
-	return string(buf[:r1]), nil
+}
+
+// darwinParentMismatch reports whether dir no longer refers to the directory
+// currently linked at expectedDirPath (for example, it was concurrently
+// unlinked or swapped via rename/rmdir) or whether parent identity cannot be
+// confirmed (nil handle, metadata stat failure, or non-directory). On macOS
+// APFS, mkdirat/openat/renameat/unlinkat on a dirfd racing with concurrent
+// rename/rmdir can return transient EINVAL instead of ENOENT; verifying inode
+// identity maps EINVAL to errScope only when the parent directory mismatches
+// or cannot be confirmed, without masking genuine invalid-argument bugs on a
+// confirmed intact parent.
+func darwinParentMismatch(dir *os.File, expectedDirPath string) bool {
+	if dir == nil {
+		return true
+	}
+	pinned, err := dir.Stat()
+	if err != nil || !pinned.IsDir() {
+		return true
+	}
+	current, err := os.Lstat(expectedDirPath)
+	if err != nil || !current.IsDir() || !os.SameFile(pinned, current) {
+		return true
+	}
+	return false
 }
 
 func verifyPinnedParent(root string, parent *os.File, full string) error {
@@ -223,16 +277,23 @@ func pinDirChecked(root, dirRel string, created *[]createdDir, expectedDirs map[
 			if err == nil {
 				justCreated = true
 			} else if !errors.Is(err, syscall.EEXIST) {
+				if errors.Is(err, syscall.EINVAL) && darwinParentMismatch(dir, curPath) {
+					err = errScope
+				}
 				dir.Close()
 				return nil, err
 			}
 		}
 		nextFD, err := darwinOpenat(int(dir.Fd()), part, flags, 0)
 		runtime.KeepAlive(dir)
-		dir.Close()
 		if err != nil {
+			if errors.Is(err, syscall.EINVAL) && darwinParentMismatch(dir, curPath) {
+				err = errScope
+			}
+			dir.Close()
 			return nil, err
 		}
+		dir.Close()
 		next := os.NewFile(uintptr(nextFD), nextPath)
 		nextReal, err := darwinFGetPathFD(int(next.Fd()))
 		runtime.KeepAlive(next)
@@ -279,7 +340,7 @@ func randomEditTempName() (string, error) {
 	return ".repo-edit-" + hex.EncodeToString(b[:]), nil
 }
 
-func createTempInPinned(parent *os.File, _ string, mode os.FileMode, data []byte) (string, func(), error) {
+func createTempInPinned(parent *os.File, full string, mode os.FileMode, data []byte) (string, func(), error) {
 	dfd := int(parent.Fd())
 	const flags = syscall.O_WRONLY | syscall.O_CREAT | syscall.O_EXCL | syscall.O_CLOEXEC | syscall.O_NOFOLLOW
 	var (
@@ -298,6 +359,9 @@ func createTempInPinned(parent *os.File, _ string, mode os.FileMode, data []byte
 			break
 		}
 		if !errors.Is(err, syscall.EEXIST) {
+			if errors.Is(err, syscall.EINVAL) && darwinParentMismatch(parent, filepath.Dir(full)) {
+				return "", nil, errScope
+			}
 			return "", nil, err
 		}
 	}
@@ -330,18 +394,22 @@ func statRegularInPinned(parent *os.File, full string) error {
 }
 
 func readStateInPinned(parent *os.File, full string) (fileState, error) {
-	state, err := readObjectInPinned(parent, filepath.Base(full), maxTreeBytes)
+	state, err := readObjectInPinned(parent, full, maxTreeBytes)
 	if errors.Is(err, syscall.ENOENT) || os.IsNotExist(err) {
 		return fileState{}, nil
 	}
 	return state, err
 }
 
-func readObjectInPinned(parent *os.File, base string, limit int64) (fileState, error) {
+func readObjectInPinned(parent *os.File, full string, limit int64) (fileState, error) {
+	base := filepath.Base(full)
 	fd, err := darwinOpenat(int(parent.Fd()), base, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	runtime.KeepAlive(parent)
 	if err != nil {
 		if errors.Is(err, syscall.ELOOP) {
+			return fileState{}, errScope
+		}
+		if errors.Is(err, syscall.EINVAL) && darwinParentMismatch(parent, filepath.Dir(full)) {
 			return fileState{}, errScope
 		}
 		return fileState{}, err
@@ -365,6 +433,9 @@ func readObjectInPinned(parent *os.File, base string, limit int64) (fileState, e
 func removeInPinned(parent *os.File, full string) error {
 	err := darwinUnlinkat(int(parent.Fd()), filepath.Base(full), 0)
 	runtime.KeepAlive(parent)
+	if errors.Is(err, syscall.EINVAL) && darwinParentMismatch(parent, filepath.Dir(full)) {
+		return errScope
+	}
 	return err
 }
 
@@ -372,6 +443,9 @@ func renameInPinned(parent *os.File, tempName, full string) error {
 	dfd := int(parent.Fd())
 	err := darwinRenameat(dfd, tempName, dfd, filepath.Base(full))
 	runtime.KeepAlive(parent)
+	if errors.Is(err, syscall.EINVAL) && darwinParentMismatch(parent, filepath.Dir(full)) {
+		return errScope
+	}
 	return err
 }
 
@@ -435,5 +509,5 @@ func readObject(root, rel string, limit int64) (fileState, error) {
 		return fileState{}, err
 	}
 	defer parent.Close()
-	return readObjectInPinned(parent, filepath.Base(full), limit)
+	return readObjectInPinned(parent, full, limit)
 }

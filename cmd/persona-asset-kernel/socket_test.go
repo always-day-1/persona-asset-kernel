@@ -34,7 +34,7 @@ func TestStrongAuditBlocksStartupBeforeBinding(t *testing.T) {
 
 func shortTestDir(t *testing.T) string {
 	t.Helper()
-	if runtime.GOOS == "darwin" && len(os.TempDir()) > 40 {
+	if runtime.GOOS == "darwin" {
 		dir, err := os.MkdirTemp("/private/tmp", "ak-")
 		if err != nil {
 			t.Fatal(err)

@@ -17,29 +17,58 @@ const (
 	darwinMaxPathLen = 1024   // <sys/syslimits.h> PATH_MAX / MAXPATHLEN
 )
 
-func darwinFGetPath(p string) (string, error) {
-	fd, err := syscall.Open(p, darwinOEvtOnly|syscall.O_CLOEXEC, 0)
+func darwinOpenIgnoringEINTR(p string, mode int, perm uint32) (int, error) {
+	for {
+		fd, err := syscall.Open(p, mode, perm)
+		if err != syscall.EINTR {
+			return fd, err
+		}
+	}
+}
+
+func darwinFstatIgnoringEINTR(fd int, st *syscall.Stat_t) error {
+	for {
+		err := syscall.Fstat(fd, st)
+		if err != syscall.EINTR {
+			return err
+		}
+	}
+}
+
+func darwinFGetPath(p string) (string, bool, error) {
+	fd, err := darwinOpenIgnoringEINTR(p, darwinOEvtOnly|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		fd, err = syscall.Open(p, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
+		fd, err = darwinOpenIgnoringEINTR(p, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
 	}
 	defer syscall.Close(fd)
+	var st syscall.Stat_t
+	if err := darwinFstatIgnoringEINTR(fd, &st); err != nil {
+		return "", false, err
+	}
+	multiLink := (st.Mode&syscall.S_IFMT) != syscall.S_IFDIR && st.Nlink > 1
 	var buf [darwinMaxPathLen]byte
-	_, _, errno := syscall.Syscall(
-		syscall.SYS_FCNTL,
-		uintptr(fd),
-		uintptr(syscall.F_GETPATH),
-		uintptr(unsafe.Pointer(&buf[0])),
-	)
-	if errno != 0 {
-		return "", errno
+	for {
+		_, _, errno := syscall.Syscall(
+			syscall.SYS_FCNTL,
+			uintptr(fd),
+			uintptr(syscall.F_GETPATH),
+			uintptr(unsafe.Pointer(&buf[0])),
+		)
+		if errno == syscall.EINTR {
+			continue
+		}
+		if errno != 0 {
+			return "", multiLink, errno
+		}
+		break
 	}
 	if n := bytes.IndexByte(buf[:], 0); n >= 0 {
-		return filepath.Clean(string(buf[:n])), nil
+		return filepath.Clean(string(buf[:n])), multiLink, nil
 	}
-	return filepath.Clean(string(buf[:])), nil
+	return filepath.Clean(string(buf[:])), multiLink, nil
 }
 
 func darwinMatchDiskEntry(dir, name string) (string, error) {
@@ -51,14 +80,25 @@ func darwinMatchDiskEntry(dir, name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	var foldMatch string
 	for _, entry := range entries {
-		if !strings.EqualFold(entry.Name(), name) {
+		entryName := entry.Name()
+		if entryName != name && !strings.EqualFold(entryName, name) {
 			continue
 		}
 		info, ierr := entry.Info()
-		if ierr == nil && os.SameFile(targetInfo, info) {
-			return entry.Name(), nil
+		if ierr != nil || !os.SameFile(targetInfo, info) {
+			continue
 		}
+		if entryName == name {
+			return entryName, nil
+		}
+		if foldMatch == "" {
+			foldMatch = entryName
+		}
+	}
+	if foldMatch != "" {
+		return foldMatch, nil
 	}
 	return "", fmt.Errorf("cannot verify canonical disk entry for %q in %q", name, dir)
 }
@@ -72,7 +112,10 @@ func canonicalPath(p string) (string, error) {
 		return "", err
 	}
 	eval = filepath.Clean(eval)
-	if got, ferr := darwinFGetPath(eval); ferr == nil && got != "" {
+	// Accept F_GETPATH directly for directories and single-link files (preserving
+	// APFS firmlinks and Unicode NFC/NFD catalog names); for hard-linked files
+	// (nlink > 1), require an exact match or fall back to canonical parent + leaf.
+	if got, multiLink, ferr := darwinFGetPath(eval); ferr == nil && got != "" && (!multiLink || got == eval) {
 		return got, nil
 	}
 	// Fallback for existing entries that cannot be opened directly (mode 0000

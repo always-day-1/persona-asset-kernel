@@ -247,6 +247,11 @@ func (k *Kernel) PriorChanges(ctx context.Context, root string, limit int) *Prio
 func (k *Kernel) cumulativeDiffFiles(ctx context.Context, root, head string, pending []fileChange) (*CumulativeDiffStat, map[string]cumulativeFile) {
 	ctx, cancel := context.WithTimeout(ctx, cumulativeDiffTimeout)
 	defer cancel()
+	realRoot, err := k.authorizedRepo(ctx, root)
+	if err != nil {
+		return nil, nil
+	}
+	root = realRoot
 	stat := &CumulativeDiffStat{Scope: DiffScopeSessionBase}
 	tracked, err := k.gitOutputCapped(ctx, root, maxCumulativeGitOutput,
 		"diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", head, "--")

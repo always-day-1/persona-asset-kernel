@@ -266,10 +266,14 @@ func TestWP1DocCommitLockCancellable(t *testing.T) {
 func TestWP1ProviderDeadlinePreservesStderr(t *testing.T) {
 	marker := "WP1_STDERR_DIAG_MARKER_9c2f"
 	script := writeProviderScript(t, `echo "`+marker+`" >&2
-sleep 30
+exec sleep 30
 `)
-	p := NewCommandDocProvider(config.CommandProviderConfig{Command: script, TimeoutSeconds: 60})
-	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	p := NewCommandDocProvider(config.CommandProviderConfig{
+		Command:        "/bin/sh",
+		Args:           []string{script},
+		TimeoutSeconds: 60,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
 	var out DocMeta
 	err := p.call(ctx, "doc_meta", map[string]any{"doc_id": "d"}, &out)

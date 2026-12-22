@@ -84,6 +84,22 @@ func TestWP04ValidateRepoRefGitRootRejectsContainerDirWithoutPathLeak(t *testing
 	if !strings.Contains(err.Error(), "cart_wt") {
 		t.Fatalf("error may name the logical handle, got %v", err)
 	}
+
+	// An ancestor symlink (such as macOS /var -> /private/var) between the
+	// configured container directory and git's canonical toplevel must still
+	// classify as REPO_REF_CONTAINER_DIR without leaking host paths.
+	aliasRoot := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(parent, aliasRoot); err != nil {
+		t.Fatal(err)
+	}
+	aliasedContainer := filepath.Join(aliasRoot, "worktrees", "cart_mono")
+	aliasErr := (DomainsConfig{RepoRefs: map[string]string{"cart_alias_wt": aliasedContainer}}).ValidateRepoRefGitRoots()
+	if aliasErr == nil || !strings.Contains(aliasErr.Error(), RepoRefContainerDir) {
+		t.Fatalf("expected %s for symlinked-ancestor container, got %v", RepoRefContainerDir, aliasErr)
+	}
+	if strings.Contains(aliasErr.Error(), parent) || strings.Contains(aliasErr.Error(), aliasRoot) {
+		t.Fatalf("symlinked-ancestor container error leaked host path: %v", aliasErr)
+	}
 }
 
 func TestWP04ValidateRepoRefGitRootRejectsNonGitAndMissing(t *testing.T) {
