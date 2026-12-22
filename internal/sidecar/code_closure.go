@@ -38,7 +38,8 @@ type closureBlocker struct {
 type codeClosureEvaluation struct {
 	Changed           bool
 	Blockers          []closureBlocker
-	VerificationReady any // see codeClosureReady
+	VerificationReady any  // see codeClosureReady
+	Published         bool // the change set reached the target tree
 }
 
 // codeClosureTestCategories are command categories that actually execute a
@@ -179,12 +180,18 @@ func reconcileCodeClosure(payload map[string]any, ev codeClosureEvaluation) {
 	}
 	verification["verification_ready"] = ev.VerificationReady
 	verification["closure_blockers"] = ev.Blockers
+	// closure_ready is decided only here, on the delivered status: a coverage
+	// gap, quarantine or rewrite may have downgraded the draft since.
+	closureReady := ev.VerificationReady
+	if status, _ := payload["status"].(string); !ev.Published || !strings.EqualFold(strings.TrimSpace(status), "OK") {
+		closureReady = false
+	}
+	verification["closure_ready"] = closureReady
 
 	if !ev.Changed || len(ev.Blockers) == 0 {
 		return
 	}
 
-	verification["closure_ready"] = false
 	verification["next_action"] = codeClosureNextAction
 	payload["next_action"] = codeClosureNextAction
 

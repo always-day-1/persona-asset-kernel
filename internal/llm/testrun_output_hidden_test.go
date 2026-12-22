@@ -1,34 +1,168 @@
 package llm
 
-import "testing"
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
 
-// Outputs below are real runner output (synthetic crate and package names).
-// The same silent database skip is invisible in the default form and visible
-// once passing output is shown.
-func TestOutputHiddenMarksCapturedPassingOutput(t *testing.T) {
-	const (
-		cargoHidden = "running 2 tests\ntest db_path ... ok\ntest plain ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
-		cargoShown  = "running 2 tests\ntest db_path ... ok\ntest plain ... ok\n\nsuccesses:\n\n---- db_path stdout ----\nDATABASE_URL not set, skipped\n\n\nsuccesses:\n    db_path\n    plain\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
-		cargoQuiet  = "running 1 test\ntest plain ... ok\n\nsuccesses:\n\nsuccesses:\n    plain\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
-		pyHidden    = "collected 1 item\n\ntest_a.py::test_db PASSED [100%]\n\n============================== 1 passed in 0.00s ===============================\n"
-		pyShown     = "collected 1 item\n\ntest_a.py . [100%]\n\n==================================== PASSES ====================================\n----------------------------- Captured stdout call -----------------------------\nDATABASE_URL not set, skipped\n============================== 1 passed in 0.00s ===============================\n"
-		goVerbose   = "=== RUN   TestDB\n    a_test.go:3: ok\n--- PASS: TestDB (0.00s)\nPASS\nok  \tsynth\t0.007s\n"
-	)
+// Fixtures are real runner output (synthetic crate and package names), from
+// go, cargo, pytest 9.2, unittest, node 22, jest 27 and vitest 4.1.
+const (
+	goShownA   = "=== RUN   TestDB\n    x_test.go:3: rows=3\n--- PASS: TestDB (0.00s)\n=== RUN   TestS\n=== RUN   TestS/sub\nhi\n--- PASS: TestS (0.00s)\n    --- PASS: TestS/sub (0.00s)\nPASS\nok  \tdemo/a\t0.007s\n"
+	goSkipLog  = "=== RUN   TestDB\n    x_test.go:3: skipping: DATABASE_URL not set\n--- PASS: TestDB (0.00s)\nPASS\nok  \tdemo/a\t0.007s\n"
+	goQuietB   = "ok  \tdemo/b\t0.007s\n"
+	goNoTests  = "testing: warning: no tests to run\nPASS\nok  \tdemo/c\t0.007s [no tests to run]\n"
+	goJSON     = "{\"Action\":\"run\",\"Package\":\"demo/a\",\"Test\":\"TestDB\"}\n{\"Action\":\"output\",\"Package\":\"demo/a\",\"Test\":\"TestDB\",\"Output\":\"=== RUN   TestDB\\n\"}\n{\"Action\":\"pass\",\"Package\":\"demo/a\",\"Test\":\"TestDB\",\"Elapsed\":0}\n"
+	cargoHide  = "running 1 test\ntest tests::db_roundtrip ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+	cargoSkip  = "running 1 test\ntest tests::db_roundtrip ... ok\n\nsuccesses:\n\n---- tests::db_roundtrip stdout ----\nskipping: DATABASE_URL not set\n\n\nsuccesses:\n    tests::db_roundtrip\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+	cargoClean = "running 1 test\ntest tests::adds ... ok\n\nsuccesses:\n\nsuccesses:\n    tests::adds\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+	cargoEmpty = "\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+	cargoIgn   = "running 2 tests\ntest tests::ig ... ignored, needs DATABASE_URL\ntest tests::ok ... ok\n\nsuccesses:\n\nsuccesses:\n    tests::ok\n\ntest result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+	cargoIgnQ  = "running 2 tests\ni.\nsuccesses:\n\nsuccesses:\n    tests::ok\n\ntest result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+
+	pyHead     = "============================= test session starts ==============================\ncollected 1 item\n\ntest_a.py .                                                              [100%]\n\n"
+	pySum      = "============================== 1 passed in 0.01s ===============================\n"
+	pySumSkip  = "========================= 1 passed, 1 skipped in 0.00s =========================\n"
+	pyPasses   = "==================================== PASSES ====================================\n"
+	pyTitle    = "___________________________________ test_db ____________________________________\n"
+	pyStdout   = "----------------------------- Captured stdout call -----------------------------\n"
+	pySkipLog  = "skipping: DATABASE_URL not set\n"
+	pyXdist    = "created: 2/2 workers\n2 workers [1 item]\n\n.                                                                        [100%]\n"
+	pyReason   = "=========================== short test summary info ============================\nPASSED test_a.py::test_ok\nSKIPPED [1] test_a.py:2: slow on CI\n"
+	utOne      = ".\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n"
+	utSkip     = "s.\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK (skipped=1)\n"
+	utSkipV    = "test_s (ut_a.S.test_s) ... skipped 'slow on CI'\ntest_ok (ut_a.T.test_ok) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK (skipped=1)\n"
+	nodeTap    = "TAP version 13\n# rows=3\n# Subtest: db\nok 1 - db\n  ---\n  duration_ms: 1.09\n  ...\n# Subtest: sk\nok 2 - sk # SKIP slow on CI\n1..2\n# tests 2\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 1\n# todo 0\n"
+	nodeSpec   = "✔ db (0.6ms)\n﹣ sk (0.1ms) # needs DATABASE_URL\nℹ tests 2\nℹ suites 0\nℹ pass 1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 1\nℹ todo 0\n"
+	nodeTotals = "ℹ tests 2\nℹ suites 0\nℹ pass 2\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\n"
+	jestTotals = "PASS ./a.test.js\n\nTest Suites: 1 passed, 1 total\nTests:       2 passed, 2 total\nSnapshots:   0 total\n"
+	jestLog    = "  console.log\n    rows=3\n\n      at Object.<anonymous> (a.test.js:1:28)\n\n" + jestTotals
+	jestList   = "PASS ./a.test.js\n  ✓ db (13 ms)\n  ✓ ok\n\nTest Suites: 1 passed, 1 total\nTests:       2 passed, 2 total\n"
+	jestSkip   = "  console.log\n    rows=3\n\nPASS ./a.test.js\n\nTest Suites: 1 passed, 1 total\nTests:       1 skipped, 2 passed, 3 total\n"
+	viteAgent  = "\n RUN  v4.1.12 /work\n\n\n Test Files  1 passed (1)\n      Tests  2 passed (2)\n   Start at  10:48:04\n"
+	viteList   = "\n RUN  v4.1.12 /work\n\n ✓ b.test.mjs > db 2ms\n ✓ b.test.mjs > ok 0ms\n\n Test Files  1 passed (1)\n      Tests  2 passed (2)\n"
+	viteListed = "stdout | b.test.mjs > db\nskipping: DATABASE_URL not set\n\n" + viteList
+)
+
+// TestPassingOutputVisibilityMatrix is the command x output contract. shown
+// means a skip printed by a passing test could not have been swallowed.
+func TestPassingOutputVisibilityMatrix(t *testing.T) {
 	for _, tc := range []struct {
-		name, category, out string
-		hidden, db          bool
+		name, command, out string
+		shown, db          bool
 	}{
-		{"cargo_default_hides_skip", "cargo_test", cargoHidden, true, false},
-		{"cargo_show_output_reveals_skip", "cargo_test", cargoShown, false, true},
-		{"cargo_show_output_clean", "cargo_test", cargoQuiet, false, false},
-		{"cargo_one_target_shown_one_hidden", "cargo_test", cargoQuiet + cargoHidden, true, false},
-		{"pytest_default_hides_skip", "pytest", pyHidden, true, false},
-		{"pytest_rP_reveals_skip", "pytest", pyShown, false, true},
-		{"go_verbose_is_visible", "go_test", goVerbose, false, false},
+		// go test
+		{"go_v", "cd svc && go test -v -race ./a/... 2>&1", goShownA, true, false},
+		{"go_v_quoted_run_pattern", `go test -v -run 'TestDB|TestS' ./a # it's the suite`, goShownA, true, false},
+		{"go_v_tee", "go test -v ./a 2>&1 | tee /tmp/out.log", goShownA, true, false},
+		{"go_v_after_vet", "go vet ./... && go test -v ./a", goShownA, true, false},
+		{"go_v_two_packages", "go test -v ./a ./c", goShownA + goNoTests, true, false},
+		{"go_v_skip_logged", "go test -v ./a", goSkipLog, true, true},
+		{"go_json", "go test -json ./a", goJSON, true, false},
+		{"go_v_then_quiet", "go test -v ./a; go test ./b", goShownA + goQuietB, false, false},
+		{"go_quiet_then_v", "go test ./b; go test -v ./a", goQuietB + goShownA, false, false},
+		{"go_testmain_exit", "go test -v ./...", goShownA + goQuietB, false, false},
+		{"go_v_tail", "go test -v ./a 2>&1 | tail -50", goShownA, false, false},
+		{"go_v_group_tail", "(go vet ./a; go test -v ./a) | tail -50", goShownA, false, false},
+		{"go_v_loop_grep", "for p in a c; do go test -v ./$p; done | grep -v noise", goShownA, false, false},
+		{"go_v_redirect", "go test -v ./a > out.log; cat out.log", goShownA, false, false},
+		{"go_v_capture", "out=$(go test -v ./a); echo $out", goShownA, false, false},
+		{"go_filtered_by_make", "make test", "--- PASS: TestDB (0.00s)\nok  \tdemo/a\t0.007s\n", false, false},
+		{"go_v_by_make", "make test", goShownA, true, false},
+		{"go_truncated_result", "go test -v ./a", goShownA + "... [120 lines truncated] ...\n", false, false},
+		{"go_plus_pytest", "go test -v ./a && pytest -s tests", goShownA, false, false},
+		// cargo test
+		{"cargo_default", "cargo test -p demo", cargoHide, false, false},
+		{"cargo_show_output_skip", "cargo test -p demo -- --show-output", cargoSkip, true, true},
+		{"cargo_show_output", "cargo test -p demo -- --show-output", cargoClean + cargoEmpty, true, false},
+		{"cargo_one_binary_hidden", "cargo test -- --show-output; cargo test -p b", cargoClean + cargoHide, false, false},
+		{"cargo_nocapture", "cargo test -p demo -- --nocapture", cargoHide, true, false},
+		{"cargo_nocapture_not_everywhere", "cargo test -- --nocapture; cargo test -p b", cargoHide + cargoHide, false, false},
+		{"cargo_then_nextest", "cargo test -- --show-output && cargo nextest run", cargoClean, false, false},
+		{"cargo_ignored_for_db", "cargo test -- --show-output", cargoIgn, true, true},
+		{"cargo_quiet_hides_ignored", "cargo test -q -- --show-output", cargoIgnQ, false, false},
+		// pytest
+		{"pytest_default", "pytest tests", pyHead + pySum, false, false},
+		{"pytest_rP_shown", "pytest -rP tests", pyHead + pyPasses + pyTitle + pyStdout + pySkipLog + pySum, true, true},
+		{"pytest_rP_nothing_printed", "pytest -rP tests", pyHead + pyPasses + pySum, true, false},
+		{"pytest_rP_show_capture_no", "pytest -rP --show-capture=no tests", pyHead + pyPasses + pyTitle + pySum, false, false},
+		{"pytest_rP_show_capture_no_teardown_only", "pytest -rP --show-capture=no tests", pyHead + pyPasses + pySum, false, false},
+		{"pytest_rP_show_capture_from_config", "pytest -rP tests", pyHead + pyPasses + pyTitle + pySum, false, false},
+		{"pytest_rP_show_capture_from_env", `PYTEST_ADDOPTS="--show-capture=stderr" pytest -rP tests`, pyHead + pyPasses + pySum, false, false},
+		{"pytest_rP_second_test_hidden", "pytest -rP tests", pyHead + pyPasses + pyTitle + pyStdout + "rows=3\n" + pyTitle + pySum, false, false},
+		{"pytest_s", "python3 -m pytest -sv tests", pyHead + pySum, true, false},
+		{"pytest_rs_is_not_s", "pytest -rs tests", pyHead + pySum, false, false},
+		{"pytest_xdist_s", "pytest -s -n 2 tests", pyXdist + pySum, false, false},
+		{"pytest_xdist_rP_lost", "pytest -s -rP -n 2 tests", pyXdist + pyPasses + pySum, false, false},
+		{"pytest_xdist_rP", "pytest -rP -n 2 tests", pyXdist + pyPasses + pyTitle + "[gw0] linux -- Python 3.12.13 python\n" + pyStdout + "rows=3\n" + pySum, true, false},
+		{"pytest_rP_skip_reason_missing", "pytest -rP tests", pyHead + pyPasses + pySumSkip, false, false},
+		{"pytest_rA_skip_reason", "pytest -rA tests", pyHead + pyPasses + pyReason + pySumSkip, true, false},
+		{"pytest_v_s_skip_reason", "pytest -v -s tests", "test_a.py::test_s SKIPPED (slow on CI)      [ 50%]\n" + pySumSkip, true, false},
+		{"pytest_v_s_reason_cut", "pytest -v -s tests", "test_a.py::test_s SKIPPED (service at (x) is n...)      [ 50%]\n" + pySumSkip, false, false},
+		{"pytest_two_runs", "pytest a; pytest -rP b", pyHead + pySum + pyHead + pyPasses + pySum, false, false},
+		{"pytest_via_make", "make test", pyHead + pyPasses + pySum, true, false},
+		// unittest
+		{"unittest", "python3 -m unittest tests.test_a", utOne, true, false},
+		{"unittest_b", "python3 -m unittest -b tests.test_a", utOne, false, false},
+		{"unittest_vb", "python3 -m unittest -vb tests.test_a", utOne, false, false},
+		{"unittest_buffer", "python3 -m unittest --buffer tests.test_a", utOne, false, false},
+		{"unittest_unknown_wrapper", "make test", utOne, false, false},
+		{"unittest_skip_unexplained", "python3 -m unittest tests.test_a", utSkip, false, false},
+		{"unittest_v_skip_explained", "python3 -m unittest -v tests.test_a", utSkipV, true, false},
+		{"unittest_two_runs", "python3 -m unittest -b a; python3 -m unittest b", utOne + utOne, false, false},
+		// node --test, directly and behind npm
+		{"node_tap", "node --test a.test.mjs", nodeTap, true, false},
+		{"node_spec_db_skip", "npm test", nodeSpec, true, true},
+		{"node_totals_only", "npm test", nodeTotals, false, false},
+		// jest and vitest
+		{"jest_console_visible", "npx jest a.test.js", jestLog, true, false},
+		{"jest_totals_only", "npx jest a.test.js", jestTotals, false, false},
+		{"jest_silent", "npx jest --silent a.test.js", jestTotals, false, false},
+		{"jest_explicit", "npx jest --verbose --silent=false a.test.js", jestList, true, false},
+		{"npm_explicit", "npm test -- --silent=false --verbose", jestList, true, false},
+		{"npm_silent_is_npms_own", "npm test --silent=false", jestList, false, false},
+		{"jest_overridden_again", "npx jest --verbose --silent=false --silent a.test.js", jestList, false, false},
+		{"jest_skip_unlisted", "npx jest", jestSkip, false, false},
+		{"vitest_agent_reporter", "npx vitest run --silent=false", viteAgent, false, false},
+		{"vitest_config_silent", "npx vitest run --reporter=verbose", viteList, false, false},
+		{"vitest_explicit", "npx vitest run --reporter=verbose --silent=false", viteList, true, false},
+		{"vitest_skip_logged", "npx vitest run --reporter=verbose --silent=false", viteListed, true, true},
 	} {
-		run := summarizeTestRun(tc.category, tc.out, false)
-		if run.Status != "passed" || run.CountUnit != "tests" || run.OutputHidden != tc.hidden || run.DBUnverified != tc.db {
-			t.Errorf("%s: got %+v want hidden=%v db=%v", tc.name, run, tc.hidden, tc.db)
+		run := summarizeTestCommand(tc.command, tc.out, false)
+		if run.Status != "passed" || run.CountUnit != "tests" || run.OutputHidden == tc.shown || run.DBUnverified != tc.db {
+			t.Errorf("%s: got %+v want shown=%v db=%v", tc.name, run, tc.shown, tc.db)
 		}
+	}
+}
+
+// The verdict must survive the real stream path, where only the tool call
+// carries the command.
+func TestAgentStreamKeepsCommandVisibility(t *testing.T) {
+	event := func(role string, block map[string]any) string {
+		raw, err := json.Marshal(map[string]any{"type": role, "message": map[string]any{"role": role, "content": []any{block}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw) + "\n"
+	}
+	stream := func(command, out string) TestRunSummary {
+		raw := event("assistant", map[string]any{"type": "tool_use", "id": "t1", "name": "Bash", "input": map[string]any{"command": command}}) +
+			event("user", map[string]any{"type": "tool_result", "tool_use_id": "t1", "content": out})
+		runs := parseAgentStream([]byte(raw)).TestRuns
+		if len(runs) != 1 {
+			t.Fatalf("runs: %+v", runs)
+		}
+		return runs[0]
+	}
+	if run := stream("python3 -m unittest tests.test_a", utOne); run.OutputHidden || run.Category != "python_unittest" {
+		t.Errorf("plain unittest: %+v", run)
+	}
+	run := stream("python3 -m unittest -b tests.test_a", utOne)
+	if !run.OutputHidden {
+		t.Errorf("buffered unittest must stay hidden: %+v", run)
+	}
+	if raw, _ := json.Marshal(run); strings.Contains(string(raw), "unittest -b") {
+		t.Errorf("the receipt must not carry the command: %s", raw)
 	}
 }

@@ -278,8 +278,8 @@ func parseAgentStreamWithWorkDir(raw []byte, workDir string) agentStream {
 					stream.tel.noteToolUse(blk.ID, blk.Name)
 					if blk.ID != "" {
 						toolLabels[blk.ID] = label
-						if category := bashTestCategory(blk.Name, blk.Input); category != "" {
-							testCommands[blk.ID] = category
+						if command := bashTestCommand(blk.Name, blk.Input); command != "" {
+							testCommands[blk.ID] = command
 						}
 						if isFileMutatingTool(blk.Name) {
 							editTools[blk.ID] = true
@@ -303,8 +303,8 @@ func parseAgentStreamWithWorkDir(raw []byte, workDir string) agentStream {
 						stream.TestRuns[i].Stale = true
 					}
 				}
-				if category := testCommands[blk.ToolUseID]; category != "" {
-					stream.TestRuns = appendTestRun(stream.TestRuns, summarizeTestRun(category, full, blk.IsError))
+				if command := testCommands[blk.ToolUseID]; command != "" {
+					stream.TestRuns = appendTestRun(stream.TestRuns, summarizeTestCommand(command, full, blk.IsError))
 				}
 				body := stripSandboxWorkPrefix(full, workPrefix)
 				body = compactHeadTail(strings.TrimSpace(body), 1400)
@@ -347,8 +347,9 @@ func isFileMutatingTool(name string) bool {
 	}
 }
 
-// bashTestCategory classifies a Bash tool call as a test or build command.
-func bashTestCategory(name string, rawInput json.RawMessage) string {
+// bashTestCommand returns the command of a Bash tool call that runs a test or
+// build tool, or "".
+func bashTestCommand(name string, rawInput json.RawMessage) string {
 	if strings.TrimSpace(name) != "Bash" || len(rawInput) == 0 {
 		return ""
 	}
@@ -358,7 +359,10 @@ func bashTestCategory(name string, rawInput json.RawMessage) string {
 	if json.Unmarshal(rawInput, &input) != nil {
 		return ""
 	}
-	return classifyTestCommand(input.Command)
+	if classifyTestCommand(input.Command) == "" {
+		return ""
+	}
+	return input.Command
 }
 
 func stripSandboxWorkPrefix(s, workDir string) string {

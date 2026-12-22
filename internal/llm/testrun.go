@@ -25,8 +25,9 @@ type TestRunSummary struct {
 	// exercised (no DB configured, skipped or returned early). Passing counts
 	// from such a run never prove real database behavior.
 	DBUnverified bool `json:"db_unverified,omitempty"`
-	// OutputHidden marks a runner that captured the output of passing tests,
-	// so a silent skip inside them could not have been seen.
+	// OutputHidden is set unless the output of passing tests provably reached
+	// the result, so a silent skip inside them could have gone unseen. See
+	// passingOutputShown.
 	OutputHidden bool `json:"-"`
 	// Granularity of go test counts: TopLevelPassed and SubtestPassed split
 	// Passed (tests only, never summed across units); PackagesPassed counts
@@ -121,6 +122,9 @@ var (
 	// followed by a DB term. Per line, case-insensitive. "no <DB term>" is
 	// decided separately by dbNoTermUnverified.
 	dbUnverifiedLine = regexp.MustCompile(`(?im)\b(?:database|db|postgres(?:ql)?|mysql|mariadb|sqlite|mongo(?:db)?|redis|database_url|[a-z_]*dsn)\b[^\n]{0,80}?\b(?:not (?:set|configured|available|reachable|found)|unavailable|unset|missing|skip(?:ped|ping)?|returning early|early return)\b|\bskip(?:ped|ping)?\b[^\n]{0,80}?\b(?:database|db|postgres(?:ql)?|mysql|mariadb|mongo(?:db)?|redis|database_url|[a-z_]*dsn)\b`)
+	// dbSkipListed matches a runner's own skip listing whose reason names a
+	// database: cargo "... ignored, needs DATABASE_URL", node "﹣ name # reason".
+	dbSkipListed = regexp.MustCompile(`(?im)(?:\.\.\. ignored,|^\s*﹣ [^\n]*#)[^\n]*\b(?:database|db|postgres(?:ql)?|mysql|mariadb|sqlite|mongo(?:db)?|redis|database_url|[a-z_]*dsn)\b`)
 	// dbNoTerm captures the text after "no <DB term>" on the same line.
 	dbNoTerm = regexp.MustCompile(`(?im)\bno (?:database|db|postgres(?:ql)?|mysql|database_url|dsn)\b([^\n]{0,48})`)
 	// dbNoTermOutcome is a success report such as "no database errors" or
@@ -159,7 +163,7 @@ func summarizeTestRun(category, output string, isError bool) TestRunSummary {
 		run.ExitCode = 1
 	}
 	parseTestCounts(&run, clean)
-	run.DBUnverified = dbUnverifiedLine.MatchString(clean) || dbNoTermUnverified(clean)
+	run.DBUnverified = dbUnverifiedLine.MatchString(clean) || dbSkipListed.MatchString(clean) || dbNoTermUnverified(clean)
 	switch {
 	case run.ExitCode != 0 || run.Failed > 0:
 		run.Status = "failed"
@@ -171,8 +175,10 @@ func summarizeTestRun(category, output string, isError bool) TestRunSummary {
 	return run
 }
 
+func atoiOrZero(s string) int { n, _ := strconv.Atoi(s); return n }
+
 func parseTestCounts(run *TestRunSummary, output string) {
-	atoi := func(s string) int { n, _ := strconv.Atoi(s); return n }
+	atoi := atoiOrZero
 	if matches := cargoResult.FindAllStringSubmatch(output, -1); matches != nil {
 		for _, m := range matches {
 			run.Passed += atoi(m[1])
@@ -180,8 +186,6 @@ func parseTestCounts(run *TestRunSummary, output string) {
 			run.Skipped += atoi(m[3])
 		}
 		run.CountUnit = "tests"
-		// --show-output prints two "successes:" headers per test binary.
-		run.OutputHidden = strings.Count(output, "\nsuccesses:\n") < 2*len(matches)
 		return
 	}
 	if cases := goTestCase.FindAllStringSubmatch(output, -1); cases != nil {
@@ -231,7 +235,6 @@ func parseTestCounts(run *TestRunSummary, output string) {
 	if line := pytestSummary.FindAllString(output, -1); line != nil {
 		addCountWords(run, line[len(line)-1])
 		run.CountUnit = "tests"
-		run.OutputHidden = !strings.Contains(output, "= PASSES =") // pytest -rP
 		return
 	}
 	if matches := tapCount.FindAllStringSubmatch(output, -1); matches != nil {

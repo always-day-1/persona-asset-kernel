@@ -925,18 +925,12 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest, lc *
 			}
 			closureEval = evaluateCodeClosure(harvestRes, resp.AgentTestRuns, synthesized, timedOut)
 			applyCodeClosureReceipt(deterministicMeta, closureEval)
-			closureReady := closureEval.VerificationReady
-			if !strings.EqualFold(strings.TrimSpace(fmt.Sprint(parsedPayload["status"])), "OK") || parsedPayload["db_unverified"] == true {
-				closureReady = false
-			}
+			closureEval.Published = publish
 			if !publish {
 				// No persistent artifact exists in this mode: the harvested
-				// delta is destroyed with the copy. Never claim closure for a
-				// delivery that never reached the target tree.
-				closureReady = false
+				// delta is destroyed with the copy.
 				appendPayloadGap(parsedPayload, codeDiscardedGap)
 			}
-			deterministicMeta["closure_ready"] = closureReady
 			evidence.codeRoot = workCopy
 			evidence.testRuns = resp.AgentTestRuns
 			evidence.hasTests = true
@@ -1114,6 +1108,13 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest, lc *
 		out.Executor == "worktree_agent",
 	)
 	pathPolicy.strictLegacySlash = w.StrictLegacySlash
+	// Read the worker's own words before any rewrite can replace them: an
+	// declared database skip outlives every later stage.
+	if req.Mode == "code" && selfReportedDBSkip(out.Payload) {
+		evidence.dbSkipClaimed = true
+		closureEval.VerificationReady = false
+		applyCodeClosureReceipt(deterministicMeta, closureEval)
+	}
 	if deterministicMeta != nil {
 		auditRecorder.addPathStats(pathPolicy.normalizePayload(gate, deterministicMeta))
 	}
@@ -1321,7 +1322,6 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest, lc *
 			appendPayloadGap(outcome.Payload, codeDiscardedGap)
 			if verification, _ := outcome.Payload["verification"].(map[string]any); verification != nil {
 				verification["delivery"] = "discarded"
-				verification["closure_ready"] = false
 				verification["published"] = false
 			}
 		}
@@ -1569,13 +1569,12 @@ func reconcileDocStatus(payload map[string]any, gatePassed bool, gap string) {
 // selectAuthoritativeTestRun chooses the single authoritative TestRunSummary
 // from observed command receipts. Normally it returns the last command, EXCEPT
 // when the last command is a passing lint/build-only check with no parsed test
-// counts (e.g. go_vet, go_build, cargo_build, tsc) immediately preceded—with
-// no intervening file edit (Stale) or failure—by a passing test-suite run with
-// parsed counts. That prevents a trailing `go vet` from wiping out `go test -v`
-// pass counts. A failed/non-zero run behind such trailing count-less passing
-// checks is still returned as the authoritative negative result: a green vet
-// must never mask an earlier failed test. Pre-edit Stale results are never
-// promoted; when the scan hits one it falls back to the trailing command.
+// counts (e.g. go_vet, go_build, cargo_build, tsc): the final test-suite run
+// before it, with no intervening file edit (Stale), is returned instead, so a
+// trailing `go vet` cannot wipe out `go test -v` pass counts. A final test run
+// without counts stays authoritative: an older green run never stands in for
+// it. A failed run not superseded by a counted pass is returned as the
+// authoritative negative result. Pre-edit Stale results are never promoted.
 func selectAuthoritativeTestRun(runs []llm.TestRunSummary) llm.TestRunSummary {
 	if len(runs) == 0 {
 		return llm.TestRunSummary{}
@@ -1584,6 +1583,7 @@ func selectAuthoritativeTestRun(runs []llm.TestRunSummary) llm.TestRunSummary {
 	if last.Status != "passed" || last.CountUnit != "" {
 		return last
 	}
+	uncountedTest := isCodeTestCategory(last.Category)
 	for i := len(runs) - 2; i >= 0; i-- {
 		r := runs[i]
 		if r.Status == "failed" || r.ExitCode != 0 {
@@ -1593,7 +1593,13 @@ func selectAuthoritativeTestRun(runs []llm.TestRunSummary) llm.TestRunSummary {
 			break
 		}
 		if r.Status == "passed" && r.CountUnit != "" {
+			if uncountedTest {
+				break
+			}
 			return r
+		}
+		if !uncountedTest && isCodeTestCategory(r.Category) {
+			last, uncountedTest = r, true
 		}
 	}
 	return last
@@ -1637,20 +1643,22 @@ const testEnvSandboxIsolated = "sandbox_isolated"
 // needs no separate verification-closure call: it finished on its own (not
 // synthesized, not timed out), delivered a non-empty change set, and its
 // authoritative test receipt passed with parsed counts, zero failures and no
-// later file edit. The caller also requires the worker's own status=OK. It
+// later file edit. reconcileCodeClosure adds the delivery conditions. It
 // proves verification closure only, never requirement completeness: L1 still
 // owns the judgement on unmet deliverables. A green run yields false when its
 // database paths were skipped, nil (JSON null) when a skip was unobservable.
 func codeClosureReady(harvest repokernel.HarvestScopeResult, runs []llm.TestRunSummary, synthesized, timedOut bool) any {
-	if synthesized || timedOut || len(harvest.ModifiedFiles) == 0 || len(runs) == 0 {
+	if synthesized || timedOut || len(harvest.ModifiedFiles) == 0 {
 		return false
 	}
-	auth, db := selectAuthoritativeTestRun(runs), buildTestEvidence(runs).DBUnverified
-	green := auth.Status == "passed" && !auth.Stale && auth.CountUnit != "" && auth.Failed == 0 && auth.Passed > 0
-	if green && db == dbUnknown {
+	if blocker, _ := classifyCodeTestRuns(runs); blocker != "" {
+		return false
+	}
+	db := buildTestEvidence(runs).DBUnverified
+	if db == dbUnknown {
 		return nil
 	}
-	return green && db == false
+	return db == false
 }
 
 // codeDiscardedGap is the truthful delivery gap recorded when code_publish is
@@ -3932,6 +3940,30 @@ func buildCandidate(raw map[string]any, req mcp.SidecarWorkerRequest, determinis
 	return out
 }
 
+// hostOwnedKeys are verdict, evidence and count fields that only verification
+// may carry, by normalized name. The same name at the top level comes from a
+// model (draft or rewrite) and would hand readers a second value to fall back
+// on when the host verdict is null. True means code receipts only.
+var hostOwnedKeys = map[string]bool{
+	"closureready": false, "verificationready": false,
+	"dbunverified": true, "closureblockers": true, "evidenceverify": true, "published": true,
+	"testrunsummary": true, "recenttestruns": true, "testrunsobserved": true,
+	"testsafterlastedit": true, "freshafterlastedit": true, "stale": true, "testsstale": true,
+	"exitcode": true, "testexitcode": true, "exit": true,
+	"passed": true, "failed": true, "skipped": true,
+	"testspassed": true, "testsfailed": true, "testsskipped": true,
+}
+
+// dropHostOwnedKeys removes top-level model copies of host-owned fields.
+func dropHostOwnedKeys(out map[string]any, mode string) {
+	for key := range out {
+		name := strings.ToLower(strings.NewReplacer("_", "", "-", "", " ", "").Replace(key))
+		if codeOnly, owned := hostOwnedKeys[name]; owned && (!codeOnly || mode == "code") {
+			delete(out, key)
+		}
+	}
+}
+
 // explicitExtraMarkers map optional high-noise receipt sections to the
 // language in task_brief/focus_questions that counts as an explicit request.
 // Matching is deliberately narrow: the generation contract tells the worker to
@@ -3945,6 +3977,7 @@ var (
 )
 
 // slimCandidateReceipt removes redundant or unrequested receipt sections:
+//   - model copies of host-owned verdict and count fields are dropped;
 //   - code-mode LLM test_results are dropped; verification.test_run_summary is
 //     the unique count source;
 //   - changes.modified_files duplicates the deterministic
@@ -3953,6 +3986,7 @@ var (
 //     explicitly asks for them (marker match) or the value is empty; the
 //     prompt contract makes the worker emit them only on such requests.
 func slimCandidateReceipt(out map[string]any, req mcp.SidecarWorkerRequest, deterministicMeta map[string]any) {
+	dropHostOwnedKeys(out, req.Mode)
 	if req.Mode == "code" {
 		// The deterministic test_run_summary receipt is the sole count source.
 		delete(out, "test_results")
@@ -4752,7 +4786,7 @@ func (e *defaultSessionExecutor) runCodeAgentInCopy(ctx context.Context, req mcp
 			"(2) Minimal, complete edits: apply clean minimal fixes strictly inside allowed_paths covering EVERY requested edge condition, error/fallback branch, and caller entry point, with zero out-of-scope churn. "+
 			"(3) Persistent regression tests and authoritative final test run: add deterministic regression tests matching the repository's existing test layout (when the repo uses dedicated test files, add tests there alongside any inline tests; NEVER substitute ad-hoc inline scripts for real repository or suite tests). "+
 			"Run static checks, builds (such as go vet, tsc, cargo check), and any broad or repository-wide suites FIRST (if unrelated sibling packages fail due to sandbox environment limits such as a missing database or service, note them transparently in gaps). %s"+
-			"ALWAYS run the targeted verbose test suite covering all modified packages or modules LAST (for example `go test -v -race ./<modified-pkg>/...`, `cargo test -p <crate> -- --show-output`, `node --test <target-tests>`), WITHOUT piping output through `tail`, `head`, `grep -c`, or `wc -l` that strips test-runner summary lines, so the final test command emits exact countable pass/fail/skip receipts with exit code 0. Do NOT edit files after that final green run. "+
+			"ALWAYS run the targeted verbose test suite covering all modified packages or modules LAST (for example `go test -v -race ./<modified-pkg>/...`, `cargo test -p <crate> -- --show-output`, `pytest -rA <tests>`, `node --test <target-tests>`, `jest --verbose --silent=false <tests>`, `vitest run --reporter=verbose --silent=false <tests>`), as ONE runner per command, WITHOUT piping output through `tail`, `head`, `grep`, or `wc -l`, redirecting it, or silencing passing tests (`-q`, `-b`, `--show-capture`, `--silent`): a skipped database path must stay visible or readiness is reported as unknown, so the final test command emits exact countable pass/fail/skip receipts with exit code 0. Do NOT edit files after that final green run. "+
 			"(4) Clean closeout before budget wall: delete any scratch probe files you created (such as zz_scratch* or .tmp_* files) and never leave compiled binaries in the working copy. "+
 			"As soon as tests pass with exit code 0, 0 failures, and 0 skips—OR upon approaching turn %d%s or receiving any <budget-notice> final-turn warning—STOP calling tools immediately and emit your final JSON response. "+
 			"STRICT FINAL JSON CONTRACT: Your final response MUST begin with '{' and end with '}' as ONLY one valid JSON object (ZERO markdown fences, ZERO prose before or after JSON) with fields: "+

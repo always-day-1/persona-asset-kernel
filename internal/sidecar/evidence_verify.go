@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"math"
@@ -816,10 +817,23 @@ func buildTestEvidence(runs []llm.TestRunSummary) testEvidence {
 
 // dbUnverifiedGap is the fixed, content-free gap for a run whose tests did
 // not exercise a configured database.
-const dbUnverifiedGap = "测试输出显示数据库路径未实际执行（未配置数据库、跳过或提前返回），相关数据库行为与并发未验证，通过计数不代表真实数据库验证。"
+const dbUnverifiedGap = "测试输出或 Worker 自报显示数据库路径未实际执行（未配置数据库、跳过或提前返回），相关数据库行为与并发未验证，通过计数不代表真实数据库验证。"
 
 // dbUnknown is the db_unverified value of a run that could not show a skip.
-const dbUnknown, dbUnknownGap = "unknown", "测试命令未显示通过用例的输出，无法判断数据库路径是否被跳过，数据库验证状态未知；请用能显示通过用例输出的方式重跑（如 go test -v、cargo test -- --show-output、pytest -rP）。"
+const dbUnknown, dbUnknownGap = "unknown", "测试命令未显示通过用例的输出，无法判断数据库路径是否被跳过，数据库验证状态未知；请单独运行一个能显示通过用例输出和跳过原因的命令（如 go test -v、cargo test -- --show-output、pytest -rA），不要过滤、重定向或静默输出。"
+
+// selfReportedDBSkip reports whether the raw worker draft declares that database
+// paths were not exercised. Only that declaration counts: a claim that they were
+// is never evidence.
+func selfReportedDBSkip(raw map[string]any) bool {
+	nested, _ := raw["verification"].(map[string]any)
+	for _, claim := range []any{raw["db_unverified"], nested["db_unverified"]} {
+		if strings.EqualFold(strings.TrimSpace(fmt.Sprint(claim)), "true") {
+			return true
+		}
+	}
+	return false
+}
 
 // evidenceInputs carries the host facts one run can verify against.
 type evidenceInputs struct {
@@ -832,6 +846,8 @@ type evidenceInputs struct {
 	registered map[string]bool
 	testRuns   []llm.TestRunSummary
 	hasTests   bool
+	// dbSkipClaimed: the worker itself reported db_unverified=true.
+	dbSkipClaimed bool
 }
 
 // applyEvidenceVerify runs the single host verification primitive for the
@@ -885,19 +901,22 @@ func applyEvidenceVerify(payload, meta map[string]any, in evidenceInputs) {
 	if in.mode == "doc" {
 		receipt["doc"] = buildDocEvidence(payload, in.docSnap, in.docPreview, in.docUpdates, in.registered)
 	}
-	if in.mode == "code" && in.hasTests {
+	if in.mode == "code" && (in.hasTests || in.dbSkipClaimed) {
 		tests := buildTestEvidence(in.testRuns)
+		if in.dbSkipClaimed {
+			tests.DBUnverified = true
+		}
 		receipt["tests"] = tests
 		meta["db_unverified"] = tests.DBUnverified
 		if tests.DBUnverified == true {
 			downgradeOfflineTestRun(meta)
 			appendPayloadGap(payload, dbUnverifiedGap)
+			// A worker self-report cannot claim the database was exercised.
+			if _, claimed := payload["db_unverified"]; claimed {
+				payload["db_unverified"] = true
+			}
 		} else if ready, set := meta["verification_ready"]; set && ready == nil {
 			appendPayloadGap(payload, dbUnknownGap)
-		}
-		// A worker self-report cannot claim the database was exercised.
-		if claim, claimed := payload["db_unverified"]; claimed && claim != true && tests.DBUnverified != false {
-			payload["db_unverified"] = tests.DBUnverified
 		}
 	}
 	meta["evidence_verify"] = receipt
