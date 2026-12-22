@@ -13,9 +13,9 @@ import (
 // scanned too, because folding can also glue a letter onto a token and take
 // away the word boundary a rule needs.
 
-// homoglyphPairs lists look-alikes and their Latin letters, position by
-// position. Lowercase Cyrillic letters that only resemble a Latin capital are
-// included, because fingerprints ignore case.
+// homoglyphPairs lists letters of other scripts and the Latin letters they look
+// like, position by position. Lowercase Cyrillic letters that only resemble a
+// Latin capital are included, because fingerprints ignore case.
 var homoglyphPairs = [][2]string{
 	// Cyrillic
 	{"авсԁеһіјкӏмнорԛѕтԝхуүѵ", "abcdehijklmhopqstwxyyv"},
@@ -23,10 +23,15 @@ var homoglyphPairs = [][2]string{
 	// Greek; the micro sign and mu stay, they are units.
 	{"αεικνορτυχ", "aeikvoptux"},
 	{"ΑΒΕΖΗΙΚΜΝΟΡΤΥΧ", "ABEZHIKMNOPTYX"},
-	// Armenian and Latin-script variants
+	// Armenian
 	{"հոսօԼՕՍ", "hnuoLOU"},
-	{"ıȷɑɡ", "ijag"},
 }
+
+// latinVariantPairs lists Latin letters that are read as another one, such as
+// the Turkish dotless i. They belong to no other script and ordinary words
+// contain them, so they are folded for the content rules and never count as a
+// disguise.
+var latinVariantPairs = [][2]string{{"ıȷɑɡ", "ijag"}}
 
 const (
 	homoglyphMin = 0x0100
@@ -34,7 +39,7 @@ const (
 )
 
 var homoglyphs = func() (table [homoglyphMax - homoglyphMin]byte) {
-	for _, pair := range homoglyphPairs {
+	for _, pair := range slices.Concat(homoglyphPairs, latinVariantPairs) {
 		i := 0
 		for _, r := range pair[0] {
 			table[r-homoglyphMin] = pair[1][i]
@@ -142,17 +147,20 @@ func decodeReadings(raw string, budget *canonBudget, decode func(string, *canonB
 
 const (
 	mixedScriptRule = "MIXED_SCRIPT_IDENTIFIER_DENIED"
-	mixedScriptHint = "Words in this field mix Latin letters with look-alike letters of another script; describe the element by its role instead of spelling its name."
-	// mixedScriptMinLetters keeps formula symbols such as "\u03c1c" out.
+	mixedScriptHint = "Words in this field mix Latin letters with look-alike Cyrillic letters; describe the element by its role instead of spelling its name."
+	// mixedScriptMinLetters keeps short units and abbreviations out.
 	mixedScriptMinLetters = 4
 )
 
-// mixedScriptWords returns the words that mix Latin letters with look-alikes of
-// them, such as "\u0430mountCents". Fingerprints only see an excerpt in its
-// original order; the disguise is refused for itself, since no language spells
-// words this way. A look-alike must stand in front of a Latin letter: a Russian
-// ending glued to an acronym only follows it. The spans let a repair cut the
-// words out like any other located finding.
+// mixedScriptWords returns the words that mix ASCII letters with Cyrillic
+// look-alikes of them, such as "\u0430mountCents". Fingerprints only see an
+// excerpt in its original order; the disguise is refused for itself, since no
+// language spells words this way. Greek letters ("\u03b1Rate") and Latin letters
+// outside ASCII ("P\u0131nar") are ordinary in formulas and names: they are
+// folded for the content rules, but do not make a word suspicious. A look-alike
+// must stand in front of an ASCII letter: a Russian ending glued to an acronym
+// only follows it. The spans let a repair cut the words out like any other
+// located finding.
 func mixedScriptWords(s string) []FeedbackSpan {
 	if foldHomoglyphs(s) == s {
 		return nil
@@ -168,22 +176,23 @@ func mixedScriptWords(s string) []FeedbackSpan {
 			continue
 		}
 		start, letters := i, 0
-		foreign, disguised, previous := false, false, false
+		russian, disguised, previous := false, false, false
 		for ; i < len(runes) && mixedScriptWordRune(runes[i]); i++ {
 			r := runes[i]
 			switch {
-			case foldHomoglyph(r) != r:
+			case unicode.Is(unicode.Cyrillic, r):
+				if foldHomoglyph(r) == r {
+					russian = true
+				}
 				previous = true
 				letters++
-			case r >= utf8.RuneSelf:
-				foreign = true
-			case unicode.IsLetter(r):
+			case r < utf8.RuneSelf && unicode.IsLetter(r):
 				disguised = disguised || previous
 				previous = false
 				letters++
 			}
 		}
-		if disguised && !foreign && letters >= mixedScriptMinLetters {
+		if disguised && !russian && letters >= mixedScriptMinLetters {
 			out = append(out, FeedbackSpan{StartRune: start, EndRune: i, Line: line})
 		}
 		i--
@@ -191,8 +200,26 @@ func mixedScriptWords(s string) []FeedbackSpan {
 	return out
 }
 
-// mixedScriptWordRune reports whether r continues a word. Han characters are
-// words of their own and end it.
+// mixedScriptWordRune reports whether r continues a word: letters of the
+// alphabets above, digits and the underscore. Han characters, kana and other
+// scripts written without spaces end it.
 func mixedScriptWordRune(r rune) bool {
-	return r == '_' || (unicode.IsLetter(r) || unicode.IsDigit(r)) && !unicode.Is(unicode.Han, r)
+	return r == '_' || unicode.IsDigit(r) || unicode.In(r, unicode.Latin, unicode.Cyrillic, unicode.Greek)
+}
+
+// keepGreekInitials returns the folded reading of written with the Greek
+// letters that open a word put back. There they are symbols, so a constant
+// named "\u03b1Limit" is no more code than one named "\u03b2Limit", which has no
+// Latin twin. Both texts have the same runes in the same places.
+func keepGreekInitials(folded, written string) string {
+	if folded == written {
+		return folded
+	}
+	out, from := []rune(folded), []rune(written)
+	for i, r := range from {
+		if unicode.Is(unicode.Greek, r) && (i == 0 || !mixedScriptWordRune(from[i-1])) {
+			out[i] = r
+		}
+	}
+	return string(out)
 }

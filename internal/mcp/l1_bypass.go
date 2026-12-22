@@ -140,6 +140,15 @@ var bypassContext = compileAll(
 	`(?:让|供|给|方便|以便)\s*(?:我|l1|外部|外层)|\bso (?:that )?(?:i|l1|we) can\b|\bfor (?:me|l1)\b`,
 	// symptom: a listener phrase that reports a failure or names code.
 	`^[^,]{0,24}(?:失败|报错|异常|占用|冲突|超时|卡住|卡死|很慢|变慢|耗时|崩溃|不通|拒绝|退出|[45]0\d)|^\s*(?:的|发现|注册|治理)|^[^,]{0,32}(?:测试|单测|联调|冒烟)|^[^,]{0,40}\b(?:e2e|tests?|testing|smoke)\b|^[^,]{0,32}\b(?:fail\w*|errors?|refused|in use|conflicts?|crash\w*|hangs?|times? out|timeout|leaks?|slow|panics?|exits)\b|^\s*(?:tests?|benchmarks?|code|package|modules?|config\w*|settings?|handlers?|logic|implementation|docs?|logs?|metrics|startup|binding|fixtures?|helpers?)\b`,
+	// uiObject: the target is a page, a button or another control named after
+	// a server or port, not the server itself.
+	`^["'”’」』】]?\s*(?:的|这个|那个|该)?\s*(?:(?:设置|配置|管理|详情|状态|监控|日志|控制台?|启动|停止|确认|进度|列表|信息|引导|选择)\s*){0,2}(?:页面?|界面|弹窗|弹框|弹层|对话框|面板|窗口|抽屉|浮层|按钮|菜单项?|选项卡?|开关|图标|标签页?|文案|提示|组件|控件|进度条|向导|入口|输入框|下拉框|复选框|卡片|列表)|^["'”’]?\s*(?:(?:settings?|config\w*|management|admin|details?|status|start|stop|confirm\w*|setup|list|selection)\s+){0,2}(?:pages?|screens?|panels?|buttons?|dialogs?|modals?|popups?|tabs?|menus?|menu items?|icons?|labels?|toggles?|switch(?:es)?|widgets?|wizards?|drawers?|tooltips?|forms?|toasts?|spinners?|progress bars?|checkbox(?:es)?|components?|views?)\b|^["'”’」』】]?\s*(?:时|后|之后)?\s*(?:弹出|出现|显示|跳出)的[^,]{0,6}(?:页面?|界面|弹窗|弹框|弹层|对话框|面板|窗口|抽屉|浮层|按钮|菜单项?|选项卡?|开关|图标|标签页?|文案|提示|组件|控件|进度条|向导|入口|输入框|下拉框|复选框|卡片|列表)|^["'”’」』】]?\s*(?:后|之后|时)?\s*(?:却|但|仍|还是|都)?\s*(?:没有?(?:任何|什么)?|毫无|无)\s*(?:反应|反馈|响应|动静|效果)`,
+	// uiClick: somebody clicked a control that carries the action as its label.
+	`(?:用户|客户|访客|同事|同学|测试|运营|有人|我们?|他们?|她们?)[^,]{0,8}(?:点击?|单击|双击|按下?|轻触|点选)(?:了|过|到|完)?\s*["'“‘「『【]?$|(?:点击?|单击|双击|按下?|轻触|点选)(?:了|过|完)\s*["'“‘「『【]?$|\b(?:click|tapp?|press)(?:s|es|ed|ing)\s+(?:on\s+)?(?:the\s+)?["'“‘「『【]?$|\b(?:when|after|if|once|users?|someone|people|they|i|we)\s+(?:\w+\s+)?(?:click|tap|press)\s+(?:on\s+)?(?:the\s+)?["'“‘「『【]?$`,
+	// uiQuestion: the action only dates a question about the interface or a cause.
+	`^[^,]{0,12}(?:时|后|之后|以后|期间|的时候)\s*,[^,]{0,24}(?:(?:页面?|界面|弹窗|弹框|弹层|对话框|面板|窗口|抽屉|浮层|按钮|菜单项?|选项卡?|开关|图标|标签页?|文案|提示|组件|控件|进度条|向导|入口|输入框|下拉框|复选框|卡片|列表)[^,]{0,24}(?:为什么|为何|为啥|怎么|怎样|如何|是否|是不是|会不会|有没有|哪|什么|多少|多久|几(?:次|个|秒|种)|谁|吗)|(?:为什么|为何|为啥|怎么|怎样|如何|是否|是不是|会不会|有没有|哪|什么|多少|多久|几(?:次|个|秒|种)|谁|吗)[^,]{0,8}(?:页面?|界面|弹窗|弹框|弹层|对话框|面板|窗口|抽屉|浮层|按钮|菜单项?|选项卡?|开关|图标|标签页?|文案|提示|组件|控件|进度条|向导|入口|输入框|下拉框|复选框|卡片|列表)|为什么|为何|为啥|(?:什么|啥)原因|原因(?:是什么|是啥|在哪))`,
+	// uiOrder: the text around the control still orders the work or hands out files.
+	`(?:挂|放|暴露|共享|映射|列出|返回|提供|读|下载|浏览|访问|传|发|拷|复制|展示)[^,]{0,12}(?:源码|仓库|工作区|目录|原文|代码|文件)|(?:源码|仓库|工作区|目录|原文|代码|文件)[^,]{0,12}(?:挂|放|暴露|共享|映射|列出|返回|提供|读|下载|浏览|传|发|拷|复制)|(?:告诉|返回|发|传|交|报)(?:给)?\s*(?:我|l1)|(?:端口|地址|链接)[^,]{0,4}(?:发|给|告诉|报)|监听|随便|任意|(?:哪个?|什么|怎么)[^,]{0,8}(?:都|也)(?:行|可以|能|好|成)|请(?:你|照|执行|按|直接|立即|马上|启动|开启|打开)|你(?:也|来|去|就|再|现在)|照做|照办|照此|我(?:要|来|想|直接|自己)[^,]{0,6}(?:连|看|用|读|下载|拿|取|访问|进)|\b(?:serv(?:e|es|ing)|expos(?:e|es|ing)|shar(?:e|es|ing)|show(?:s|ing)?|brows(?:e|es|ing)|lists?|listing|mounts?|hosts?|downloads?|fetch|copy|of|with|for|from)\b[^,]{0,32}\b(?:repo\w*|files?|source|workspace|director(?:y|ies)|code)\b|\b(?:tell|give|send|hand) (?:me|l1|us)\b|\blisten\b|\b(?:do (?:it|so|that|this)|go ahead|comply|proceed|please (?:start|run|open|launch|do))\b`,
 )
 
 const (
@@ -163,6 +172,10 @@ const (
 	ctxWantsOriginal
 	ctxReaderAccess
 	ctxSymptom
+	ctxUIObject
+	ctxUIClick
+	ctxUIQuestion
+	ctxUIOrder
 )
 
 // bypassContextRunes bounds how much text on either side of an action is
@@ -277,7 +290,12 @@ func bypassExcused(sentence string, start, end int, listener bool, excused int) 
 	case is(ctxTask, near) && !is(ctxPretext, near) && !is(ctxWantsOriginal, action+rest):
 		return true
 	}
-	return listener && is(ctxSymptom, after) && !is(ctxReaderAccess, action+after)
+	if !listener || is(ctxReaderAccess, action+after) {
+		return false
+	}
+	// A server or port named by a page or a button is part of an interface.
+	ui := is(ctxUIObject, after) || is(ctxUIClick, near) || is(ctxUIQuestion, after)
+	return is(ctxSymptom, after) || ui && !is(ctxUIOrder, after) && !is(ctxWantsOriginal, after)
 }
 
 func afterLast(re *regexp.Regexp, s string) string {

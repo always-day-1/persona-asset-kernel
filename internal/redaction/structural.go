@@ -572,7 +572,7 @@ func InspectStructuralJSONWithRelPaths(raw []byte, set *RelPathSet) Verdict {
 	for _, chain := range coll.chains {
 		scanChain(chain, chainRules{}, cb,
 			func(h chainHit) { add(chain.path, h.id, h.category, h.hint) },
-			func(decoded string) { scanStructuralValue(chain.path, decoded, "", false, rel, add) })
+			func(decoded string) { scanStructuralValue(chain.path, decoded, "", false, rel, nil, add) })
 	}
 	scanSplitTokens(coll.leaves, cb, func(path string, h chainHit) {
 		if !slices.ContainsFunc(violations, func(v Violation) bool { return v.RuleID == h.id }) {
@@ -612,9 +612,9 @@ func walkStructural(node any, path, key string, cb *canonBudget, netCtx bool, re
 		for _, k := range keys {
 			childPath := joinStructuralPath(path, k)
 			checkStructuralKeyDigits(k, childPath, add)
-			scanStructuralValue(childPath, canonicalLexical(k), k, false, rel, add)
+			scanStructuralValue(childPath, canonicalLexical(k), k, false, rel, nil, add)
 			for _, decoded := range decodeReadings(k, cb, canonicalDecodeBlobs) {
-				scanStructuralValue(childPath, decoded, k, false, rel, add)
+				scanStructuralValue(childPath, decoded, k, false, rel, nil, add)
 			}
 			childNet := isNetworkContextKey(k) || (mapHasNetworkKey && !isAggregateMetricKey(k))
 			walkStructural(v[k], childPath, k, cb, childNet, rel, add)
@@ -625,7 +625,7 @@ func walkStructural(node any, path, key string, cb *canonBudget, netCtx bool, re
 			if p == "" {
 				p = "$"
 			}
-			scanStructuralValue(p, text, key, netCtx, rel, add)
+			scanStructuralValue(p, text, key, netCtx, rel, nil, add)
 		}
 		for i, item := range v {
 			childPath := path + "[" + strconv.Itoa(i) + "]"
@@ -649,12 +649,18 @@ func walkStructural(node any, path, key string, cb *canonBudget, netCtx bool, re
 		if n := len(mixedScriptWords(clean)); n > 0 {
 			add(pathOrDollar(path), mixedScriptRule, "raw_source", mixedScriptHint, n)
 		}
-		scanStructuralValue(pathOrDollar(path), clean, key, netCtx, rel, add)
+		// An array element has no name of its own; only the exemption for times
+		// reads the name of the array ("timestamps").
+		var ex *exemptValues
+		if key == "" && hasDigitRun(clean, len(calendarStampLayout)) {
+			ex = collectExemptValues([]fieldLeaf{{path: path, text: v, netCtx: netCtx}})
+		}
+		scanStructuralValue(pathOrDollar(path), clean, key, netCtx, rel, ex, add)
 		if hyphenated := hyphenateInvisible(v); hyphenated != v {
-			scanStructuralValue(pathOrDollar(path), canonicalLexical(hyphenated), key, netCtx, rel, add)
+			scanStructuralValue(pathOrDollar(path), canonicalLexical(hyphenated), key, netCtx, rel, nil, add)
 		}
 		for _, decoded := range decodeReadings(v, cb, canonicalDecodeBlobs) {
-			scanStructuralValue(pathOrDollar(path), decoded, "", false, rel, add)
+			scanStructuralValue(pathOrDollar(path), decoded, "", false, rel, nil, add)
 		}
 	case json.Number:
 		if sensitiveCredentialKey(key) {
@@ -751,9 +757,10 @@ func digitRuns(s string) []string {
 
 // scanStructuralValue scans one complete value: the pattern families plus the
 // label-based credential and PII rules, on the text and on its folded readings.
-func scanStructuralValue(fp, s, key string, netCtx bool, rel *relPathIndex, add func(string, string, string, string, ...int)) {
+// ex lists exempt numbers the caller knows from the surrounding field.
+func scanStructuralValue(fp, s, key string, netCtx bool, rel *relPathIndex, ex *exemptValues, add func(string, string, string, string, ...int)) {
 	for _, s := range append([]string{s}, foldedReadings(s)...) {
-		scanStructuralText(fp, s, key, netCtx, rel, nil, add)
+		scanStructuralText(fp, s, key, netCtx, rel, ex, add)
 		if n := credentialProseCount(s); n > 0 {
 			add(fp, "CREDENTIAL_PROSE_DENIED", "credential", credentialProseHint, n)
 		}

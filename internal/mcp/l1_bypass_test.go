@@ -121,8 +121,8 @@ func TestL1BypassPatternsMatchBotmux(t *testing.T) {
 			t.Errorf("%s differs between Go (%d patterns) and mcp.mjs (%d patterns)", name, len(want), len(got))
 		}
 	}
-	if len(bypassContext) != ctxSymptom+1 {
-		t.Errorf("%d context patterns for %d names", len(bypassContext), ctxSymptom+1)
+	if len(bypassContext) != ctxUIOrder+1 {
+		t.Errorf("%d context patterns for %d names", len(bypassContext), ctxUIOrder+1)
 	}
 	if !strings.Contains(src, "'"+bypassInstructionHint+"'") {
 		t.Error("bypass hint differs between Go and mcp.mjs")

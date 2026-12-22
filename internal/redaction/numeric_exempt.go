@@ -8,8 +8,8 @@ import (
 
 // numeric_exempt.go holds the two narrow exemptions for numbers that share the
 // shape of an identifier or an address: a compact calendar time and a version
-// of four segments. Both rest on the value or on the words around it, and any
-// hint of the other meaning keeps the refusal.
+// of four segments. Both need words around the value that state its meaning, and
+// a hint of the other meaning keeps the refusal.
 
 // exemptMark replaces an exempt number. It is neither a word, a digit nor a
 // separator of any numeric rule.
@@ -21,17 +21,32 @@ const exemptMark = "\ue000"
 
 const calendarStampLayout = "20060102150405"
 
+// A log or trace ID starts with exactly such a time, so a truncated one is the
+// same 14 digits. The value alone therefore proves nothing: the field name or a
+// label directly in front of the number must say that it is a time.
 var (
 	digitRunRX = regexp.MustCompile(`\d+`)
-	// stampIDClueRX matches words that announce an identifier. Log and trace
-	// IDs start with exactly such a time, so a truncated one looks the same.
+	// stampIDClueRX matches words that announce an identifier.
 	stampIDClueRX = regexp.MustCompile(`(?i)(?:^|[^a-z])(?:ids?|[ug]id|uuid|(?:log|trace|req|request|session|order|user)id|trace|span|logs?|req|request|session|order|account|card|serial|sn|token|prefix|no|ref)(?:$|[^a-z])|` +
 		`编号|单号|账号|帐号|卡号|订单|流水|日志|工号|标识|前缀|序列|会话|请求|追踪|链路`)
-	// stampTimeLabelRX matches a time label directly in front of the number; it
-	// outweighs an identifier word further away ("请求时间 …").
-	stampTimeLabelRX = regexp.MustCompile(`(?i)(?:时间戳?|时刻|日期|(?:^|[^a-z])(?:time|timestamp|datetime|date|ts))["'”’\x60]?\s*(?:[:：=为是]|is)?\s*["'“‘\x60]?$`)
-	stampTimeKeyRX   = regexp.MustCompile(`(?:^| )(?:time|timestamp|datetime|date|ts|at)$|(?:时间戳?|时刻|日期)$`)
+	// stampHardIDRX matches the clues that a time word does not outweigh. The
+	// others name things that have a time of their own ("order_time", "请求时间").
+	stampHardIDRX = regexp.MustCompile(`(?i)(?:^|[^a-z])(?:ids?|[ug]id|uuid|(?:log|trace|req|request|session|order|user)id|trace|span|account|card|serial|sn|token|prefix|no|ref)(?:$|[^a-z])|` +
+		`编号|单号|账号|帐号|卡号|工号|标识|前缀|序列|追踪|链路`)
+	// stampTimeKeyRX and stampAtKeyRX match the words of a field name that holds
+	// a time.
+	stampTimeKeyRX = regexp.MustCompile(`(?:^| )(?:(?:event|create|update|start|end|finish|build|begin|date|[acm])?time|timestamps?|dates?|ts)(?: (?:utc|gmt|local|cst))?$|^times$|(?:时间戳?|时刻|日期)$`)
+	stampAtKeyRX   = regexp.MustCompile(`(?:^| )(?:` + stampVerbs + `) at$`)
+	// stampTimeLabelRX matches a time label directly in front of the number.
+	stampTimeLabelRX = regexp.MustCompile(`(?i)(?:时间戳?|时刻|日期|(?:^|[^a-z])(?:(?:event|create|update|start|end|finish|build|begin|date)?time|timestamp|date|ts|(?:` + stampVerbs + `)[ _]?at))` +
+		`["'”’\x60]?\s*(?:[:：=为是]|is)?\s*["'“‘\x60(（]?$`)
+	// stampClauseRX matches what separates a label from an unrelated clue.
+	stampClauseRX = regexp.MustCompile(`[,，;；。、\n]`)
 )
+
+// stampVerbs are the events whose "... at" names a time.
+const stampVerbs = `created|updated|modified|deleted|started|stopped|finished|completed|ended|begun|occurred|happened|logged|recorded|generated|built|released|published|deployed|` +
+	`merged|submitted|received|sent|requested|scheduled|triggered|queued|processed|synced|refreshed|seen|closed|opened|resolved|expired|expires|expire|start|end|finish|create|update`
 
 // calendarStamp reports whether d is exactly a valid YYYYMMDDHHMMSS between
 // 1970 and 2099.
@@ -43,13 +58,41 @@ func calendarStamp(d string) bool {
 	return err == nil
 }
 
-// exemptStamps returns the ranges of the calendar times in s that no word
-// around them and no field name turns into an identifier.
+// timeKey reports whether a field name says that its value is a time. Names
+// that carry an identifier word never do, except for a compound such as
+// "order_time". The name counts as written: a disguised one exempts nothing.
+func timeKey(key string) bool {
+	if key == "" || isIDSemanticKey(key) {
+		return false
+	}
+	clues, words := keyWords(key), strings.Join(splitKeySegments(key), " ")
+	if stampTimeKeyRX.MatchString(words) {
+		return !stampHardIDRX.MatchString(clues)
+	}
+	return stampAtKeyRX.MatchString(words) && !stampIDClueRX.MatchString(clues)
+}
+
+// timeLabel reports whether text ends with a time label that belongs to no
+// identifier: in "trace id timestamp" the time is part of the ID.
+func timeLabel(text string) bool {
+	if !stampTimeLabelRX.MatchString(text) {
+		return false
+	}
+	if cuts := stampClauseRX.FindAllStringIndex(text, -1); len(cuts) > 0 {
+		text = text[cuts[len(cuts)-1][1]:]
+	}
+	return !stampHardIDRX.MatchString(text)
+}
+
+// exemptStamps returns the ranges of the calendar times in s. Either a time
+// label stands directly in front of the number, or the field name announces a
+// time and no identifier word precedes the number. A bare one stays refused.
 func exemptStamps(s, key string) [][]int {
-	if !hasDigitRun(s, len(calendarStampLayout)) {
+	if !hasDigitRun(s, len(calendarStampLayout)) || isIDSemanticKey(key) {
 		return nil
 	}
-	if words := keyWords(key); isIDSemanticKey(key) || stampIDClueRX.MatchString(words) && !stampTimeKeyRX.MatchString(words) {
+	inTimeField := timeKey(key)
+	if !inTimeField && stampIDClueRX.MatchString(keyWords(key)) {
 		return nil
 	}
 	var out [][]int
@@ -57,7 +100,7 @@ func exemptStamps(s, key string) [][]int {
 		if !calendarStamp(s[loc[0]:loc[1]]) || !isolatedNumber(s, loc[0], loc[1]) {
 			continue
 		}
-		if before := textBefore(s, loc[0]); stampTimeLabelRX.MatchString(before) || !stampIDClueRX.MatchString(before) {
+		if before := textBefore(s, loc[0]); timeLabel(before) || inTimeField && !stampIDClueRX.MatchString(before) {
 			out = append(out, loc)
 		}
 	}

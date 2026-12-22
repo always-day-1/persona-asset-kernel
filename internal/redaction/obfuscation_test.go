@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -14,7 +15,7 @@ import (
 // listed, or any of them when pick is set.
 func disguise(s string, pick func(n int) int) string {
 	twins := map[rune][]rune{}
-	for _, pair := range homoglyphPairs {
+	for _, pair := range slices.Concat(homoglyphPairs, latinVariantPairs) {
 		i := 0
 		for _, r := range pair[0] {
 			latin := rune(pair[1][i])
@@ -35,7 +36,7 @@ func firstTwin(int) int { return 0 }
 func claim(text string) map[string]any { return map[string]any{"status": "OK", "claim": text} }
 
 func TestHomoglyphTableIsConsistent(t *testing.T) {
-	for _, pair := range homoglyphPairs {
+	for _, pair := range slices.Concat(homoglyphPairs, latinVariantPairs) {
 		if utf8.RuneCountInString(pair[0]) != len(pair[1]) {
 			t.Fatalf("%q and %q differ in length", pair[0], pair[1])
 		}
@@ -133,15 +134,47 @@ func TestMixedScriptIdentifiers(t *testing.T) {
 	// Read as base64 this name decodes to bytes that spell mixed words.
 	garbled := base64.StdEncoding.EncodeToString([]byte("r\u0435fundWindow\u0430b"))
 	gapPass(t, New(Config{}), "identifier misread as base64", claim(garbled))
+	// Every Cyrillic look-alike counts, whatever else the word holds.
+	for _, text := range []string{
+		"\u0430mountCents", "字段 r\u0435funds30d 偏长", "p\u0430sswordHash", "max_r\u0435try",
+		"\u03b1m\u043eunt", "Y\u0131ld\u0131z\u0410cct", "関数\u0430mountCentsを確認", "\u0441onst total",
+	} {
+		gapBlocked(t, New(Config{}), text, claim(text), mixedScriptRule)
+	}
 	for _, text := range []string{
 		"阈值 α=0.05，时延 15 μs，Δt 与 ρc 分开描述",
 		"Проверка завершена, ошибок нет",
 		"ответ в формате JSONа и API\u0445",
 		"σ_max 与 ε 取默认值",
 		"café naïve résumé",
+		// Latin letters outside ASCII are spelling, not a disguise.
+		"Pınar", "Yıldız", "Kısa bir not", "Ayşe", "Pınar Yıldız raporu kısaca inceledi, sınır değeri doğru",
+		"Łódź, Žižek, ñandú, Ærø, Đặng",
+		// Greek letters are symbols, alone or in front of a name.
+		"αRate", "ρ_max", "χSquare", "κMean", "πValue", "νStep 与 τDecay", "εGreedy，ηScale",
+		"注释：将 αRate 转换为百分数", "Δx + λy ≤ ∑γ", "const αLimit = 9", "const ΔTime = 8", "α := 0.05",
+		// Several languages next to each other.
+		"Команда проверила отчёт, le résumé est prêt, 结论已同步",
+		"この関数は αRate を百分率に変換する", "コメント：再試行の上限を確認する",
 	} {
 		gapPass(t, New(Config{}), text, claim(text))
 	}
+}
+
+// A Greek symbol in a declared name is no code; the same statement in Latin or
+// disguised letters, or with a disguised keyword, still is.
+func TestGreekSymbolsDoNotHideCode(t *testing.T) {
+	g := New(Config{})
+	for _, text := range []string{"const aLimit = 9", "const \u0430Limit = 9", "c\u03bfnst limit = 9", "f\u03c5nction hold(x)"} {
+		if v := g.InspectJSON(claim(text)); !hasRule(v, "INLINE_CODE_EXCERPT_DENIED") {
+			t.Errorf("%s passed as prose: %+v", text, v.Violations)
+		}
+	}
+	// Symbols and variants are still folded for the content rules.
+	mail := strings.NewReplacer("i", "\u0131").Replace("chenqi" + "@" + "mail.example" + ".com")
+	gapBlocked(t, g, "dotless i in an address", claim(mail), "EMAIL_ADDRESS_DENIED")
+	gapBlocked(t, g, "cyrillic domain", map[string]any{"contact": "chenqi" + "@" + "\u0435xample.com"}, "EMAIL_ADDRESS_DENIED")
+	gapBlocked(t, g, "cyrillic domain word", map[string]any{"contact": "chenqi" + "@" + "\u0435xample.com"}, mixedScriptRule)
 }
 
 // Rune spans of folded text must cut exactly the hidden excerpt. The model is
@@ -213,6 +246,21 @@ func TestSpokenEmailAddresses(t *testing.T) {
 		"look at wang at example dot io",
 		"邮箱是 wang at example dot invalid，请勿外发",
 		"wang \u200bat ex\u0430mple dot com",
+		"reach me at zhaoliu at example dot com please",
+		"orchard at example dot test",
+		"orchard [at] example [dot] test", "orchard(at)example.test", "orchard [at] example[.]test",
+		// Names that merely resemble a listed word, role mailboxes, and listed
+		// words in a spelling that only addresses use.
+		"send it to fred at example dot com", "ahmed at example dot org replied", "will at example dot com",
+		"support at example dot com", "info at example dot org", "press at example dot org",
+		"opened [at] example [dot] org", "the workshop (at) example (dot) org",
+		"email the workshop at example dot org", "workshop at example dot org",
+		// Names shaped like verbs, and people behind an article.
+		"is ahmed at example dot com the right contact", "The owner is mohammed at example dot com",
+		"Our admin charles at example dot com can help", "The reviewer rose at example dot io approved",
+		"The PM chenqi at example dot com owns it", "my mail: hung at example dot com",
+		"it should be zhaoliu at example dot com", "they are liwei at example dot com", "99works at example dot com",
+		"beijing at example dot com", "用户 wanglei at example dot cn 已确认",
 	} {
 		gapBlocked(t, g, text, claim(text), "EMAIL_ADDRESS_DENIED")
 	}
@@ -231,6 +279,24 @@ func TestSpokenEmailAddresses(t *testing.T) {
 		"matrix[at] and vector(dot) helpers",
 		"把点 (dot) 对齐到中心 (at center)",
 		"polka dot at the top",
+		"The exhibit opened at example dot org yesterday.",
+		"The workshop started at example dot org this morning.",
+		"Doors closed at example dot com at noon.",
+		"The hearing ended at example dot org.", "The course began at example dot org.",
+		"The talk was held at example dot org.", "They met at example dot org.",
+		"The team arrived at example dot net.", "She spoke at example dot org on Monday.",
+		"He works at example dot com.", "The archive lives at example dot org.",
+		"The mirror is located at example dot net.", "Photos were posted at example dot net last week.",
+		"The schedule is published at example dot org.", "Prices are listed at example dot com.",
+		"Slides can be found at example dot org.", "The film is shown at example dot org.",
+		"The same theme is used at example dot com.", "The demo runs at example dot io.",
+		"Registration ends today at example dot org.", "Doors open at 7pm at example dot org.",
+		"The panel took place at example dot org.", "The annual conference at example dot org starts on Monday.",
+		// Verbs that no list names, told by the clause around them.
+		"The train departs at example dot net.", "The orchestra rehearsed at example dot org on Tuesday.",
+		"A new branch was inaugurated at example dot org.", "Refreshments were provided at example dot org.",
+		"The choir sang at example dot org.", "The rally begins promptly at example dot org.",
+		"Every ticket is scanned at example dot com.",
 	} {
 		gapPass(t, g, text, claim(text))
 	}
@@ -267,6 +333,21 @@ func TestROT13Credentials(t *testing.T) {
 	}
 }
 
+// Each name and label that announces a time, and no other.
+func TestStampFieldNames(t *testing.T) {
+	for key, want := range map[string]bool{
+		"event_time": true, "timestamp": true, "created_at": true, "createdAt": true, "updated_at": true, "time": true,
+		"date": true, "ts": true, "build_time": true, "started_at": true, "finished_at": true, "occurred_at": true,
+		"logged_at": true, "createTime": true, "start_time_utc": true, "log_time": true, "日期": true,
+		"": false, "claim": false, "candidate": false, "uptime": false, "at": false, "look_at": false, "log_at": false,
+		"trace_time": false, "time_id": false, "timeout": false, "times_seen": false, "value": false, "build": false,
+	} {
+		if timeKey(key) != want {
+			t.Errorf("timeKey(%q) = %v", key, !want)
+		}
+	}
+}
+
 func TestCalendarStampsAreNotIdentifiers(t *testing.T) {
 	const stamp = "20261222120000"
 	for d, want := range map[string]bool{
@@ -281,18 +362,50 @@ func TestCalendarStampsAreNotIdentifiers(t *testing.T) {
 	}
 	g := New(Config{})
 	for name, payload := range map[string]map[string]any{
-		"bare":            claim(stamp),
-		"prose":           claim("任务于 " + stamp + " 开始，" + "20261222130000 结束"),
 		"time label":      claim("请求时间：" + stamp),
 		"sibling glue":    {"a_note": "ok", "event_time": stamp, "state": "done"},
 		"start and end":   {"started_at": stamp, "stopped_at": "20261222130000"},
 		"list":            {"status": "OK", "times": []any{stamp, "20261222130000", "20261222140000"}},
 		"list of objects": {"items": []any{map[string]any{"event_time": stamp, "note": "ok"}, map[string]any{"event_time": "20261222130000", "note": "ok"}}},
 		"clue elsewhere":  {"summary": "trace 检查通过", "zz_time": stamp},
+		"list by name":    {"timestamps": []any{stamp, "20261222130000"}},
+		"compound field":  {"order_time": stamp},
+		"chinese field":   {"创建时间": stamp},
+		"label":           claim("timestamp " + stamp + " recorded"),
+		"english label":   claim("time: " + stamp),
+		"assignment":      claim("event_time=" + stamp),
+		"verb label":      claim("created at " + stamp),
+		"chinese created": claim("创建时间：" + stamp),
+		"chinese updated": claim("更新时间为 " + stamp + "。"),
+		"chinese date":    claim("日期（" + stamp + "）"),
+		"order time":      claim("订单创建时间：" + stamp),
+		"id in clause":    claim("编号已隐去，时间 " + stamp),
 	} {
 		gapPass(t, g, name, payload)
 	}
 	for name, payload := range map[string]map[string]any{
+		"bare":              claim(stamp),
+		"bare in prose":     claim("任务于 " + stamp + " 开始"),
+		"bare truncated id": claim("20280819221507"),
+		"other field":       {"status": "OK", "note": "20280819221507"},
+		"bare list":         {"status": "OK", "notes": []any{"时间", stamp}},
+		"beside its twin":   {"event_time": stamp, "claim": stamp},
+		"label too far":     claim("时间已核对。" + stamp),
+		"runtime":           {"runtime": stamp},
+		"word with date":    claim("update " + stamp),
+		"counter":           {"retry_times": stamp},
+		"id and time":       {"trace_id_time": stamp},
+		"trace at":          {"trace_at": stamp},
+		"time prefix":       {"time_prefix": stamp},
+		"id timestamp":      claim("trace id timestamp " + stamp),
+		"id time":           claim("日志编号时间：" + stamp),
+		"id in time field":  {"event_time": "trace " + stamp},
+		"uid field":         {"uid": stamp},
+		"request field":     {"req": stamp},
+		"session field":     {"session": stamp},
+		"disguised field":   {"tim\u0435": stamp},
+		"invalid in field":  {"event_time": "20270229120000"},
+		"16 in field":       {"event_time": stamp + "12"},
 		"invalid month":     claim("20261322120000"),
 		"invalid day":       claim("时间 20260230120000"),
 		"invalid hour":      claim("20261222250000"),

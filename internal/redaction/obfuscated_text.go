@@ -20,6 +20,8 @@ const (
 	spokenTLD          = `(?:com|org|net|io|cn|edu|gov|dev|app|co|me|ai|info|biz|example|test|invalid|xyz|tech|uk|hk|sg|jp|kr|tw|de|fr|eu)`
 )
 
+const spokenArticles = `the|an?|this|that|these|those|our|your|their|each|every|next|last|all|both|two|three`
+
 var (
 	spokenBracketRX = regexp.MustCompile(spokenBracketOpen + `(?:[aA][tT]|@|\.)` + spokenBracketClose)
 	// spokenEmailRX captures the local part, the separator and the domain name
@@ -31,11 +33,57 @@ var (
 
 	// Between bare words "at" and "dot" are also plain English. These words
 	// in front of "at" or behind it make the sentence one about a place, a
-	// site or a dot, not an address.
-	spokenNotLocal = wordSet(`look looks looked looking glance stare point points pointed pointing aim me us it them him her you here
-		there is are was were be been live lives hosted host available located found find visit see meet arrive arrives arrived stay stop
-		stops good great bad only even and or not run runs running listen listens listening site website page online down out over up
-		work works working click tap start starts end ends`)
+	// site or a dot, not an address. Words that are common mailbox or first
+	// names (info, support, press, mark, will) must stay out of the list.
+	spokenNotLocal = wordSet(`look looks looked looking glance stare point points pointed pointing aim me us it them him her you here there is are
+		was were be been live only even and or not good great bad site website page online down out over up more details lives
+		lived living host hosts hosted hosting locate located available found find finds visit visits visited see sees seen
+		saw show shows showed shown showing view viewed watch watched meet meets met meeting arrive arrives arrived arriving
+		stay stays stayed stop stops stopped stand stands stood sit sits sat run runs ran running listen listens listened
+		listening work works worked working click clicked tap tapped start starts started starting begin begins began begun
+		open opens opened opening reopen reopens reopened close closes closed closing end ends ended ending finish finishes
+		finished conclude concludes concluded launch launches launched debut debuts debuted happen happens happened happening
+		occur occurs occurred continue continues continued resume resumes resumed returned appear appears
+		appeared hold holds held gather gathers gathered assemble assembled convene convenes convened attend attends attended
+		join joins joined speak speaks spoke spoken speaking talked talking present presents presented presenting perform
+		performs performed performing play plays played playing exhibited displayed celebrated demonstrated staged organized
+		organised sponsored publish publishes published posts posted list listed announce announced advertised promoted
+		shared released uploaded streamed streaming broadcast broadcasts recorded archived documented described explained
+		mentioned featured featuring updated register registered registering subscribe subscribed apply applied enroll
+		enrolled booked reserve reserved sell sells sold selling buy bought ordered purchase purchased download
+		downloaded read reads written use uses used using build builds built made created developed designed tested deployed
+		installed maintained operated managed served serving based stationed housed placed parked redirected landed died stuck
+		today tomorrow yesterday tonight now again soon early late later first daily weekly monthly already still also
+		together everywhere elsewhere directly currently recently officially noon midnight am pm monday tuesday wednesday
+		thursday friday saturday sunday place part
+		depart departs departed leave leaves left dine dines dined ate came went gave took brought taught lost paid sent told heard kept
+		slept drove flew swam rode fought caught grown known thrown drawn laid spent split free closest nearby`)
+	spokenClockRX = regexp.MustCompile(`^\d{1,2}[ap]m$`)
+	// spokenEvents are nouns for something that takes place somewhere. They
+	// can also name a mailbox, so they count only behind an article
+	// ("the workshop at ...") and in a sentence that does not ask for mail.
+	spokenEvents = wordSet(`event events workshop workshops conference conferences webinar webinars seminar seminars exhibit exhibits
+		exhibition exhibitions gallery booth concert concerts lecture lectures talk talks session sessions ceremony festival hackathon
+		meetup summit panel keynote class classes course courses demo demos reception party fair show tour auction screening
+		performance premiere tournament race livestream stream broadcast`)
+	spokenArticleRX = regexp.MustCompile(`(?i)(?:^|[^a-z])(?:` + spokenArticles + `)\s+(?:[a-z-]+\s+){0,2}$`)
+	// spokenSubjectRX matches a clause up to its verb ("The new exhibition ..."),
+	// and spokenBeRX the auxiliary in front of a participle.
+	spokenSubjectRX = regexp.MustCompile(`(?i)(?:^|[.!?;:,，。；：\n]\s*)(?:` + spokenArticles + `)\s+(?:[a-z'-]+\s+){1,4}$`)
+	spokenBeRX      = regexp.MustCompile(`(?i)(?:^|[^a-z])(?:is|are|was|were|be|been|being|has|have|had)\s+(?:[a-z]+ly\s+)?$`)
+	// spokenPastRX and spokenPresentRX match the endings of regular verbs and of
+	// adverbs. They count only inside such a clause, and never for the names
+	// that share them.
+	spokenPastRX    = regexp.MustCompile(`^[a-z]{3,}(?:ed|ly)$`)
+	spokenPresentRX = regexp.MustCompile(`^[a-z]{3,}[^aiuos]s$`)
+	spokenVerbNames = wordSet(`ahmed mohammed muhammed mohamed hamed syed saeed naveed waheed majeed javed khaled rashed fred alfred wilfred manfred
+		winifred mildred jared reed charles james miles giles hughes jones hayes emily kelly molly sally billy lily holly carly kimberly beverly`)
+	// These past tenses are also names; they count behind a subject only.
+	spokenNameVerbs = wordSet(`sang sung won rang rose hung drew grew said`)
+	// spokenPersonRX matches words that introduce a person or an address; with
+	// one of them in front, a doubtful reading stays an address.
+	spokenPersonRX = regexp.MustCompile(`(?i)(?:^|[^a-z])(?:e-?mails?|mail|mailbox|inbox|contacts?|write|reach|cc|bcc|ping|message|address(?:es)?|to|from|by|via|with|admins?|owners?|managers?|pm|leads?|users?|engineers?|developers?|authors?|` +
+		`maintainers?|reviewers?|assignees?|colleagues?|persons?|people|accounts?|logins?|names?|named|called)(?:$|[^a-z])|邮|联系|账号|负责人`)
 	spokenNotDomain = wordSet(`the a an this that these those each every any some one its our my your their his her which what no both
 		all and or red blue green black white yellow orange purple grey gray tiny small big large single first second third last next
 		polka micro quantum center centre middle asp ado vb`)
@@ -69,7 +117,8 @@ func spokenEmailCount(s string) int {
 			hit = dot != "."
 		case "at":
 			hit = dot != "." && strings.Trim(local, "0123456789._%+-") != "" &&
-				!spokenNotLocal[local] && !spokenNotDomain[domain]
+				!spokenNotLocal[local] && !spokenClockRX.MatchString(local) && !spokenNotDomain[domain] &&
+				!spokenNotice(local, textBefore(s, from+m[2]))
 		}
 		if hit {
 			n++
@@ -79,6 +128,19 @@ func spokenEmailCount(s string) int {
 		from += m[3]
 	}
 	return n
+}
+
+// spokenNotice reports whether the text before local makes it the event or the
+// verb of a sentence about a place: "the annual conference at", "tickets were
+// checked at", "The train departs at".
+func spokenNotice(local, before string) bool {
+	if spokenVerbNames[local] || spokenPersonRX.MatchString(before) {
+		return false
+	}
+	past := spokenPastRX.MatchString(local)
+	return spokenEvents[local] && spokenArticleRX.MatchString(before) ||
+		past && spokenBeRX.MatchString(before) ||
+		(past || spokenPresentRX.MatchString(local) || spokenNameVerbs[local]) && spokenSubjectRX.MatchString(before)
 }
 
 // containsFoldASCII reports whether s holds the lowercase ASCII word in any

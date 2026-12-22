@@ -2334,8 +2334,8 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 	docSmuggleFields := map[string]bool{}
 
 	// scanCanonical runs the full deterministic rule set on one normalized
-	// text candidate s of rawText.
-	scanCanonical := func(fp, rawText, s string, scope textScope) {
+	// text candidate s of rawText. written is s before letters were folded.
+	scanCanonical := func(fp, rawText, written, s string, scope textScope) {
 		contextKey, isLeaf, netCtx, skipNgrams := scope.key, scope.leaf, scope.netCtx, scope.patternsOnly
 		firstNew := len(violations)
 		if contextKey != "" && sensitiveCredentialKey(contextKey) && !placeholderSecretValue(s) {
@@ -2359,9 +2359,9 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 			add(fp, "DIFF_HUNK_DENIED", "raw_source",
 				"Remove unified diff headers and hunks in this field; summarize changed relative paths and behavior only.", count(diffHunkRX, s))
 		}
-		if inlineCodeStmtRX.MatchString(s) {
+		if code := keepGreekInitials(s, written); inlineCodeStmtRX.MatchString(code) {
 			add(fp, "INLINE_CODE_EXCERPT_DENIED", "raw_source",
-				"Remove raw code statements (const/let/var assignments, func/function/def signatures, import/package declarations, return calls, or arrow blocks) in this field; cite relative path, symbol name, line range, and plain prose summary only.", count(inlineCodeStmtRX, s))
+				"Remove raw code statements (const/let/var assignments, func/function/def signatures, import/package declarations, return calls, or arrow blocks) in this field; cite relative path, symbol name, line range, and plain prose summary only.", count(inlineCodeStmtRX, code))
 		}
 		// Mask only exact static W3C SVG/XLink namespace attributes for the
 		// URL/path family. All other rules still inspect the canonical original.
@@ -2542,9 +2542,9 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 		if s == "" {
 			return
 		}
-		scanCanonical(fp, rawText, s, scope)
+		scanCanonical(fp, rawText, s, s, scope)
 		for _, folded := range foldedReadings(s) {
-			scanCanonical(fp, rawText, folded, scope)
+			scanCanonical(fp, rawText, s, folded, scope)
 		}
 	}
 
