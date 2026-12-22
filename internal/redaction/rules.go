@@ -9,9 +9,10 @@ import (
 // IDs, versioned prompt or resource keys and unregistered canary or secret
 // tokens that no host configuration lists.
 type idRule struct {
-	id    string
-	hint  string
-	count func(string) int
+	id   string
+	hint string
+	// key is the field name, or "" outside a field value.
+	count func(s, key string) int
 }
 
 var (
@@ -44,7 +45,7 @@ var strongSecretWords = map[string]bool{
 // secretLikeCount counts snake_case tokens that carry a secret keyword and end
 // in a value segment holding a digit, such as NAME_SECRET_X991. Names such as
 // GITHUB_TOKEN or API_SECRET, which carry no value, pass.
-func secretLikeCount(s string) int {
+func secretLikeCount(s, _ string) int {
 	n := 0
 	for _, tok := range snakeTokenRX.FindAllString(s, -1) {
 		if isSecretErrorCode(tok) {
@@ -133,11 +134,12 @@ func gluedLongNumericCount(s string) int {
 	return n
 }
 
-func longNumericCount(s string) int {
+func longNumericCount(s, key string) int {
 	// A complete canonical 8-4-4-4-12 UUID (including one whose final
 	// segment is 12 digits) is an identifier format, not a bare numeric ID.
 	// The 40-hex git SHA rule is unaffected because a UUID contains dashes.
 	s = maskRoundQuantities(maskCanonicalUUIDs(s))
+	s = blank(s, exemptStamps(s, key))
 	return len(longNumericRX.FindAllStringIndex(s, -1)) + gluedLongNumericCount(s)
 }
 
@@ -176,8 +178,8 @@ func maskRoundQuantities(s string) string {
 	return b.String()
 }
 
-func regexCount(rx *regexp.Regexp) func(string) int {
-	return func(s string) int { return len(rx.FindAllStringIndex(s, -1)) }
+func regexCount(rx *regexp.Regexp) func(s, key string) int {
+	return func(s, _ string) int { return len(rx.FindAllStringIndex(s, -1)) }
 }
 
 var businessIDRules = []idRule{

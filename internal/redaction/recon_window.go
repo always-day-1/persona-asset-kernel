@@ -333,7 +333,7 @@ func windowSecretLikeCount(w *chainWindow, s string) int {
 			}
 		}
 	}
-	return secretLikeCount(s)
+	return secretLikeCount(s, "")
 }
 
 // intact reports whether s still has the first boundary closed; rules that
@@ -348,14 +348,16 @@ func windowLongNumericCount(w *chainWindow, s string) int {
 	if w.kind == chainSameKey || w.kind == chainSiblings || !w.intact(s) {
 		return 0
 	}
-	total := 0
+	total, stamps := 0, true
 	for _, p := range w.parts[w.at:min(len(w.parts), w.at+reconWindowParts)] {
 		if len(p) < 5 || !allDigitsRX.MatchString(p) || dateLikeRX.MatchString(p) {
 			break
 		}
 		total += len(p)
+		stamps = stamps && calendarStamp(p)
 	}
-	if total >= StructuralUnknownMinDigits && total > len(w.parts[w.at]) {
+	// A list of nothing but calendar times is a list of times.
+	if !stamps && total >= StructuralUnknownMinDigits && total > len(w.parts[w.at]) {
 		return 1
 	}
 	return 0
@@ -503,12 +505,22 @@ func readablePrefix(s string) string {
 // run.
 func scanChain(ch fragmentChain, rules chainRules, budget *canonBudget, emit func(chainHit), decoded func(string)) {
 	parts := make([]string, 0, len(ch.parts))
-	size := 0
 	for _, p := range ch.parts {
-		if p = strings.TrimSpace(foldCompatWidth(canonicalLexical(p))); p != "" {
+		if p = normalizedLeaf(p); p != "" {
 			parts = append(parts, p)
-			size += len(p)
 		}
+	}
+	scanChainParts(ch, parts, rules, budget, emit, decoded)
+	if skeleton := skeletonParts(parts); skeleton != nil {
+		scanChainParts(ch, skeleton, rules, budget, emit, decoded)
+	}
+}
+
+// scanChainParts scans one reading of the normalized fragments of a chain.
+func scanChainParts(ch fragmentChain, parts []string, rules chainRules, budget *canonBudget, emit func(chainHit), decoded func(string)) {
+	size := 0
+	for _, p := range parts {
+		size += len(p)
 	}
 	if len(parts) < 2 {
 		return

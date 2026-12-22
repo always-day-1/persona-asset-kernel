@@ -98,7 +98,7 @@ var sensitiveKeySuffixes = []string{
 
 // sensitiveCredentialKey reports whether a map key names credential material.
 func sensitiveCredentialKey(k string) bool {
-	n := normalizeKeyName(k)
+	n := normalizeKeyName(skeletonKey(k))
 	if n == "" {
 		return false
 	}
@@ -177,6 +177,7 @@ func splitKeySegments(k string) []string {
 // isIDSemanticKey reports whether a key names an entity/identifier field
 // (id, ids, uuid, order_id, orderId, traceID, ...).
 func isIDSemanticKey(k string) bool {
+	k = skeletonKey(k)
 	n := normalizeKeyName(k)
 	if n == "" {
 		return false
@@ -448,12 +449,13 @@ func isKnownInternalFilenameSuffix(s string, end int) bool {
 // 2x resolution with an image extension, which are not email addresses.
 var retinaAssetEmailRX = regexp.MustCompile(`(?i)^[A-Za-z0-9._%+-]+@[0-9]+x\.(?:png|jpe?g|gif|webp|svg|avif|ico|bmp|tiff?|jfif)$`)
 
-// emailMatchCount counts email-like matches excluding retina asset names.
+// emailMatchCount counts email-like matches, those written in words included,
+// excluding retina asset names.
 func emailMatchCount(s string) int {
+	n := spokenEmailCount(s)
 	if !strings.Contains(s, "@") {
-		return 0
+		return n
 	}
-	n := 0
 	for _, loc := range emailRX.FindAllStringIndex(s, -1) {
 		match := s[loc[0]:loc[1]]
 		if retinaAssetEmailRX.MatchString(match) {
@@ -547,22 +549,23 @@ func InspectStructuralJSONWithRelPaths(raw []byte, set *RelPathSet) Verdict {
 	// compact/spaced joins, string arrays and object-array claims.
 	var coll fieldCollector
 	collectFields(decoded, "", &coll)
+	ex := collectExemptValues(coll.leaves)
 	for _, grp := range coll.siblingRecons {
-		scanStructuralText(grp.path, grp.compact, directMapKey(grp.path), false, rel, add)
-		for _, dec := range canonicalRedecodeBlobs(grp.compact, cb) {
-			scanStructuralText(grp.path, dec, "", false, rel, add)
+		scanStructuralJoined(grp.path, grp.compact, directMapKey(grp.path), rel, ex, add)
+		for _, dec := range decodeReadings(grp.compact, cb, canonicalRedecodeBlobs) {
+			scanStructuralText(grp.path, dec, "", false, rel, nil, add)
 		}
 	}
 	for _, arr := range coll.arrays {
-		scanStructuralText(arr.path, arr.compact, directMapKey(arr.path), false, rel, add)
-		for _, dec := range canonicalRedecodeBlobs(arr.compact, cb) {
-			scanStructuralText(arr.path, dec, "", false, rel, add)
+		scanStructuralJoined(arr.path, arr.compact, directMapKey(arr.path), rel, ex, add)
+		for _, dec := range decodeReadings(arr.compact, cb, canonicalRedecodeBlobs) {
+			scanStructuralText(arr.path, dec, "", false, rel, nil, add)
 		}
 	}
 	for _, rec := range coll.recons {
-		scanStructuralText(rec.path, rec.compact, directMapKey(rec.path), false, rel, add)
-		for _, dec := range canonicalRedecodeBlobs(rec.compact, cb) {
-			scanStructuralText(rec.path, dec, "", false, rel, add)
+		scanStructuralJoined(rec.path, rec.compact, directMapKey(rec.path), rel, ex, add)
+		for _, dec := range decodeReadings(rec.compact, cb, canonicalRedecodeBlobs) {
+			scanStructuralText(rec.path, dec, "", false, rel, nil, add)
 		}
 	}
 	// Sliding windows over every fragment boundary, as in the Gate.
@@ -610,7 +613,7 @@ func walkStructural(node any, path, key string, cb *canonBudget, netCtx bool, re
 			childPath := joinStructuralPath(path, k)
 			checkStructuralKeyDigits(k, childPath, add)
 			scanStructuralValue(childPath, canonicalLexical(k), k, false, rel, add)
-			for _, decoded := range canonicalDecodeBlobs(foldCompatWidth(canonicalLexical(k)), cb) {
+			for _, decoded := range decodeReadings(k, cb, canonicalDecodeBlobs) {
 				scanStructuralValue(childPath, decoded, k, false, rel, add)
 			}
 			childNet := isNetworkContextKey(k) || (mapHasNetworkKey && !isAggregateMetricKey(k))
@@ -643,11 +646,14 @@ func walkStructural(node any, path, key string, cb *canonBudget, netCtx bool, re
 					"Remove the packed IPv4 address in this network field; refer to the service by logical role only.")
 			}
 		}
+		if n := len(mixedScriptWords(clean)); n > 0 {
+			add(pathOrDollar(path), mixedScriptRule, "raw_source", mixedScriptHint, n)
+		}
 		scanStructuralValue(pathOrDollar(path), clean, key, netCtx, rel, add)
 		if hyphenated := hyphenateInvisible(v); hyphenated != v {
 			scanStructuralValue(pathOrDollar(path), canonicalLexical(hyphenated), key, netCtx, rel, add)
 		}
-		for _, decoded := range canonicalDecodeBlobs(foldCompatWidth(clean), cb) {
+		for _, decoded := range decodeReadings(v, cb, canonicalDecodeBlobs) {
 			scanStructuralValue(pathOrDollar(path), decoded, "", false, rel, add)
 		}
 	case json.Number:
@@ -744,29 +750,38 @@ func digitRuns(s string) []string {
 }
 
 // scanStructuralValue scans one complete value: the pattern families plus the
-// label-based credential and PII rules, on the text and on its folded form.
+// label-based credential and PII rules, on the text and on its folded readings.
 func scanStructuralValue(fp, s, key string, netCtx bool, rel *relPathIndex, add func(string, string, string, string, ...int)) {
-	scanStructuralText(fp, s, key, netCtx, rel, add)
-	if n := credentialProseCount(s); n > 0 {
-		add(fp, "CREDENTIAL_PROSE_DENIED", "credential", credentialProseHint, n)
-	}
-	if hasDigitRun(s, piiMinDigitRun) {
-		for _, rule := range piiRules {
-			if n := rule.count(s, key); n > 0 {
-				add(fp, rule.id, "pii_or_identity", rule.hint, n)
+	for _, s := range append([]string{s}, foldedReadings(s)...) {
+		scanStructuralText(fp, s, key, netCtx, rel, nil, add)
+		if n := credentialProseCount(s); n > 0 {
+			add(fp, "CREDENTIAL_PROSE_DENIED", "credential", credentialProseHint, n)
+		}
+		if hasDigitRun(s, piiMinDigitRun) {
+			for _, rule := range piiRules {
+				if n := rule.count(s, key); n > 0 {
+					add(fp, rule.id, "pii_or_identity", rule.hint, n)
+				}
 			}
 		}
 	}
-	if folded := foldCompatWidth(s); folded != s {
-		scanStructuralValue(fp, folded, key, netCtx, rel, add)
+}
+
+// scanStructuralJoined scans fragments joined without a separator, on the text
+// and on its look-alike skeleton.
+func scanStructuralJoined(fp, s, key string, rel *relPathIndex, ex *exemptValues, add func(string, string, string, string, ...int)) {
+	scanStructuralText(fp, s, key, false, rel, ex, add)
+	if skeleton := foldHomoglyphs(s); skeleton != s {
+		scanStructuralText(fp, skeleton, key, false, rel, ex, add)
 	}
 }
 
 // scanStructuralText runs the index-free pattern families on one text value.
 // Rule IDs mirror the Gate's per-field rules so the two boundaries share the
 // same decision vocabulary. key carries the direct field name for the
-// context-aware path/network classifiers.
-func scanStructuralText(fp, s, key string, netCtx bool, rel *relPathIndex, add func(string, string, string, string, ...int)) {
+// context-aware path/network classifiers. ex lists the numbers exempt at their
+// own field when s joins several fields.
+func scanStructuralText(fp, s, key string, netCtx bool, rel *relPathIndex, ex *exemptValues, add func(string, string, string, string, ...int)) {
 	if s == "" {
 		return
 	}
@@ -789,7 +804,7 @@ func scanStructuralText(fp, s, key string, netCtx bool, rel *relPathIndex, add f
 	if starts := pathViolationStarts(pathText, pathCtx); len(starts) > 0 {
 		add(fp, "HOST_ABS_PATH_DENIED", "plan_a_boundary", "Remove host or sandbox absolute paths in this field.", len(starts))
 	}
-	if ipv4RX.MatchString(s) {
+	if ipv4Count(ex.maskQuads(s), key, netCtx) > 0 {
 		add(fp, "IPV4_ADDRESS_DENIED", "network_identifier", "Remove all IPv4 addresses in this field.")
 	}
 	if netCtx {
@@ -812,15 +827,19 @@ func scanStructuralText(fp, s, key string, netCtx bool, rel *relPathIndex, add f
 			add(fp, cp.id, "credential", "Remove all credentials, tokens, API keys or private keys in this field.")
 		}
 	}
+	for _, id := range rot13CredentialRules(s) {
+		add(fp, id, "credential", "Remove the rotated credential in this field.")
+	}
 	if n := credentialAssignCount(s); n > 0 {
 		add(fp, "CREDENTIAL_ASSIGN_DENIED", "credential",
 			"Remove key=value credential assignments (password, token, secret, access key) in this field.", n)
 	}
-	if longRawIDRX.MatchString(s) {
+	if ex.longRawIDCount(s) > 0 {
 		add(fp, "RAW_LONG_IDENTIFIER_DENIED", "raw_identifier", "Remove raw long identifiers in this field.")
 	}
+	numeric := ex.maskStamps(s)
 	for _, rule := range businessIDRules {
-		if n := rule.count(s); n > 0 {
+		if n := rule.count(numeric, key); n > 0 {
 			add(fp, rule.id, "business_identifier", rule.hint, n)
 		}
 	}

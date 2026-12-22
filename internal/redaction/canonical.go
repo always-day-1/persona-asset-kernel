@@ -200,12 +200,13 @@ func foldLexicalRunes(s string, track bool, prev *offsetMap) (string, *offsetMap
 }
 
 // hyphenateInvisible returns raw with the first invisible character between
-// two ASCII letters or digits written as "-". Normalization deletes invisible
+// two ASCII letters or digits, or look-alikes of them, written as "-". Normalization deletes invisible
 // characters, which rejoins a word they were inserted into; a soft hyphen that
 // took the place of a real one ("risk<SHY>engine") needs this second reading.
 // The rune count stays the same, so rune spans of the result fit raw.
 func hyphenateInvisible(raw string) string {
 	word := func(r rune) bool {
+		r = foldHomoglyph(r)
 		return r >= '0' && r <= '9' || r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z'
 	}
 	if strings.IndexFunc(raw, isInvisibleRune) < 0 {
@@ -973,7 +974,7 @@ var networkContextKeys = map[string]bool{
 }
 
 func isNetworkContextKey(k string) bool {
-	return networkContextKeys[normalizeKeyName(k)]
+	return networkContextKeys[normalizeKeyName(skeletonKey(k))]
 }
 
 // packedIPv4 converts a decimal uint32 literal to dotted-quad big-endian

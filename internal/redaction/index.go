@@ -267,8 +267,10 @@ func bytesToString(b []byte) string {
 
 // ngramHash hashes a token window with a separator so that ["ab","c"] and
 // ["a","bc"] differ.
-func ngramHash(window []string) uint64 {
-	h := uint64(fnvOffset)
+func ngramHash(window []string) uint64 { return ngramHashFrom(fnvOffset, window) }
+
+// ngramHashFrom continues the hash h of a window with the tokens after it.
+func ngramHashFrom(h uint64, window []string) uint64 {
 	for _, t := range window {
 		h = fnvString(h, t)
 		h ^= 0x1f
@@ -594,45 +596,12 @@ func (h *ngramWindowHasher) emitWeight(tok string, weight, oldestWeight int) {
 	}
 }
 
-func (h *ngramWindowHasher) emitCode(tok string, weight int) {
-	oldestWeight := 0
-	if h.filled >= h.width && h.width > 0 {
-		oldestWeight = tokenCodeWeight(h.ring[h.head])
-	}
-	h.emitWeight(tok, weight, oldestWeight)
-}
-
 func (h *ngramWindowHasher) emitText(tok string) {
 	oldestWeight := 0
 	if h.filled >= h.width && h.width > 0 {
 		oldestWeight = len(h.ring[h.head])
 	}
 	h.emitWeight(tok, len(tok), oldestWeight)
-}
-
-type codeDualChunkHasher struct {
-	primary ngramWindowHasher
-	anchor  ngramWindowHasher
-}
-
-// scan consumes already-lowercase chunks and updates the configurable code
-// window and the independent 6-token anchor window from one token scan. The
-// two sets and thresholds remain separate. A nil anchor disables the second
-// window (data files).
-func (h *codeDualChunkHasher) scan(chunks []string, width, minJoined int, primary *hashSet, anchor *hashSet) {
-	h.primary.begin(width, minJoined, primary)
-	if anchor != nil {
-		h.anchor.begin(CodeAnchorTokenWindow, codeAnchorMinWeight, anchor)
-	}
-	for _, chunk := range chunks {
-		tokenizeLowerAlnumCJKStream(chunk, func(tok string) {
-			weight := tokenCodeWeight(tok)
-			h.primary.emitCode(tok, weight)
-			if anchor != nil {
-				h.anchor.emitCode(tok, weight)
-			}
-		})
-	}
 }
 
 type textChunkHasher struct {

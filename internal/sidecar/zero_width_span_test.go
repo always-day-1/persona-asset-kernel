@@ -87,3 +87,53 @@ func TestQuarantineRefusesBuiltInKeyFamilies(t *testing.T) {
 		}
 	}
 }
+
+// Look-alike letters and invisible characters together: source fragments are
+// cut at their original offsets and the result passes again. Addresses and
+// host-registered names never carry spans, so a disguised one must stay refused
+// as a whole, like its plain form, instead of being half repaired.
+func TestSpanRedactionIgnoresLookAlikeLetters(t *testing.T) {
+	src := "package pay\nfunc apply() error {\n\tif couponStackDepth > maxCouponStack && orderChannel == channelLive && retryBudget < minRetryBudget { return errCouponStackExceeded }\n\treturn nil\n}\n"
+	g := redaction.New(redaction.Config{
+		SourceContents: map[string]string{"pay/x.go": src},
+		CustomPatterns: map[string]string{"NAME": "nebula-harbor"},
+	})
+	const before, after = "前置说明", " 然后结束，后续还有一段补充说明文字用于占位，避免越界。"
+	disguise := strings.NewReplacer("a", "\u0430", "e", "\u0435", "o", "\u043e\u200b", "p", "\u0440").Replace
+	for name, tc := range map[string]struct {
+		leaked string
+		repair bool
+	}{
+		"source": {"couponStackDepth maxCouponStack orderChannel channelLive retryBudget minRetryBudget return errCouponStackExceeded", true},
+		"email":  {"someone.else" + "@" + "example-corp.com", false},
+		"custom": {"nebula-harbor", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			hidden := disguise(tc.leaked)
+			draft := map[string]any{"status": "OK", "findings": []any{map[string]any{"claim": before + " " + hidden + after}}}
+			v := g.InspectJSON(draft)
+			if v.Passed {
+				t.Fatal("fixture should be refused first")
+			}
+			out, changed := applyFeedbackSpanRedactions(draft, gapFeedback(t, v))
+			if changed != tc.repair {
+				t.Fatalf("repaired=%v, want %v for %+v", changed, tc.repair, v.Violations)
+			}
+			if !changed {
+				return
+			}
+			claim, _ := getJSONFieldString(out, "findings[0].claim")
+			for _, word := range strings.Fields(hidden) {
+				if strings.Contains(claim, word) {
+					t.Fatalf("residue of %q in %q", word, claim)
+				}
+			}
+			if !strings.HasPrefix(claim, before) || !strings.HasSuffix(claim, after) {
+				t.Fatalf("surrounding text was cut: %q", claim)
+			}
+			if again := g.InspectJSON(out); !again.Passed {
+				t.Fatalf("repaired draft refused: %+v", again.Violations)
+			}
+		})
+	}
+}

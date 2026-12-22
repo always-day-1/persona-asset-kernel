@@ -227,7 +227,7 @@ func TestRoundQuantitiesDoNotOpenABypass(t *testing.T) {
 		"89320256000000000 bytes",          // digits glued in front
 		"893201-256000000000 bytes",        // dashed identifier
 		"256000000000 bytes_900000000001x", // glued identifier behind the unit
-		"20261222120000",                   // compact time equals a truncated log ID
+		"trace 20261222120000",             // a labelled compact time equals a truncated log ID
 	} {
 		gapBlocked(t, g, text, map[string]any{"claim": text}, "LONG_NUMERIC_ID_DENIED")
 	}

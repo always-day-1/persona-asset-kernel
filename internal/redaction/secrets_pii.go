@@ -249,11 +249,11 @@ var (
 
 const piiLabelWindow = 40
 
-func isPhoneKey(key string) bool { return phoneKeyNames[normalizeKeyName(key)] }
+func isPhoneKey(key string) bool { return phoneKeyNames[normalizeKeyName(skeletonKey(key))] }
 
 // keyWords returns the words of a field name separated by spaces, so label
 // expressions apply to sms_target, smsTarget and "sms target" alike.
-func keyWords(key string) string { return strings.Join(splitKeySegments(key), " ") }
+func keyWords(key string) string { return strings.Join(splitKeySegments(skeletonKey(key)), " ") }
 
 func isMeasureKey(key string) bool {
 	if key == "" {

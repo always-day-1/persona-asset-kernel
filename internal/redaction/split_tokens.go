@@ -32,13 +32,25 @@ var (
 // with other fields: with any single one, or with the following or preceding
 // ones in turn. The hit is reported at the field holding the head.
 func scanSplitTokens(leaves []fieldLeaf, budget *canonBudget, emit func(path string, h chainHit)) {
+	texts := make([]string, len(leaves))
+	for i, leaf := range leaves {
+		texts[i] = normalizedLeaf(leaf.text)
+	}
+	scanSplitTokenTexts(leaves, texts, budget, emit)
+	if skeleton := skeletonParts(texts); skeleton != nil {
+		scanSplitTokenTexts(leaves, skeleton, budget, emit)
+	}
+}
+
+// scanSplitTokenTexts scans one reading of the leaves; texts[i] is the
+// normalized text of leaves[i].
+func scanSplitTokenTexts(leaves []fieldLeaf, texts []string, budget *canonBudget, emit func(path string, h chainHit)) {
 	type head struct {
 		at   int
 		text string
 	}
 	var heads []head
-	for i, leaf := range leaves {
-		s := normalizedLeaf(leaf.text)
+	for i, s := range texts {
 		if len(s) == 0 || !isTokenByte(s[len(s)-1]) {
 			continue
 		}
@@ -57,8 +69,8 @@ func scanSplitTokens(leaves []fieldLeaf, budget *canonBudget, emit func(path str
 		return
 	}
 	shards := make([]string, len(leaves))
-	for i, leaf := range leaves {
-		if s := normalizedLeaf(leaf.text); splitTokenShardRX.MatchString(s) {
+	for i, s := range texts {
+		if splitTokenShardRX.MatchString(s) {
 			shards[i] = s
 		}
 	}
