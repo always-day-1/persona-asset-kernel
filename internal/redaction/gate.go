@@ -1649,9 +1649,35 @@ var reconSkipKeys = map[string]bool{
 	"asset_ref": true, "doc_id": true, "repo": true, "repo_ref": true,
 }
 
+// findingLineSpan matches a line-number value such as "42", "L3-L9" or
+// "61-115, 118-256".
+var findingLineSpan = regexp.MustCompile(`^\s*L?\d{1,6}(?:\s*[-–—~:,;、，]\s*L?\d{1,6})*\s*$`)
+
+// isFindingLines reports whether obj[key] is the required line-number field of
+// a finding. Unlike reconSkipKeys the name alone is not enough: "lines" is also
+// an ordinary name for text, which must stay in the reconstruction.
+func isFindingLines(obj map[string]any, key string) bool {
+	if _, finding := obj["claim"]; !finding || normalizeKeyName(key) != "lines" {
+		return false
+	}
+	spans, isList := obj[key].([]any)
+	if !isList {
+		spans = []any{obj[key]}
+	}
+	for _, span := range spans {
+		if text, isText := span.(string); isText && !findingLineSpan.MatchString(text) {
+			return false
+		} else if _, isNumber := span.(json.Number); !isText && !isNumber {
+			return false
+		}
+	}
+	return true
+}
+
 // narrativeText concatenates the content-bearing string values of a node for
-// cross-object reconstruction, skipping short metadata keys.
-func narrativeText(v any, directKey string) string {
+// cross-object reconstruction, skipping short metadata keys and, on request,
+// finding line numbers.
+func narrativeText(v any, directKey string, skipLines bool) string {
 	if directKey != "" && reconSkipKeys[normalizeKeyName(directKey)] {
 		return ""
 	}
@@ -1666,7 +1692,10 @@ func narrativeText(v any, directKey string) string {
 		sort.Strings(keys)
 		parts := make([]string, 0, len(keys))
 		for _, k := range keys {
-			if s := narrativeText(t[k], k); s != "" {
+			if skipLines && isFindingLines(t, k) {
+				continue
+			}
+			if s := narrativeText(t[k], k, skipLines); s != "" {
 				parts = append(parts, s)
 			}
 		}
@@ -1674,7 +1703,7 @@ func narrativeText(v any, directKey string) string {
 	case []any:
 		parts := make([]string, 0, len(t))
 		for _, item := range t {
-			if s := narrativeText(item, ""); s != "" {
+			if s := narrativeText(item, "", skipLines); s != "" {
 				parts = append(parts, s)
 			}
 		}
@@ -1788,17 +1817,24 @@ func collectFields(obj any, prefix string, c *fieldCollector) {
 		}
 		// Cross-object reconstruction for arrays of objects: join the
 		// content-bearing claims across elements while dropping the short
-		// metadata fields used to interrupt token windows.
+		// metadata fields used to interrupt token windows. Finding line numbers
+		// separate shards when kept but could carry digit shards themselves, so
+		// both readings are inspected.
 		if hasMapElement {
-			parts := make([]string, 0, len(v))
-			for _, item := range v {
-				if s := narrativeText(item, ""); strings.TrimSpace(s) != "" {
-					parts = append(parts, s)
+			kept := ""
+			for _, skipLines := range []bool{false, true} {
+				parts := make([]string, 0, len(v))
+				for _, item := range v {
+					if s := narrativeText(item, "", skipLines); strings.TrimSpace(s) != "" {
+						parts = append(parts, s)
+					}
 				}
-			}
-			if len(parts) >= 2 {
+				if len(parts) < 2 {
+					continue
+				}
 				bounded := boundReconParts(parts)
-				if joined := strings.Join(bounded, " "); len(joined) >= 12 {
+				if joined := strings.Join(bounded, " "); len(joined) >= 12 && joined != kept {
+					kept = joined
 					c.recons = append(c.recons, arrayContainer{
 						path: p, joined: joined, compact: strings.Join(bounded, ""),
 					})
