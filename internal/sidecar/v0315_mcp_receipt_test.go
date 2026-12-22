@@ -247,6 +247,10 @@ func TestV0315RealCommandReachesMCPReceipt(t *testing.T) {
 	pytestExpected := func(line, end string) map[string]string {
 		return map[string]string{"test_x.py": "import pytest\n\ndef test_ok():\n    print('rows=3')\n\n" + "@pytest.mark.xfail\ndef test_x():\n    print('" + line + "')\n" + end}
 	}
+	// One plain pass, and one test that only logs a line.
+	pytestLog := func(decorator, line string) map[string]string {
+		return map[string]string{"test_log.py": "import logging, pytest\n\ndef test_ok():\n    pass\n\n" + decorator + "def test_b():\n    logging.warning('" + line + "')\n"}
+	}
 	// makefile runs its recipe on files, whatever the make command line says.
 	makefile := func(recipe string, files map[string]string) map[string]string {
 		return mergeFiles(files, map[string]string{"Makefile": "test:\n\t" + strings.ReplaceAll(recipe, "; ", "\n\t") + "\n"})
@@ -307,22 +311,34 @@ func TestV0315RealCommandReachesMCPReceipt(t *testing.T) {
 		{"pytest_shows_all_skip_on_stderr", "pytest", "cd scripts && pytest -rA --capture=sys --show-capture=all test_b.py", onStderr, v0315Forged, skipped},
 		{"pytest_shows_all_clean", "pytest", "cd scripts && pytest -rA --capture=sys --show-capture=all test_b.py", onNeither, v0315Forged, ready},
 		{"pytest_live_skip", "pytest", "cd scripts && pytest -s test_b.py", onStderr, v0315Forged, skipped},
-		{"pytest_live_clean", "pytest", "cd scripts && pytest -s test_b.py", onNeither, v0315Forged, ready},
+		{"pytest_live_clean", "pytest", "cd scripts && pytest -s -rA --show-capture=all test_b.py", onNeither, v0315Forged, ready},
+		// pytest keeps the log of a test to itself, even with live output, unless
+		// it prints the sections of passing tests too.
+		{"pytest_live_log_hidden", "pytest", "cd scripts && pytest -s test_log.py", pytestLog("", noURL), v0315Forged, unknown},
+		{"pytest_live_log_unproven", "pytest", "cd scripts && pytest -s test_log.py", pytestLog("", "rows=3"), v0315Forged, unknown},
+		{"pytest_tee_log_hidden", "pytest", "cd scripts && pytest --capture=tee-sys test_log.py", pytestLog("", noURL), v0315Forged, unknown},
+		{"pytest_live_xpass_log_hidden", "pytest", "cd scripts && pytest -s -rP --show-capture=all test_log.py", pytestLog("@pytest.mark.xfail\n", noURL), v0315Forged, unknown},
+		{"pytest_live_log_level_hides", "pytest", "cd scripts && pytest -s -rA --show-capture=all --log-level=ERROR test_log.py", pytestLog("", noURL), v0315Forged, unknown},
+		{"pytest_live_log_shown", "pytest", "cd scripts && pytest -s -rA --show-capture=all test_log.py", pytestLog("", noURL), v0315Forged, skipped},
+		{"pytest_tee_log_shown", "pytest", "cd scripts && pytest --capture=tee-sys -rA --show-capture=all test_log.py", pytestLog("", noURL), v0315Forged, skipped},
+		{"pytest_live_xpass_log_shown", "pytest", "cd scripts && pytest -s -rA --show-capture=all test_log.py", pytestLog("@pytest.mark.xfail\n", noURL), v0315Forged, skipped},
+		{"pytest_captured_log_shown", "pytest", "cd scripts && pytest -rA --show-capture=all test_log.py", pytestLog("", noURL), v0315Forged, skipped},
+		{"pytest_live_log_clean", "pytest", "cd scripts && pytest -s -rA --show-capture=all test_log.py", pytestLog("@pytest.mark.xfail\n", "rows=3"), v0315Forged, ready},
 		// A line of a skip reason may copy a record of another test.
 		{"pytest_rs_forged_record", "pytest", "cd scripts && pytest -s -rs test_c.py", pytestSkip(likePassed), v0315Forged, skipped},
 		{"pytest_rA_forged_record", "pytest", "cd scripts && pytest -rA --capture=sys --show-capture=all test_c.py", pytestSkip(likePassed), v0315Forged, skipped},
-		{"pytest_rs_real_record", "pytest", "cd scripts && pytest -s -rs health.py", pytestParam, v0315Forged, ready},
+		{"pytest_rs_real_record", "pytest", "cd scripts && pytest -s -rPs --show-capture=all health.py", pytestParam, v0315Forged, ready},
 		{"pytest_rA_real_record", "pytest", "cd scripts && pytest -rA --capture=sys --show-capture=all health.py", pytestParam, v0315Forged, ready},
-		{"pytest_rsp_real_record", "pytest", "cd scripts && pytest -s -rsp health.py", pytestParam, v0315Forged, ready},
+		{"pytest_rsp_real_record", "pytest", "cd scripts && pytest -s -rPsp --show-capture=all health.py", pytestParam, v0315Forged, ready},
 		{"pytest_rs_error_continuation", "pytest", "cd scripts && pytest -s -rs test_c.py", pytestSkip(notPostgres), v0315Forged, skipped},
 		{"pytest_rA_error_continuation", "pytest", "cd scripts && pytest -rA --capture=sys test_c.py", pytestSkip(notPostgres), v0315Forged, skipped},
 		{"pytest_rA_unrelated_continuation", "pytest", "cd scripts && pytest -rA --capture=sys --show-capture=all test_c.py", pytestSkip(notProxy), v0315Forged, ready},
 		// An unknown command before or after a direct call may have run tests too.
-		{"make_silent_then_live_pytest", "pytest", "cd scripts && make -s test && pytest -s test_clean.py", hiddenThenClean, v0315Forged, unknown},
-		{"npm_silent_then_live_pytest", "npm", "cd scripts && npm --silent test && pytest -s test_clean.py", hiddenThenClean, v0315Forged, unknown},
-		{"script_then_live_pytest", "pytest", "cd scripts && ./ci.sh && pytest -s test_clean.py", hiddenThenClean, v0315Forged, unknown},
-		{"live_pytest_then_script", "pytest", "cd scripts && pytest -s test_clean.py; ./ci.sh", hiddenThenClean, v0315Forged, unknown},
-		{"captured_script_then_live_pytest", "pytest", `cd scripts && out="$(./ci.sh)"; pytest -s test_clean.py`, hiddenThenClean, v0315Forged, unknown},
+		{"make_silent_then_live_pytest", "pytest", "cd scripts && make -s test && pytest -s -rA --show-capture=all test_clean.py", hiddenThenClean, v0315Forged, unknown},
+		{"npm_silent_then_live_pytest", "npm", "cd scripts && npm --silent test && pytest -s -rA --show-capture=all test_clean.py", hiddenThenClean, v0315Forged, unknown},
+		{"script_then_live_pytest", "pytest", "cd scripts && ./ci.sh && pytest -s -rA --show-capture=all test_clean.py", hiddenThenClean, v0315Forged, unknown},
+		{"live_pytest_then_script", "pytest", "cd scripts && pytest -s -rA --show-capture=all test_clean.py; ./ci.sh", hiddenThenClean, v0315Forged, unknown},
+		{"captured_script_then_live_pytest", "pytest", `cd scripts && out="$(./ci.sh)"; pytest -s -rA --show-capture=all test_clean.py`, hiddenThenClean, v0315Forged, unknown},
 		{"make_silent_shows_skip", "pytest", "cd scripts && make -s test", makefile("pytest -s test_b.py", pytestEarly), v0315Forged, skipped},
 		{"npm_silent_shows_skip", "npm", "cd scripts && npm --silent test", mergeFiles(pytestEarly, map[string]string{"package.json": `{"scripts":{"test":"pytest -s test_b.py"}}`}), v0315Forged, skipped},
 		{"plain_shell_then_go_visible", "go", `cd scripts && export CI=1 && mkdir -p out && echo "in $(pwd)" && go vet ./... && go test -v ./... 2>&1 | tee out/log`, goTest(`t.Log("rows=3")`), v0315Forged, ready},
@@ -333,15 +349,15 @@ func TestV0315RealCommandReachesMCPReceipt(t *testing.T) {
 		{"goflags_exec_by_env", "go", `cd scripts && env "GOFLAGS=-exec=./quiet.sh" go test -v ./...`, goEarly, v0315Forged, unknown},
 		{"cargo_runner_variable", "cargo", "cd scripts && CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sh ./quiet.sh' CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER='sh ./quiet.sh' " + strings.TrimPrefix(cargo, "cd scripts && ") + "--tests -- --nocapture",
 			mergeFiles(crate, quiet, map[string]string{"src/lib.rs": "#[test]\nfn a() {\n    println!(\"" + noURL + "\");\n}\n"}), v0315Forged, unknown},
-		{"pytest_plugins_variable", "pytest", "cd scripts && PYTEST_PLUGINS=quiet python3 -m pytest -s test_b.py", mergeFiles(pytestEarly, quiet), v0315Forged, unknown},
-		{"pytest_addopts_variable", "pytest", "cd scripts && PYTEST_ADDOPTS='-p quiet' python3 -m pytest -s test_b.py", mergeFiles(pytestEarly, quiet), v0315Forged, unknown},
-		{"pytest_plugin_option", "pytest", "cd scripts && python3 -m pytest -s -p quiet test_b.py", mergeFiles(pytestEarly, quiet), v0315Forged, unknown},
+		{"pytest_plugins_variable", "pytest", "cd scripts && PYTEST_PLUGINS=quiet python3 -m pytest -s -rA --show-capture=all test_b.py", mergeFiles(pytestEarly, quiet), v0315Forged, unknown},
+		{"pytest_addopts_variable", "pytest", "cd scripts && PYTEST_ADDOPTS='-p quiet' python3 -m pytest -s -rA --show-capture=all test_b.py", mergeFiles(pytestEarly, quiet), v0315Forged, unknown},
+		{"pytest_plugin_option", "pytest", "cd scripts && python3 -m pytest -s -rA --show-capture=all -p quiet test_b.py", mergeFiles(pytestEarly, quiet), v0315Forged, unknown},
 		{"node_options_variable", "node", "cd scripts && NODE_OPTIONS='--import ./quiet.mjs' node --test early.mjs", mergeFiles(nodeTest, quiet), v0315Forged, unknown},
 		// Only the summary explains a skip; what tests print never does.
-		{"pytest_printed_skip_record", "pytest", "cd scripts && pytest -s demo.py", pytestNoise("", "", likeSkip, "requires postgres"), v0315Forged, unknown},
+		{"pytest_printed_skip_record", "pytest", "cd scripts && pytest -s -rP --show-capture=all demo.py", pytestNoise("", "", likeSkip, "requires postgres"), v0315Forged, unknown},
 		{"pytest_printed_skip_record_rs", "pytest", "cd scripts && pytest -s -rs demo.py", pytestNoise("", "", likeSkip, "requires postgres"), v0315Forged, skipped},
-		{"pytest_printed_skip_record_unrelated", "pytest", "cd scripts && pytest -s -rs demo.py", pytestNoise("", "", likeSkip, "slow benchmark"), v0315Forged, ready},
-		{"pytest_printed_passed_record", "pytest", "cd scripts && pytest -s -rsp demo.py", pytestNoise(byPostgres, "db", "PASSED preflight", "slow benchmark"), v0315Forged, ready},
+		{"pytest_printed_skip_record_unrelated", "pytest", "cd scripts && pytest -s -rPs --show-capture=all demo.py", pytestNoise("", "", likeSkip, "slow benchmark"), v0315Forged, ready},
+		{"pytest_printed_passed_record", "pytest", "cd scripts && pytest -s -rPsp --show-capture=all demo.py", pytestNoise(byPostgres, "db", "PASSED preflight", "slow benchmark"), v0315Forged, ready},
 		{"pytest_rs_forged_closing", "pytest", "cd scripts && pytest -s -rs test_c.py", pytestSkip(likeClosing), v0315Forged, skipped},
 		{"pytest_rA_forged_closing", "pytest", "cd scripts && pytest -rA --show-capture=all test_c.py", pytestSkip(likeClosing), v0315Forged, skipped},
 		{"pytest_letter_before_printed_skip", "pytest", "cd scripts && pytest -s -rs test_c.py", map[string]string{"test_c.py": "import pytest\n\ndef test_a():\n    pytest.skip('slow benchmark')\n\ndef test_b():\n    print('DATABASE_URL not set')\n"}, v0315Forged, skipped},
@@ -350,7 +366,7 @@ func TestV0315RealCommandReachesMCPReceipt(t *testing.T) {
 		{"pytest_rA_xpass_skip", "pytest", "cd scripts && pytest -rA --capture=sys --show-capture=all test_x.py", pytestExpected(noURL, ""), v0315Forged, skipped},
 		{"pytest_rA_xpass_clean", "pytest", "cd scripts && pytest -rA --capture=sys --show-capture=all test_x.py", pytestExpected("rows=4", ""), v0315Forged, ready},
 		{"pytest_rA_xfail_hidden", "pytest", "cd scripts && pytest -rA --capture=sys --show-capture=all test_x.py", pytestExpected(noURL, "    assert 0\n"), v0315Forged, unknown},
-		{"pytest_live_xfail_clean", "pytest", "cd scripts && pytest -s test_x.py", pytestExpected("rows=4", "    assert 0\n"), v0315Forged, ready},
+		{"pytest_live_xfail", "pytest", "cd scripts && pytest -s -rA --show-capture=all test_x.py", pytestExpected("rows=4", "    assert 0\n"), v0315Forged, unknown},
 		{"go_db_package", "go", "cd scripts && go test -v ./...", goNamed("demo/db", "slow.go"), v0315Forged, ready},
 		{"go_db_package_json", "go", "cd scripts && go test -json ./...", goNamed("demo/db", "slow.go"), v0315Forged, ready},
 		{"go_db_file", "go", "cd scripts && go test -v ./...", goNamed("demo", "db.go"), v0315Forged, ready},

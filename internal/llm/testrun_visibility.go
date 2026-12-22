@@ -49,8 +49,9 @@ var (
 	cargoDocTest = regexp.MustCompile(`(?m)^(?:test|   ) .+ - .*\(line \d+\)(?: \.\.\. ok)?$`)
 	// Only the -rs/-rA summary has whole skip reasons; -v shows a first line.
 	pytestSkipSummary = regexp.MustCompile(`(?m)^SKIPPED \[(\d+)\] `)
-	pytestNoCapture   = regexp.MustCompile(`^-[vqxl]*s`)
-	pytestReport      = regexp.MustCompile(`^-[vqxls]*r(.*)`)
+	// pytestLogFilter drops log records before pytest can show them.
+	pytestLogFilter = regexp.MustCompile(`^(?:--log-(?:level|disable)(?:=|$)|(?:-p)?no:logging$)`)
+	pytestReport    = regexp.MustCompile(`^-[vqxls]*r(.*)`)
 	// pytestIndirect may expand to options not shown here: @file, a glob, a
 	// variable or braces.
 	pytestIndirect   = regexp.MustCompile(`^(?:@|[*?\[]|-.*[*?\[])|[${]`)
@@ -285,11 +286,11 @@ func goOutputShown(output string) bool {
 	return runs >= cases
 }
 
-// pytestOptions reads the last --capture, --show-capture and -r as pytest does,
-// argument by argument. An option given on the call overrides every config file
+// pytestOptions reads the last --show-capture and -r as pytest does, argument
+// by argument. An option given on the call overrides every config file
 // and PYTEST_ADDOPTS; one that is missing may still be set there. ok is false
 // when an argument may stand for others or loads a plugin.
-func pytestOptions(args []string) (capture, show, report string, ok bool) {
+func pytestOptions(args []string) (show, report string, ok bool) {
 	for i := 0; i < len(args) && args[i] != "--"; i++ {
 		name, value, joined := strings.Cut(args[i], "=")
 		next := ""
@@ -299,15 +300,10 @@ func pytestOptions(args []string) (capture, show, report string, ok bool) {
 		if !joined {
 			value = next
 		}
-		if pytestNoCapture.MatchString(name) {
-			capture = "no"
-		}
 		letters := pytestReport.FindStringSubmatch(args[i])
 		switch {
 		case pytestIndirect.MatchString(args[i]), strings.HasPrefix(args[i], "-p") && !strings.HasPrefix(args[i][2:]+next, "no:"):
-			return "", "", "", false
-		case name == "--capture":
-			capture = value
+			return "", "", false
 		case name == "--show-capture":
 			show = value
 		case letters != nil:
@@ -319,7 +315,7 @@ func pytestOptions(args []string) (capture, show, report string, ok bool) {
 			}
 		}
 	}
-	return capture, show, report, true
+	return show, report, true
 }
 
 // pytestReported returns the -r letters pytest provably received, or "", and
@@ -328,16 +324,17 @@ func pytestReported(command string) (report string, direct bool) {
 	calls, _ := testInvocations(command)
 	args := runnerArgs(formatPytest, calls)
 	if len(args) == 1 {
-		_, _, report, direct = pytestOptions(args[0])
+		_, report, direct = pytestOptions(args[0])
 	}
 	return report, direct
 }
 
-// pytestOutputShown accepts live output (-s), or complete sections of what was
-// captured under an explicit --show-capture=all. Without that option a config
-// file may drop one stream, or both, and leave only part of a block or none.
+// pytestOutputShown requires complete sections of what every passing test left,
+// under an explicit --show-capture=all. Without that option a config file may
+// drop one stream, or both, and leave only part of a block or none. Live output
+// (-s, tee-sys) proves nothing by itself: pytest still keeps the log records.
 func pytestOutputShown(args []string, output string) bool {
-	capture, show, report, ok := pytestOptions(args)
+	show, report, ok := pytestOptions(args)
 	run := pytestSummaries(output, true)[0]
 	counts := countWords(run.closing)
 	unexplained := counts["skipped"]
@@ -346,14 +343,11 @@ func pytestOutputShown(args []string, output string) bool {
 			unexplained -= atoiOrZero(m[1])
 		}
 	}
-	if !ok || unexplained != 0 {
+	if !ok || unexplained != 0 || slices.ContainsFunc(args, pytestLogFilter.MatchString) {
 		return false
 	}
 	// xdist workers drop what is not captured, by option or by config.
 	distributed := pytestWorkers.MatchString(output)
-	if capture == "no" || capture == "tee-sys" && !distributed {
-		return !distributed
-	}
 	// No option of -r shows what an expected failure or a subtest printed.
 	return show == "all" && counts["xfailed"] == 0 && !strings.Contains(run.closing, " subtests passed") &&
 		(counts["passed"] == 0 || strings.Contains(report, "P") && pytestSectionShown(output, "= PASSES =", distributed)) &&
