@@ -12,14 +12,21 @@ import (
 // leaves the database state unknown instead of clean.
 
 var (
-	// shellOpaque matches quoted strings and comments, whose content must not
-	// be read as pipes, separators or runner flags.
-	shellOpaque    = regexp.MustCompile(`'[^']*'|"(?:[^"\\]|\\.)*"|(?m:(?:^|\s)#[^\n]*)`)
-	shellFDDup     = regexp.MustCompile(`\d?>&\d`)
-	shellSeparator = regexp.MustCompile(`&&|\|\||[;\n]`)
-	shellPassThru  = regexp.MustCompile(`^&?\s*(?:tee|cat)\b`)
+	// shellOpaque matches what cannot be read literally: escapes, quotes,
+	// comments, substitutions, and 2>&1, whose streams are captured together.
+	shellOpaque = regexp.MustCompile(`(?s)\\.|'[^']*'|"(?:[^"\\]|\\.)*"|(?:^|\s)#[^\n]*|\$\([^()]*\)|` + "`[^`]*`" + `|\d?>&[12]\b`)
+	shellOdd    = regexp.MustCompile(`[^\w./:=,+@%-]`)
+	shellQuotes = strings.NewReplacer("'", "", `"`, "", `\`, "")
+	// shellUnmodeled is what resolveShell leaves of syntax it does not know:
+	// unbalanced quotes, nested substitutions, here-documents, <(...).
+	shellUnmodeled = regexp.MustCompile(`['"\\` + "`" + `]|\$\(|<<|[<>]\(`)
 	// shellGroupLossy is a subshell, group or loop whose output is filtered.
 	shellGroupLossy = regexp.MustCompile(`(?:[)}]|\b(?:done|fi|esac)\b)\s*(?:\d?>|&>|\|(?:[^|]|$))`)
+	shellSeparator  = regexp.MustCompile(`&&|\|\||[;\n()]`)
+	shellPassThru   = regexp.MustCompile(`^\s*(?:tee|cat)\b`)
+	shellPrints     = regexp.MustCompile(`^\s*(?:echo|printf)\b`)
+	// shellIndirect runs a test tool with arguments not shown here.
+	shellIndirect = regexp.MustCompile(`\b(?:xargs|eval)\b|` + shellNested)
 	// outputTruncated matches the agent CLI markers of a shortened tool result.
 	outputTruncated = regexp.MustCompile(`(?m)\[\d+ (?:lines|characters) truncated\]|^<persisted-output>|^Output too large \(`)
 
@@ -35,7 +42,6 @@ var (
 	pytestWorkers     = regexp.MustCompile(`(?m)^(?:bringing up nodes|created: \d+/\d+ workers|\d+ workers \[|\[gw\d+\])`)
 	pytestHeadline    = regexp.MustCompile(`^_+ .+ _+$`)
 	pytestCaptured    = regexp.MustCompile(`(?m)^-+ Captured `)
-	nodePassTotal     = regexp.MustCompile(`(?m)^(?:[#ℹ] )?pass \d+\s*$`)
 	nodeListed        = regexp.MustCompile(`(?m)^\s*(?:✔ |﹣ |ok \d+ - )`)
 	jsConsole         = regexp.MustCompile(`(?m)^\s+console\.\w+\s*$|^(?:stdout|stderr) \| `)
 	jsPassListed      = regexp.MustCompile(`(?m)^\s*[✓✔√] `)
@@ -48,81 +54,123 @@ var (
 // buildCommandCategories never execute tests.
 var buildCommandCategories = map[string]bool{"go_vet": true, "go_build": true, "cargo_build": true, "tsc": true}
 
-// summarizeTestCommand is summarizeTestRun plus the visibility verdict, which
-// needs the command itself. The command is inspected here and never kept.
-func summarizeTestCommand(command, output string, isError bool) TestRunSummary {
-	clean := ansiEscapeRX.ReplaceAllString(output, "")
-	run := summarizeTestRun(classifyTestCommand(command), clean, isError)
-	run.OutputHidden = !passingOutputShown(command, run, clean)
-	return run
+// shellNested stands for a quoted command, as in bash -c "go test".
+const shellNested = "_nested_test_"
+
+// resolveShell removes quoting, so each argument reads as the tool receives it.
+// Quoted characters that could pass for syntax or for another argument become
+// "_"; "$" marks a value only the shell knows.
+func resolveShell(command string) string {
+	return shellOpaque.ReplaceAllStringFunc(command, func(part string) string {
+		value, unknown := "", ""
+		switch part[0] {
+		case '\\':
+			value = strings.TrimPrefix(part[1:], "\n")
+		case '\'':
+			value = part[1 : len(part)-1]
+		case '"':
+			value = part[1 : len(part)-1]
+			if strings.ContainsAny(value, "$`\\") {
+				unknown = "$"
+			}
+		case '$', '`':
+			value, unknown = part, "$"
+		default:
+			return " "
+		}
+		if strings.ContainsAny(value, " \t\n") && classifyTestCommand(value) != "" {
+			if unknown != "" {
+				return "$(" // its output went into a variable or an argument
+			}
+			return shellNested
+		}
+		return unknown + shellOdd.ReplaceAllString(value, "_")
+	})
 }
 
-// testInvocations returns the simple commands that run a test tool, with
-// quoted text blanked. ok is false when none is directly visible, when they
-// mix tools, or when one loses output to a filter, redirect or capture.
-func testInvocations(command string) (calls []string, ok bool) {
-	plain := strings.ReplaceAll(command, "\\\n", " ")
-	plain = shellFDDup.ReplaceAllString(shellOpaque.ReplaceAllString(plain, " Q"), " ")
-	if shellGroupLossy.MatchString(plain) {
-		return nil, false
+// testInvocations returns the simple commands that run a test tool, and the
+// whole resolved command line. There are none when no call is directly visible,
+// when they mix tools, or when one loses output to a filter, redirect or
+// capture.
+func testInvocations(command string) (calls []string, plain string) {
+	plain = resolveShell(command)
+	if shellUnmodeled.MatchString(plain) || shellGroupLossy.MatchString(plain) {
+		return nil, plain
 	}
 	tool := ""
 	for _, unit := range shellSeparator.Split(plain, -1) {
 		stages := strings.Split(unit, "|")
 		for i, stage := range stages {
-			for _, entry := range testCommandCategories {
-				if buildCommandCategories[entry.category] || !entry.rx.MatchString(stage) {
-					continue
-				}
-				if tool != "" && tool != entry.category || strings.ContainsAny(strings.Join(stages[i:], ""), ">`") || strings.Contains(stage, "$(") {
-					return nil, false
-				}
-				for _, next := range stages[i+1:] {
-					if !shellPassThru.MatchString(strings.TrimSpace(next)) {
-						return nil, false
-					}
-				}
-				tool = entry.category
-				calls = append(calls, stage)
+			category := testToolOf(stage)
+			if category == "" || shellPrints.MatchString(stage) {
+				continue
 			}
+			if tool != "" && tool != category || shellIndirect.MatchString(stage) || strings.ContainsAny(strings.Join(stages[i:], ""), ">&") {
+				return nil, plain
+			}
+			for _, next := range stages[i+1:] {
+				if !shellPassThru.MatchString(next) {
+					return nil, plain
+				}
+			}
+			tool = category
+			calls = append(calls, stage)
 		}
 	}
-	return calls, len(calls) > 0
+	return calls, plain
+}
+
+// testToolOf returns the test categories a simple command runs, ignoring build
+// tools, or "".
+func testToolOf(stage string) string {
+	if strings.Contains(stage, shellNested) {
+		return shellNested
+	}
+	var tools []string
+	for _, category := range strings.Split(classifyTestCommand(stage), "+") {
+		if !buildCommandCategories[category] {
+			tools = append(tools, category)
+		}
+	}
+	return strings.Join(tools, "+")
 }
 
 // passingOutputShown reports whether output printed by passing tests, and the
-// reason of every skipped one, provably reached this result. Formats are
-// matched in parseTestCounts order.
-func passingOutputShown(command string, run TestRunSummary, output string) bool {
-	calls, ok := testInvocations(command)
-	if !ok || outputTruncated.MatchString(output) {
+// reason of every skipped one, provably reached this result. format and reports
+// come from parseTestCounts.
+func passingOutputShown(command string, run TestRunSummary, output, format string, reports int) bool {
+	calls, plain := testInvocations(command)
+	if len(calls) == 0 || outputTruncated.MatchString(output) {
 		return false
 	}
 	count := func(rx *regexp.Regexp) int { return len(rx.FindAllString(output, -1)) }
-	switch {
-	case cargoResult.MatchString(output):
+	switch format {
+	case formatCargo:
 		return cargoOutputShown(calls, output) && count(cargoIgnored) >= run.Skipped
-	case goTestCase.MatchString(output):
+	case formatGo:
 		return goOutputShown(output)
-	case goTestJSONCase.MatchString(output):
+	case formatGoJSON:
 		return goTestJSONOutput.MatchString(output) && !goPackageOK.MatchString(output)
-	case len(calls) > 1:
-		// The remaining runners only have their last summary counted, so an
-		// earlier or uncounted invocation could hide anything.
+	}
+	// The remaining runners only have their last summary counted, so an earlier
+	// or uncounted invocation could hide anything; so could an unknown argument.
+	if reports != 1 || len(calls) != 1 || strings.ContainsAny(calls[0], "${") {
 		return false
-	case count(pytestSummary) == 1:
-		return pytestOutputShown(command, calls[0], output)
-	case tapCount.MatchString(output):
+	}
+	switch format {
+	case formatPytest:
+		return pytestOutputShown(plain, calls[0], output)
+	case formatNode:
 		// The spec and tap reporters forward test stdout. Requiring one listed
 		// line per test rules out a wrapper that filtered the listing.
-		return count(nodePassTotal) == 1 && count(nodeListed) >= run.Passed+run.Skipped
-	case count(jsSummaryLine) == 1:
+		return count(nodeListed) >= run.Passed+run.Skipped
+	case formatJS:
 		// jest and vitest silence consoles by flag, by config and, for vitest,
 		// by default under an agent: only a console block, or an explicit
 		// override with every test listed, proves otherwise.
 		return count(jsSkipListed) >= run.Skipped && (jsConsole.MatchString(output) ||
-			jsNotSilent.MatchString(calls[0]) && strings.Count(command, "--silent") == 1 && count(jsPassListed) >= run.Passed)
-	case count(unittestRan) == 1:
+			jsNotSilent.MatchString(calls[0]) && strings.Count(plain, "--silent") == 1 && count(jsPassListed) >= run.Passed)
+	case formatUnittest:
 		// Only a direct call shows whether -b buffered the passing output.
 		return strings.Contains(calls[0], "unittest") && !unittestBuffered.MatchString(calls[0]) && count(unittestSkipLine) >= run.Skipped
 	}
@@ -191,7 +239,7 @@ func pytestOutputShown(command, call, output string) bool {
 	if !distributed && pytestLive.MatchString(call) && !pytestRecaptured.MatchString(call) {
 		return true
 	}
-	// The raw command also covers PYTEST_ADDOPTS="...".
+	// The whole command also covers PYTEST_ADDOPTS="...".
 	for _, m := range pytestShowCapture.FindAllStringSubmatch(command, -1) {
 		if m[1] != "all" {
 			return false

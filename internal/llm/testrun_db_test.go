@@ -54,3 +54,33 @@ func TestW3DBNoTermAbsentDatabaseFlagged(t *testing.T) {
 		}
 	}
 }
+
+// Every database term is recognized before and after the skip wording, after
+// "no", and as the bare reason of a skipped test.
+func TestDBVocabularyIsSharedByEveryRule(t *testing.T) {
+	for _, term := range []string{"database", "DB", "postgres", "PostgreSQL", "mysql", "mariadb", "sqlite", "sqlite3", "mongo", "MongoDB",
+		"redis", "MYSQL_DSN", "DATABASE_URL", "TEST_DATABASE_URL", "REDIS_ADDR", "PG_HOST"} {
+		for _, out := range []string{
+			"skipping: requires " + term + "\n",
+			term + " not configured\n",
+			"no " + term + "\n",
+			"test_s (t.S.test_s) ... skipped 'requires " + term + "'\n\nRan 2 tests in 0.000s\n\nOK (skipped=1)\n",
+			"=== RUN   TestS\n    x_test.go:3: requires " + term + "\n--- SKIP: TestS (0.00s)\nok  \tdemo\t0.1s\n",
+			"test tests::s ... ignored, " + term + "\n\ntest result: ok. 1 passed; 0 failed; 1 ignored\n",
+			" \u2193 b.test.mjs > store " + term + "\n\n      Tests  1 passed | 1 skipped (2)\n",
+		} {
+			if !summarizeTestRun("t", out, false).DBUnverified {
+				t.Errorf("%s not recognized in %q", term, out)
+			}
+		}
+		for _, out := range []string{
+			"--- PASS: TestA (0.00s)\n    x_test.go:3: requires " + term + "\nok  \tdemo\t0.1s\n",
+			"no " + term + " errors\n",
+			"connected to " + term + "\n",
+		} {
+			if summarizeTestRun("t", out, false).DBUnverified {
+				t.Errorf("%s flagged in %q", term, out)
+			}
+		}
+	}
+}

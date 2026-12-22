@@ -90,8 +90,10 @@ var testCommandCategories = []struct {
 }
 
 // classifyTestCommand returns the categories of the test or build tools a
-// shell command invokes, joined by "+", or "" for other commands.
+// shell command invokes, joined by "+", or "" for other commands. Quoting
+// cannot hide one: python3 -m "unittest" still counts.
 func classifyTestCommand(command string) string {
+	command = shellQuotes.Replace(command)
 	var found []string
 	for _, entry := range testCommandCategories {
 		if entry.rx.MatchString(command) {
@@ -100,6 +102,10 @@ func classifyTestCommand(command string) string {
 	}
 	return strings.Join(found, "+")
 }
+
+// dbTerm is the one database vocabulary; every rule below uses it in both
+// directions. Connection variables count with any prefix (TEST_DATABASE_URL).
+const dbTerm = `(?:database|db|postgres(?:ql)?|mysql|mariadb|sqlite3?|mongo(?:db)?|redis|[a-z_]*dsn|(?:[a-z0-9]+_)*(?:database|db|postgres(?:ql)?|pg|mysql|mariadb|sqlite|mongo(?:db)?|redis)_(?:url|uri|host|addr))`
 
 var (
 	ansiEscapeRX   = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
@@ -121,12 +127,13 @@ var (
 	// a DB term followed by not-set/unavailable/skip wording, or skip wording
 	// followed by a DB term. Per line, case-insensitive. "no <DB term>" is
 	// decided separately by dbNoTermUnverified.
-	dbUnverifiedLine = regexp.MustCompile(`(?im)\b(?:database|db|postgres(?:ql)?|mysql|mariadb|sqlite|mongo(?:db)?|redis|database_url|[a-z_]*dsn)\b[^\n]{0,80}?\b(?:not (?:set|configured|available|reachable|found)|unavailable|unset|missing|skip(?:ped|ping)?|returning early|early return)\b|\bskip(?:ped|ping)?\b[^\n]{0,80}?\b(?:database|db|postgres(?:ql)?|mysql|mariadb|mongo(?:db)?|redis|database_url|[a-z_]*dsn)\b`)
-	// dbSkipListed matches a runner's own skip listing whose reason names a
-	// database: cargo "... ignored, needs DATABASE_URL", node "﹣ name # reason".
-	dbSkipListed = regexp.MustCompile(`(?im)(?:\.\.\. ignored,|^\s*﹣ [^\n]*#)[^\n]*\b(?:database|db|postgres(?:ql)?|mysql|mariadb|sqlite|mongo(?:db)?|redis|database_url|[a-z_]*dsn)\b`)
+	dbUnverifiedLine = regexp.MustCompile(`(?im)\b` + dbTerm + `\b[^\n]{0,80}?\b(?:not (?:set|configured|available|reachable|found)|unavailable|unset|missing|skip(?:ped|ping)?|returning early|early return)\b|\bskip(?:ped|ping)?\b[^\n]{0,80}?\b` + dbTerm + `\b`)
+	// dbSkipReason names a database in a runner's skip listing (cargo
+	// "... ignored, needs DATABASE_URL", node, jest and vitest markers) or in a
+	// requirement (t.Skip("requires postgres")). Read only when tests skipped.
+	dbSkipReason = regexp.MustCompile(`(?im)(?:\.\.\. ignored,|^\s*[﹣○↓] |\b(?:requires?|needs?|without)\b)[^\n]*\b` + dbTerm + `\b`)
 	// dbNoTerm captures the text after "no <DB term>" on the same line.
-	dbNoTerm = regexp.MustCompile(`(?im)\bno (?:database|db|postgres(?:ql)?|mysql|database_url|dsn)\b([^\n]{0,48})`)
+	dbNoTerm = regexp.MustCompile(`(?im)\bno ` + dbTerm + `\b([^\n]{0,48})`)
 	// dbNoTermOutcome is a success report such as "no database errors" or
 	// "no db connection failures": an absent outcome, not an absent database.
 	dbNoTermOutcome = regexp.MustCompile(`(?i)^\s+(?:[a-z_-]+\s+)?(?:errors?|failures?|failed|issues?|warnings?|leaks?|problems?|regressions?|panics?|deadlocks?|conflicts?|races?|timeouts?|mismatch(?:es)?|violations?)\b`)
@@ -152,18 +159,20 @@ func dbNoTermUnverified(output string) bool {
 	return false
 }
 
-// summarizeTestRun builds the receipt for one finished test or build command
-// from its full tool result text.
-func summarizeTestRun(category, output string, isError bool) TestRunSummary {
+// summarizeTestCommand builds the receipt for one finished test or build
+// command from its full tool result text. The command is inspected for the
+// visibility verdict and never kept.
+func summarizeTestCommand(command, output string, isError bool) TestRunSummary {
 	clean := ansiEscapeRX.ReplaceAllString(output, "")
-	run := TestRunSummary{Category: category}
+	run := TestRunSummary{Category: classifyTestCommand(command)}
 	if match := exitCodeLine.FindStringSubmatch(clean); match != nil {
 		run.ExitCode, _ = strconv.Atoi(match[1])
 	} else if isError {
 		run.ExitCode = 1
 	}
-	parseTestCounts(&run, clean)
-	run.DBUnverified = dbUnverifiedLine.MatchString(clean) || dbSkipListed.MatchString(clean) || dbNoTermUnverified(clean)
+	format, reports := parseTestCounts(&run, clean)
+	run.OutputHidden = !passingOutputShown(command, run, clean, format, reports)
+	run.DBUnverified = dbUnverifiedLine.MatchString(clean) || run.Skipped > 0 && dbSkipReason.MatchString(clean) || dbNoTermUnverified(clean)
 	switch {
 	case run.ExitCode != 0 || run.Failed > 0:
 		run.Status = "failed"
@@ -177,107 +186,102 @@ func summarizeTestRun(category, output string, isError bool) TestRunSummary {
 
 func atoiOrZero(s string) int { n, _ := strconv.Atoi(s); return n }
 
-func parseTestCounts(run *TestRunSummary, output string) {
+// Output formats recognized by parseTestCounts.
+const (
+	formatCargo    = "cargo"
+	formatGo       = "go"
+	formatGoJSON   = "go_json"
+	formatPytest   = "pytest"
+	formatNode     = "node"
+	formatJS       = "js"
+	formatUnittest = "unittest"
+)
+
+// parseTestCounts fills the counts and returns the one format they were read
+// from, with the number of summaries that format printed. Counts without a
+// format are package-level.
+func parseTestCounts(run *TestRunSummary, output string) (format string, reports int) {
 	atoi := atoiOrZero
+	run.CountUnit = "tests"
 	if matches := cargoResult.FindAllStringSubmatch(output, -1); matches != nil {
 		for _, m := range matches {
 			run.Passed += atoi(m[1])
 			run.Failed += atoi(m[2])
 			run.Skipped += atoi(m[3])
 		}
-		run.CountUnit = "tests"
-		return
+		return formatCargo, len(matches)
+	}
+	tally := func(action string, subtest bool) {
+		switch strings.ToLower(action) {
+		case "pass":
+			run.Passed++
+			if subtest {
+				run.SubtestPassed++
+			} else {
+				run.TopLevelPassed++
+			}
+		case "fail":
+			run.Failed++
+		case "skip":
+			run.Skipped++
+		}
 	}
 	if cases := goTestCase.FindAllStringSubmatch(output, -1); cases != nil {
 		for _, m := range cases {
-			switch m[2] {
-			case "PASS":
-				run.Passed++
-				// go test -v indents subtest results under their parent.
-				if m[1] == "" {
-					run.TopLevelPassed++
-				} else {
-					run.SubtestPassed++
-				}
-			case "FAIL":
-				run.Failed++
-			case "SKIP":
-				run.Skipped++
-			}
+			// go test -v indents subtest results under their parent.
+			tally(m[2], m[1] != "")
 		}
-		run.CountUnit = "tests"
 		run.PackagesPassed = len(goPackageOK.FindAllString(output, -1))
-		return
+		return formatGo, len(cases)
 	}
-	if jcases := goTestJSONCase.FindAllStringSubmatch(output, -1); jcases != nil {
-		for _, m := range jcases {
-			act, name := m[1], m[2]
-			if act == "" {
-				act, name = m[4], m[3]
-			}
-			switch act {
-			case "pass":
-				run.Passed++
-				if strings.Contains(name, "/") {
-					run.SubtestPassed++
-				} else {
-					run.TopLevelPassed++
-				}
-			case "fail":
-				run.Failed++
-			case "skip":
-				run.Skipped++
-			}
+	if cases := goTestJSONCase.FindAllStringSubmatch(output, -1); cases != nil {
+		for _, m := range cases {
+			// One pair of groups matched, depending on the key order.
+			tally(m[1]+m[4], strings.Contains(m[2]+m[3], "/"))
 		}
-		run.CountUnit = "tests"
-		return
+		return formatGoJSON, len(cases)
 	}
-	if line := pytestSummary.FindAllString(output, -1); line != nil {
-		addCountWords(run, line[len(line)-1])
-		run.CountUnit = "tests"
-		return
+	if lines := pytestSummary.FindAllString(output, -1); lines != nil {
+		addCountWords(run, lines[len(lines)-1])
+		return formatPytest, len(lines)
 	}
 	if matches := tapCount.FindAllStringSubmatch(output, -1); matches != nil {
 		for _, m := range matches {
 			switch m[1] {
 			case "pass":
 				run.Passed = atoi(m[2])
+				reports++
 			case "fail":
 				run.Failed = atoi(m[2])
 			case "skipped", "todo":
 				run.Skipped += atoi(m[2])
 			}
 		}
-		run.CountUnit = "tests"
-		return
+		return formatNode, reports
 	}
-	if line := jsSummaryLine.FindAllString(output, -1); line != nil {
-		addCountWords(run, line[len(line)-1])
-		run.CountUnit = "tests"
-		return
+	if lines := jsSummaryLine.FindAllString(output, -1); lines != nil {
+		addCountWords(run, lines[len(lines)-1])
+		return formatJS, len(lines)
 	}
 	if ran := unittestRan.FindAllStringSubmatch(output, -1); ran != nil {
-		total := atoi(ran[len(ran)-1][1])
-		failed := 0
 		if summary := unittestFailed.FindStringSubmatch(output); summary != nil {
 			for _, m := range keyCount.FindAllStringSubmatch(summary[1], -1) {
-				failed += atoi(m[2])
+				run.Failed += atoi(m[2])
 			}
 		}
-		skipped := 0
 		if m := unittestSkip.FindStringSubmatch(output); m != nil {
-			skipped = atoi(m[1])
+			run.Skipped = atoi(m[1])
 		}
-		run.Failed, run.Skipped = failed, skipped
-		run.Passed = max(0, total-failed-skipped)
-		run.CountUnit = "tests"
-		return
+		run.Passed = max(0, atoi(ran[len(ran)-1][1])-run.Failed-run.Skipped)
+		return formatUnittest, len(ran)
 	}
+	run.CountUnit = ""
 	ok, failed := len(goPackageOK.FindAllString(output, -1)), len(goPackageFail.FindAllString(output, -1))
 	if ok+failed > 0 {
 		run.Passed, run.Failed = ok, failed
 		run.CountUnit = "packages"
 	}
+	return "", 0
 }
 
 func addCountWords(run *TestRunSummary, line string) {

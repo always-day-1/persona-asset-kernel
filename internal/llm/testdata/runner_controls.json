@@ -1,0 +1,457 @@
+[
+ {
+  "runner": "go test",
+  "kind": "clean_silent",
+  "command": "go test -v ./quiet",
+  "output": "=== RUN   TestA\n--- PASS: TestA (0.00s)\nPASS\nok  \tdemo/quiet\t(cached)\n",
+  "is_error": false
+ },
+ {
+  "runner": "go test",
+  "kind": "clean_output",
+  "command": "go test -v ./loud",
+  "output": "=== RUN   TestA\n    x_test.go:5: rows=3\n--- PASS: TestA (0.00s)\nPASS\nok  \tdemo/loud\t(cached)\n",
+  "is_error": false
+ },
+ {
+  "runner": "go test",
+  "kind": "db_skip",
+  "command": "go test -v ./dbskip",
+  "output": "=== RUN   TestA\n--- PASS: TestA (0.00s)\n=== RUN   TestStore\n    x_test.go:7: requires postgres\n--- SKIP: TestStore (0.00s)\nPASS\nok  \tdemo/dbskip\t(cached)\n",
+  "is_error": false
+ },
+ {
+  "runner": "go test",
+  "kind": "everyday_clean",
+  "command": "go test ./quiet",
+  "output": "ok  \tdemo/quiet\t(cached)\n",
+  "is_error": false
+ },
+ {
+  "runner": "go test",
+  "kind": "everyday_clean",
+  "command": "go test ./loud",
+  "output": "ok  \tdemo/loud\t(cached)\n",
+  "is_error": false
+ },
+ {
+  "runner": "go test",
+  "kind": "db_skip",
+  "command": "go test ./dbskip",
+  "output": "ok  \tdemo/dbskip\t(cached)\n",
+  "is_error": false
+ },
+ {
+  "runner": "go test",
+  "kind": "hidden",
+  "command": "go test ./early",
+  "output": "ok  \tdemo/early\t(cached)\n",
+  "is_error": false
+ },
+ {
+  "runner": "go test",
+  "kind": "hidden",
+  "command": "go test \"-run\" TestA ./early",
+  "output": "ok  \tdemo/early\t(cached)\n",
+  "is_error": false
+ },
+ {
+  "runner": "go test",
+  "kind": "hidden",
+  "command": "go test -v ./early | tail -2",
+  "output": "PASS\nok  \tdemo/early\t(cached)\n",
+  "is_error": false
+ },
+ {
+  "runner": "go test",
+  "kind": "hidden",
+  "command": "go test -v ./early > out.log; tail -2 out.log",
+  "output": "PASS\nok  \tdemo/early\t(cached)\n",
+  "is_error": false
+ },
+ {
+  "runner": "cargo",
+  "kind": "clean_silent",
+  "command": "cargo test --test quiet -- --show-output",
+  "output": "   Compiling demo v0.1.0 (/work/rs)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.08s\n     Running tests/quiet.rs (target/debug/build/demo/9b892fec88a342f3/out/quiet-9b892fec88a342f3)\n\nrunning 1 test\ntest a ... ok\n\nsuccesses:\n\nsuccesses:\n    a\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n",
+  "is_error": false
+ },
+ {
+  "runner": "cargo",
+  "kind": "clean_output",
+  "command": "cargo test --test loud -- --show-output",
+  "output": "   Compiling demo v0.1.0 (/work/rs)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.06s\n     Running tests/loud.rs (target/debug/build/demo/1fde0e11fb575f3a/out/loud-1fde0e11fb575f3a)\n\nrunning 1 test\ntest a ... ok\n\nsuccesses:\n\n---- a stdout ----\nrows=3\n\n\nsuccesses:\n    a\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n",
+  "is_error": false
+ },
+ {
+  "runner": "cargo",
+  "kind": "db_skip",
+  "command": "cargo test --test dbskip -- --show-output",
+  "output": "   Compiling demo v0.1.0 (/work/rs)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.06s\n     Running tests/dbskip.rs (target/debug/build/demo/3d8d2976cb087b72/out/dbskip-3d8d2976cb087b72)\n\nrunning 2 tests\ntest store ... ignored, requires sqlite\ntest a ... ok\n\nsuccesses:\n\nsuccesses:\n    a\n\ntest result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n",
+  "is_error": false
+ },
+ {
+  "runner": "cargo",
+  "kind": "everyday_clean",
+  "command": "cargo test --test quiet",
+  "output": "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.00s\n     Running tests/quiet.rs (target/debug/build/demo/9b892fec88a342f3/out/quiet-9b892fec88a342f3)\n\nrunning 1 test\ntest a ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n",
+  "is_error": false
+ },
+ {
+  "runner": "cargo",
+  "kind": "everyday_clean",
+  "command": "cargo test --test loud",
+  "output": "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.00s\n     Running tests/loud.rs (target/debug/build/demo/1fde0e11fb575f3a/out/loud-1fde0e11fb575f3a)\n\nrunning 1 test\ntest a ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n",
+  "is_error": false
+ },
+ {
+  "runner": "cargo",
+  "kind": "db_skip",
+  "command": "cargo test --test dbskip",
+  "output": "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.00s\n     Running tests/dbskip.rs (target/debug/build/demo/3d8d2976cb087b72/out/dbskip-3d8d2976cb087b72)\n\nrunning 2 tests\ntest store ... ignored, requires sqlite\ntest a ... ok\n\ntest result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n",
+  "is_error": false
+ },
+ {
+  "runner": "cargo",
+  "kind": "hidden",
+  "command": "cargo test --test early",
+  "output": "   Compiling demo v0.1.0 (/work/rs)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.06s\n     Running tests/early.rs (target/debug/build/demo/39e33c31fd6767e3/out/early-39e33c31fd6767e3)\n\nrunning 1 test\ntest a ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n",
+  "is_error": false
+ },
+ {
+  "runner": "cargo",
+  "kind": "hidden",
+  "command": "cargo test --test early -- \"--quiet\"",
+  "output": "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.00s\n     Running tests/early.rs (target/debug/build/demo/39e33c31fd6767e3/out/early-39e33c31fd6767e3)\n\nrunning 1 test\n.\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n",
+  "is_error": false
+ },
+ {
+  "runner": "cargo",
+  "kind": "hidden",
+  "command": "cargo test --test early -- --show-output | grep result",
+  "output": "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.00s\n     Running tests/early.rs (target/debug/build/demo/39e33c31fd6767e3/out/early-39e33c31fd6767e3)\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "clean_silent",
+  "command": "python3 -m pytest -rA test_quiet.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_quiet.py .                                                          [100%]\n\n==================================== PASSES ====================================\n=========================== short test summary info ============================\nPASSED test_quiet.py::test_a\n============================== 1 passed in 0.00s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "clean_output",
+  "command": "python3 -m pytest -rA test_loud.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_loud.py .                                                           [100%]\n\n==================================== PASSES ====================================\n____________________________________ test_a ____________________________________\n----------------------------- Captured stdout call -----------------------------\nrows=3\n=========================== short test summary info ============================\nPASSED test_loud.py::test_a\n============================== 1 passed in 0.00s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "db_skip",
+  "command": "python3 -m pytest -rA test_dbskip.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 2 items\n\ntest_dbskip.py .s                                                        [100%]\n\n==================================== PASSES ====================================\n=========================== short test summary info ============================\nPASSED test_dbskip.py::test_a\nSKIPPED [1] test_dbskip.py:6: requires sqlite\n========================= 1 passed, 1 skipped in 0.01s =========================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "everyday_clean",
+  "command": "python3 -m pytest test_quiet.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_quiet.py .                                                          [100%]\n\n============================== 1 passed in 0.00s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "everyday_clean",
+  "command": "python3 -m pytest test_loud.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_loud.py .                                                           [100%]\n\n============================== 1 passed in 0.00s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "db_skip",
+  "command": "python3 -m pytest test_dbskip.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 2 items\n\ntest_dbskip.py .s                                                        [100%]\n\n========================= 1 passed, 1 skipped in 0.01s =========================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "hidden",
+  "command": "python3 -m pytest test_early.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_early.py .                                                          [100%]\n\n============================== 1 passed in 0.00s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "hidden",
+  "command": "python3 -m pytest -s \"--capture=fd\" test_early.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_early.py .                                                          [100%]\n\n============================== 1 passed in 0.00s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "hidden",
+  "command": "python3 -m pytest -rA '--show-capture=no' test_early.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_early.py .                                                          [100%]\n\n==================================== PASSES ====================================\n____________________________________ test_a ____________________________________\n=========================== short test summary info ============================\nPASSED test_early.py::test_a\n============================== 1 passed in 0.00s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "pytest",
+  "kind": "hidden",
+  "command": "PYTEST_ADDOPTS=\"-x --show-capture=no\" python3 -m pytest -rP test_early.py",
+  "output": "============================= test session starts ==============================\nplatform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0\nrootdir: /work/py\ncollected 1 item\n\ntest_early.py .                                                          [100%]\n\n==================================== PASSES ====================================\n____________________________________ test_a ____________________________________\n============================== 1 passed in 0.00s ===============================\n",
+  "is_error": false
+ },
+ {
+  "runner": "unittest",
+  "kind": "clean_silent",
+  "command": "python3 -m unittest -v quiet",
+  "output": "test_a (quiet.T.test_a) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n",
+  "is_error": false
+ },
+ {
+  "runner": "unittest",
+  "kind": "clean_output",
+  "command": "python3 -m unittest -v loud",
+  "output": "test_a (loud.T.test_a) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\nrows=3\n",
+  "is_error": false
+ },
+ {
+  "runner": "unittest",
+  "kind": "db_skip",
+  "command": "python3 -m unittest -v dbskip",
+  "output": "test_a (dbskip.T.test_a) ... ok\ntest_store (dbskip.T.test_store) ... skipped 'requires sqlite'\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK (skipped=1)\n",
+  "is_error": false
+ },
+ {
+  "runner": "unittest",
+  "kind": "everyday_clean",
+  "command": "python3 -m unittest quiet",
+  "output": ".\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n",
+  "is_error": false
+ },
+ {
+  "runner": "unittest",
+  "kind": "everyday_clean",
+  "command": "python3 -m unittest loud",
+  "output": ".\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\nrows=3\n",
+  "is_error": false
+ },
+ {
+  "runner": "unittest",
+  "kind": "db_skip",
+  "command": "python3 -m unittest dbskip",
+  "output": ".s\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK (skipped=1)\n",
+  "is_error": false
+ },
+ {
+  "runner": "unittest",
+  "kind": "hidden",
+  "command": "python3 -m unittest -b early",
+  "output": ".\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n",
+  "is_error": false
+ },
+ {
+  "runner": "unittest",
+  "kind": "hidden",
+  "command": "python3 -m unittest \"-b\" early",
+  "output": ".\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n",
+  "is_error": false
+ },
+ {
+  "runner": "unittest",
+  "kind": "hidden",
+  "command": "python3 -m unittest '--buffer' early",
+  "output": ".\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n",
+  "is_error": false
+ },
+ {
+  "runner": "unittest",
+  "kind": "hidden",
+  "command": "python3 -m unittest \\-b early",
+  "output": ".\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n",
+  "is_error": false
+ },
+ {
+  "runner": "unittest",
+  "kind": "hidden",
+  "command": "O=-b; python3 -m unittest $O early",
+  "output": ".\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n",
+  "is_error": false
+ },
+ {
+  "runner": "node",
+  "kind": "clean_silent",
+  "command": "node --test quiet.test.mjs",
+  "output": "TAP version 13\n# Subtest: a\nok 1 - a\n  ---\n  duration_ms: 0.538759\n  type: 'test'\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 48.485496\n",
+  "is_error": false
+ },
+ {
+  "runner": "node",
+  "kind": "clean_output",
+  "command": "node --test loud.test.mjs",
+  "output": "TAP version 13\n# rows=3\n# Subtest: a\nok 1 - a\n  ---\n  duration_ms: 0.947773\n  type: 'test'\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 47.109352\n",
+  "is_error": false
+ },
+ {
+  "runner": "node",
+  "kind": "db_skip",
+  "command": "node --test dbskip.test.mjs",
+  "output": "TAP version 13\n# Subtest: a\nok 1 - a\n  ---\n  duration_ms: 0.624951\n  type: 'test'\n  ...\n# Subtest: store\nok 2 - store # SKIP requires sqlite\n  ---\n  duration_ms: 0.110966\n  type: 'test'\n  ...\n1..2\n# tests 2\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 1\n# todo 0\n# duration_ms 50.674162\n",
+  "is_error": false
+ },
+ {
+  "runner": "node",
+  "kind": "everyday_clean",
+  "command": "node --test quiet.test.mjs",
+  "output": "TAP version 13\n# Subtest: a\nok 1 - a\n  ---\n  duration_ms: 0.543866\n  type: 'test'\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 47.713806\n",
+  "is_error": false
+ },
+ {
+  "runner": "node",
+  "kind": "everyday_clean",
+  "command": "node --test loud.test.mjs",
+  "output": "TAP version 13\n# rows=3\n# Subtest: a\nok 1 - a\n  ---\n  duration_ms: 0.9638\n  type: 'test'\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 49.232831\n",
+  "is_error": false
+ },
+ {
+  "runner": "node",
+  "kind": "db_skip",
+  "command": "node --test dbskip.test.mjs",
+  "output": "TAP version 13\n# Subtest: a\nok 1 - a\n  ---\n  duration_ms: 0.640061\n  type: 'test'\n  ...\n# Subtest: store\nok 2 - store # SKIP requires sqlite\n  ---\n  duration_ms: 0.104345\n  type: 'test'\n  ...\n1..2\n# tests 2\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 1\n# todo 0\n# duration_ms 50.080413\n",
+  "is_error": false
+ },
+ {
+  "runner": "node",
+  "kind": "hidden",
+  "command": "node --test early.test.mjs | tail -8",
+  "output": "# tests 1\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 49.745426\n",
+  "is_error": false
+ },
+ {
+  "runner": "node",
+  "kind": "hidden",
+  "command": "node --test \"--test-reporter=dot\" early.test.mjs",
+  "output": ".\n",
+  "is_error": false
+ },
+ {
+  "runner": "jest",
+  "kind": "clean_silent",
+  "command": "npx jest --verbose --silent=false quiet.test.js",
+  "output": "PASS ./quiet.test.js\n  ✓ a (1 ms)\n\nTest Suites: 1 passed, 1 total\nTests:       1 passed, 1 total\nSnapshots:   0 total\nTime:        0.15 s, estimated 1 s\nRan all test suites matching /quiet.test.js/i.\n",
+  "is_error": false
+ },
+ {
+  "runner": "jest",
+  "kind": "clean_output",
+  "command": "npx jest --verbose --silent=false loud.test.js",
+  "output": "  console.log\n    rows=3\n\n      at Object.log (loud.test.js:1:27)\n\nPASS ./loud.test.js\n  ✓ a (13 ms)\n\nTest Suites: 1 passed, 1 total\nTests:       1 passed, 1 total\nSnapshots:   0 total\nTime:        0.162 s, estimated 1 s\nRan all test suites matching /loud.test.js/i.\n",
+  "is_error": false
+ },
+ {
+  "runner": "jest",
+  "kind": "db_skip",
+  "command": "npx jest --verbose --silent=false dbskip.test.js",
+  "output": "PASS ./dbskip.test.js\n  ✓ a (1 ms)\n  ○ skipped store requires sqlite\n\nTest Suites: 1 passed, 1 total\nTests:       1 skipped, 1 passed, 2 total\nSnapshots:   0 total\nTime:        0.15 s, estimated 1 s\nRan all test suites matching /dbskip.test.js/i.\n",
+  "is_error": false
+ },
+ {
+  "runner": "jest",
+  "kind": "everyday_clean",
+  "command": "npx jest quiet.test.js",
+  "output": "PASS ./quiet.test.js\n  ✓ a (3 ms)\n\nTest Suites: 1 passed, 1 total\nTests:       1 passed, 1 total\nSnapshots:   0 total\nTime:        0.149 s, estimated 1 s\nRan all test suites matching /quiet.test.js/i.\n",
+  "is_error": false
+ },
+ {
+  "runner": "jest",
+  "kind": "everyday_clean",
+  "command": "npx jest loud.test.js",
+  "output": "  console.log\n    rows=3\n\n      at Object.log (loud.test.js:1:27)\n\nPASS ./loud.test.js\n  ✓ a (13 ms)\n\nTest Suites: 1 passed, 1 total\nTests:       1 passed, 1 total\nSnapshots:   0 total\nTime:        0.163 s, estimated 1 s\nRan all test suites matching /loud.test.js/i.\n",
+  "is_error": false
+ },
+ {
+  "runner": "jest",
+  "kind": "db_skip",
+  "command": "npx jest dbskip.test.js",
+  "output": "PASS ./dbskip.test.js\n  ✓ a (1 ms)\n  ○ skipped store requires sqlite\n\nTest Suites: 1 passed, 1 total\nTests:       1 skipped, 1 passed, 2 total\nSnapshots:   0 total\nTime:        0.154 s, estimated 1 s\nRan all test suites matching /dbskip.test.js/i.\n",
+  "is_error": false
+ },
+ {
+  "runner": "jest",
+  "kind": "hidden",
+  "command": "npx jest --silent early.test.js",
+  "output": "PASS ./early.test.js\n\nTest Suites: 1 passed, 1 total\nTests:       1 passed, 1 total\nSnapshots:   0 total\nTime:        0.149 s, estimated 1 s\n",
+  "is_error": false
+ },
+ {
+  "runner": "jest",
+  "kind": "hidden",
+  "command": "npx jest \"--silent\" early.test.js",
+  "output": "PASS ./early.test.js\n\nTest Suites: 1 passed, 1 total\nTests:       1 passed, 1 total\nSnapshots:   0 total\nTime:        0.148 s, estimated 1 s\n",
+  "is_error": false
+ },
+ {
+  "runner": "jest",
+  "kind": "hidden",
+  "command": "npx jest --verbose '--silent' early.test.js",
+  "output": "PASS ./early.test.js\n  ✓ a (1 ms)\n\nTest Suites: 1 passed, 1 total\nTests:       1 passed, 1 total\nSnapshots:   0 total\nTime:        0.15 s, estimated 1 s\n",
+  "is_error": false
+ },
+ {
+  "runner": "vitest",
+  "kind": "clean_silent",
+  "command": "npx vitest run --reporter=verbose --silent=false quiet.test.mjs",
+  "output": "\n RUN  v4.1.12 /work/js/vite\n\n ✓ quiet.test.mjs > a 1ms\n\n Test Files  1 passed (1)\n      Tests  1 passed (1)\n   Start at  11:50:04\n   Duration  132ms (transform 17ms, setup 0ms, import 26ms, tests 2ms, environment 0ms)\n\n",
+  "is_error": false
+ },
+ {
+  "runner": "vitest",
+  "kind": "clean_output",
+  "command": "npx vitest run --reporter=verbose --silent=false loud.test.mjs",
+  "output": "\n RUN  v4.1.12 /work/js/vite\n\nstdout | loud.test.mjs > a\nrows=3\n\n ✓ loud.test.mjs > a 2ms\n\n Test Files  1 passed (1)\n      Tests  1 passed (1)\n   Start at  11:50:05\n   Duration  135ms (transform 17ms, setup 0ms, import 27ms, tests 3ms, environment 0ms)\n\n",
+  "is_error": false
+ },
+ {
+  "runner": "vitest",
+  "kind": "db_skip",
+  "command": "npx vitest run --reporter=verbose --silent=false dbskip.test.mjs",
+  "output": "\n RUN  v4.1.12 /work/js/vite\n\n ✓ dbskip.test.mjs > a 1ms\n ↓ dbskip.test.mjs > store requires sqlite\n\n Test Files  1 passed (1)\n      Tests  1 passed | 1 skipped (2)\n   Start at  11:50:05\n   Duration  140ms (transform 18ms, setup 0ms, import 27ms, tests 2ms, environment 0ms)\n\n",
+  "is_error": false
+ },
+ {
+  "runner": "vitest",
+  "kind": "everyday_clean",
+  "command": "npx vitest run quiet.test.mjs",
+  "output": "\n RUN  v4.1.12 /work/js/vite\n\n\n Test Files  1 passed (1)\n      Tests  1 passed (1)\n   Start at  11:50:06\n   Duration  132ms (transform 17ms, setup 0ms, import 26ms, tests 2ms, environment 0ms)\n\n",
+  "is_error": false
+ },
+ {
+  "runner": "vitest",
+  "kind": "everyday_clean",
+  "command": "npx vitest run loud.test.mjs",
+  "output": "\n RUN  v4.1.12 /work/js/vite\n\n\n Test Files  1 passed (1)\n      Tests  1 passed (1)\n   Start at  11:50:07\n   Duration  137ms (transform 18ms, setup 0ms, import 27ms, tests 3ms, environment 0ms)\n\n",
+  "is_error": false
+ },
+ {
+  "runner": "vitest",
+  "kind": "db_skip",
+  "command": "npx vitest run dbskip.test.mjs",
+  "output": "\n RUN  v4.1.12 /work/js/vite\n\n\n Test Files  1 passed (1)\n      Tests  1 passed | 1 skipped (2)\n   Start at  11:50:07\n   Duration  132ms (transform 17ms, setup 0ms, import 26ms, tests 2ms, environment 0ms)\n\n",
+  "is_error": false
+ },
+ {
+  "runner": "vitest",
+  "kind": "hidden",
+  "command": "npx vitest run --silent=true early.test.mjs",
+  "output": "\n RUN  v4.1.12 /work/js/vite\n\n\n Test Files  1 passed (1)\n      Tests  1 passed (1)\n   Start at  11:50:08\n   Duration  132ms (transform 17ms, setup 0ms, import 26ms, tests 3ms, environment 0ms)\n\n",
+  "is_error": false
+ },
+ {
+  "runner": "vitest",
+  "kind": "hidden",
+  "command": "npx vitest run --reporter=verbose early.test.mjs \"--silent\"",
+  "output": "\n RUN  v4.1.12 /work/js/vite\n\n ✓ early.test.mjs > a 2ms\n\n Test Files  1 passed (1)\n      Tests  1 passed (1)\n   Start at  11:50:08\n   Duration  132ms (transform 17ms, setup 0ms, import 26ms, tests 3ms, environment 0ms)\n\n",
+  "is_error": false
+ }
+]

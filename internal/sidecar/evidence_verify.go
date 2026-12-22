@@ -826,9 +826,10 @@ const dbUnknown, dbUnknownGap = "unknown", "测试命令未显示通过用例的
 // paths were not exercised. Only that declaration counts: a claim that they were
 // is never evidence.
 func selfReportedDBSkip(raw map[string]any) bool {
-	nested, _ := raw["verification"].(map[string]any)
-	for _, claim := range []any{raw["db_unverified"], nested["db_unverified"]} {
-		if strings.EqualFold(strings.TrimSpace(fmt.Sprint(claim)), "true") {
+	for key, claim := range raw {
+		nested, _ := claim.(map[string]any)
+		if name := hostKeyName(key); name == "verification" && selfReportedDBSkip(nested) ||
+			name == "dbunverified" && strings.EqualFold(strings.TrimSpace(fmt.Sprint(claim)), "true") {
 			return true
 		}
 	}

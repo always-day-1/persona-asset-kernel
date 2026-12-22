@@ -147,6 +147,14 @@ func TestV0315DeliveredReceiptNeverClaimsFalseReady(t *testing.T) {
 		{"self_reported_skip_as_text", `{"status":"OK","summary":"已更新常量","findings":[],"db_unverified":"True"}`, true, v0315Visible, true, false, false, dbUnverifiedGap},
 		{"self_reported_skip_nested", `{"status":"OK","summary":"已更新常量","findings":[],"verification":{"db_unverified":true}}`, true, v0315Visible, true, false, false, dbUnverifiedGap},
 		{"self_reported_skip_survives_rewrite", `{"status":"OK","summary":"见 /home/u/private/notes.md","findings":[],"db_unverified":true}`, true, v0315Visible, true, false, false, dbUnverifiedGap},
+		{"self_reported_skip_hyphen", `{"status":"OK","summary":"已更新常量","findings":[],"db-unverified":true}`, true, v0315Visible, true, false, false, dbUnverifiedGap},
+		{"self_reported_skip_camel", `{"status":"OK","summary":"已更新常量","findings":[],"dbUnverified":true,"db_unverified":false}`, true, v0315Visible, true, false, false, dbUnverifiedGap},
+		{"self_reported_skip_mixed_nested", `{"status":"OK","summary":"已更新常量","findings":[],"Verification":{"DB-Unverified":"TRUE"}}`, true, v0315Visible, true, false, false, dbUnverifiedGap},
+		{"self_reported_skip_camel_survives_rewrite", `{"status":"OK","summary":"见 /home/u/private/notes.md","findings":[],"dbUnverified":true}`, true, v0315Visible, true, false, false, dbUnverifiedGap},
+		{"missing_status", `{"summary":"已更新常量","findings":[]}`, true, v0315Visible, false, true, false, ""},
+		{"missing_status_after_rewrite", `{"summary":"见 /home/u/private/notes.md","findings":[]}`, true, v0315Visible, false, true, false, ""},
+		{"null_status", `{"status":null,"summary":"已更新常量","findings":[]}`, true, v0315Visible, false, true, false, ""},
+		{"missing_status_hidden_output", `{"summary":"已更新常量","findings":[]}`, true, v0315Hidden, "unknown", nil, false, dbUnknownGap},
 		{"self_reported_skip_with_hidden_output", honest, true, v0315Hidden, true, false, false, dbUnverifiedGap},
 		{"visible_clean_partial", partial, true, v0315Visible, false, true, false, ""},
 		{"uncounted_final_test", ok, true, v0315Uncounted, "unknown", false, false, ""},
@@ -162,8 +170,11 @@ func TestV0315DeliveredReceiptNeverClaimsFalseReady(t *testing.T) {
 			if tests := ver["evidence_verify"].(map[string]any)["tests"].(map[string]any); tests["db_unverified"] != tc.db {
 				t.Errorf("evidence receipt disagrees: %+v", tests)
 			}
+			if !strings.Contains(tc.draft, `"status":"OK"`) && payload["status"] != "PARTIAL" {
+				t.Errorf("an undeclared status was delivered as %v", payload["status"])
+			}
 			for key := range payload {
-				if _, owned := hostOwnedKeys[strings.ReplaceAll(strings.ToLower(key), "_", "")]; owned {
+				if _, owned := hostOwnedKeys[hostKeyName(key)]; owned {
 					t.Errorf("model copy of host-owned %q=%v was delivered", key, payload[key])
 				}
 			}
@@ -214,13 +225,20 @@ func TestV0315ClosureFollowsFinalStatus(t *testing.T) {
 			t.Errorf("%s: status=%v closure=%v verification=%v", tc.name, payload["status"], ver["closure_ready"], ver["verification_ready"])
 		}
 	}
-	// The same rule at the reconciliation point itself.
-	ev := codeClosureEvaluation{Changed: true, VerificationReady: true, Published: true}
+	// The same rule at the reconciliation point itself, where a delivered OK
+	// never stands in for one the draft did not declare.
+	ev := codeClosureEvaluation{Changed: true, VerificationReady: true, DeclaredOK: true, Published: true}
 	for status, want := range map[string]any{"OK": true, " ok ": true, "PARTIAL": false, "FAILED": false, "": false} {
 		payload := map[string]any{"status": status, "verification": map[string]any{"closure_ready": true}}
 		reconcileCodeClosure(payload, ev)
 		if got := payload["verification"].(map[string]any)["closure_ready"]; got != want {
 			t.Errorf("status %q: closure_ready=%v want %v", status, got, want)
+		}
+		undeclared := ev
+		undeclared.DeclaredOK = false
+		reconcileCodeClosure(payload, undeclared)
+		if got := payload["verification"].(map[string]any)["closure_ready"]; got != false {
+			t.Errorf("undeclared status, delivered %q: closure_ready=%v", status, got)
 		}
 	}
 }

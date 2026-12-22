@@ -38,7 +38,8 @@ type closureBlocker struct {
 type codeClosureEvaluation struct {
 	Changed           bool
 	Blockers          []closureBlocker
-	VerificationReady any  // see codeClosureReady
+	VerificationReady any  // see evaluateCodeClosure
+	DeclaredOK        bool // the worker's own draft said status=OK
 	Published         bool // the change set reached the target tree
 }
 
@@ -90,47 +91,42 @@ func lastCodeTestRun(runs []llm.TestRunSummary) (llm.TestRunSummary, bool) {
 // (empty when a fresh, counted, passing test is present) together with the
 // receipt it describes. It consumes the whole run sequence.
 func classifyCodeTestRuns(runs []llm.TestRunSummary) (string, llm.TestRunSummary) {
-	if len(runs) == 0 {
-		return closureBlockerMissing, llm.TestRunSummary{}
-	}
 	auth := selectAuthoritativeTestRun(runs)
-
 	// An unsuperseded failure wins. The selector promotes a failed run even
 	// behind trailing count-less passing checks, so a green vet cannot hide it.
 	if auth.Status == "failed" || auth.ExitCode != 0 {
 		return closureBlockerFailed, auth
 	}
-
-	lastTest, hasTest := lastCodeTestRun(runs)
-	if !hasTest {
-		// Only build/vet/type-check commands were observed: no test command.
-		return closureBlockerMissing, auth
-	}
-
 	// The last real test command is the temporal authority for freshness.
-	if lastTest.Stale {
-		return closureBlockerStale, lastTest
-	}
-	if lastTest.Status == "failed" || lastTest.ExitCode != 0 || lastTest.Failed > 0 {
-		return closureBlockerFailed, lastTest
-	}
-	if lastTest.Status == "passed" && lastTest.CountUnit != "" &&
-		lastTest.Passed > 0 && lastTest.Failed == 0 {
-		return "", lastTest
+	last, hasTest := lastCodeTestRun(runs)
+	switch {
+	case !hasTest:
+		return closureBlockerMissing, auth
+	case last.Stale:
+		return closureBlockerStale, last
+	case last.Status == "failed" || last.ExitCode != 0 || last.Failed > 0:
+		return closureBlockerFailed, last
+	case last.Status == "passed" && last.CountUnit != "" && last.Passed > 0:
+		return "", last
 	}
 	// A test command exited without yielding any usable pass/package counts.
-	return closureBlockerUncounted, lastTest
+	return closureBlockerUncounted, last
 }
 
 // evaluateCodeClosure derives the sanitized closure verdict from machine
 // evidence only. A session with no in-scope change is reported as not changed
 // and produces no blockers: the no-test rule must not override the existing
 // no-change delivery judgement.
+//
+// VerificationReady is true only without blockers and with its database paths
+// exercised: false when they were skipped, nil (JSON null) when a skip was
+// unobservable. It proves verification closure only, never requirement
+// completeness: L1 still owns the judgement on unmet deliverables.
 func evaluateCodeClosure(harvest repokernel.HarvestScopeResult, runs []llm.TestRunSummary, synthesized, timedOut bool) codeClosureEvaluation {
 	ev := codeClosureEvaluation{
 		Changed:           len(harvest.ModifiedFiles) > 0,
 		Blockers:          []closureBlocker{},
-		VerificationReady: codeClosureReady(harvest, runs, synthesized, timedOut),
+		VerificationReady: false,
 	}
 	if !ev.Changed {
 		return ev
@@ -141,7 +137,19 @@ func evaluateCodeClosure(harvest repokernel.HarvestScopeResult, runs []llm.TestR
 	if code, obs := classifyCodeTestRuns(runs); code != "" {
 		ev.Blockers = append(ev.Blockers, newClosureBlocker(code, obs))
 	}
+	if len(ev.Blockers) == 0 {
+		if db := buildTestEvidence(runs).DBUnverified; db == dbUnknown {
+			ev.VerificationReady = nil
+		} else {
+			ev.VerificationReady = db == false
+		}
+	}
 	return ev
+}
+
+func isOKStatus(status any) bool {
+	text, _ := status.(string)
+	return strings.EqualFold(strings.TrimSpace(text), "OK")
 }
 
 // applyCodeClosureReceipt stamps the deterministic closure fields onto the
@@ -178,12 +186,12 @@ func reconcileCodeClosure(payload map[string]any, ev codeClosureEvaluation) {
 		verification = map[string]any{}
 		payload["verification"] = verification
 	}
-	verification["verification_ready"] = ev.VerificationReady
-	verification["closure_blockers"] = ev.Blockers
-	// closure_ready is decided only here, on the delivered status: a coverage
-	// gap, quarantine or rewrite may have downgraded the draft since.
+	applyCodeClosureReceipt(verification, ev)
+	// closure_ready is decided only here, on the worker's own declaration and on
+	// the delivered status: a coverage gap, quarantine or rewrite may have
+	// downgraded the draft since.
 	closureReady := ev.VerificationReady
-	if status, _ := payload["status"].(string); !ev.Published || !strings.EqualFold(strings.TrimSpace(status), "OK") {
+	if !ev.Published || !ev.DeclaredOK || !isOKStatus(payload["status"]) {
 		closureReady = false
 	}
 	verification["closure_ready"] = closureReady
@@ -192,7 +200,6 @@ func reconcileCodeClosure(payload map[string]any, ev codeClosureEvaluation) {
 		return
 	}
 
-	verification["next_action"] = codeClosureNextAction
 	payload["next_action"] = codeClosureNextAction
 
 	reportedRaw, _ := payload["status"].(string)

@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/always-day-1/persona-asset-kernel/internal/auditlog"
@@ -924,7 +925,6 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest, lc *
 				}
 			}
 			closureEval = evaluateCodeClosure(harvestRes, resp.AgentTestRuns, synthesized, timedOut)
-			applyCodeClosureReceipt(deterministicMeta, closureEval)
 			closureEval.Published = publish
 			if !publish {
 				// No persistent artifact exists in this mode: the harvested
@@ -985,7 +985,6 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest, lc *
 			// Legacy in-place HTTP/custom executors expose no structured test
 			// sequence, so a changed tree without runs is a missing-test blocker.
 			closureEval = evaluateCodeClosure(harvestRes, nil, out.Synthesized, out.TimedOut)
-			applyCodeClosureReceipt(deterministicMeta, closureEval)
 			evidence.codeRoot = req.TargetPath
 		}
 	default:
@@ -1108,11 +1107,15 @@ func (w *Worker) runOnce(ctx context.Context, req mcp.SidecarWorkerRequest, lc *
 		out.Executor == "worktree_agent",
 	)
 	pathPolicy.strictLegacySlash = w.StrictLegacySlash
-	// Read the worker's own words before any rewrite can replace them: an
-	// declared database skip outlives every later stage.
-	if req.Mode == "code" && selfReportedDBSkip(out.Payload) {
-		evidence.dbSkipClaimed = true
-		closureEval.VerificationReady = false
+	if req.Mode == "code" {
+		// Read the worker's own words before any default or rewrite can replace
+		// them: only a declared OK may close, and a declared database skip
+		// outlives every later stage.
+		closureEval.DeclaredOK = isOKStatus(out.Payload["status"])
+		if selfReportedDBSkip(out.Payload) {
+			evidence.dbSkipClaimed = true
+			closureEval.VerificationReady = false
+		}
 		applyCodeClosureReceipt(deterministicMeta, closureEval)
 	}
 	if deterministicMeta != nil {
@@ -1567,39 +1570,32 @@ func reconcileDocStatus(payload map[string]any, gatePassed bool, gap string) {
 }
 
 // selectAuthoritativeTestRun chooses the single authoritative TestRunSummary
-// from observed command receipts. Normally it returns the last command, EXCEPT
-// when the last command is a passing lint/build-only check with no parsed test
-// counts (e.g. go_vet, go_build, cargo_build, tsc): the final test-suite run
-// before it, with no intervening file edit (Stale), is returned instead, so a
-// trailing `go vet` cannot wipe out `go test -v` pass counts. A final test run
-// without counts stays authoritative: an older green run never stands in for
-// it. A failed run not superseded by a counted pass is returned as the
-// authoritative negative result. Pre-edit Stale results are never promoted.
+// from observed command receipts: the last command, except that trailing passing
+// lint or build checks without counts (go_vet, tsc) give way to the final test
+// run before them. A final test run without counts stays authoritative: an older
+// green run never stands in for it. A failure not superseded by a counted pass
+// wins over both. Pre-edit Stale results are never promoted.
 func selectAuthoritativeTestRun(runs []llm.TestRunSummary) llm.TestRunSummary {
 	if len(runs) == 0 {
 		return llm.TestRunSummary{}
 	}
 	last := runs[len(runs)-1]
-	if last.Status != "passed" || last.CountUnit != "" {
-		return last
-	}
-	uncountedTest := isCodeTestCategory(last.Category)
-	for i := len(runs) - 2; i >= 0; i-- {
+	for i := len(runs) - 1; i >= 0; i-- {
 		r := runs[i]
-		if r.Status == "failed" || r.ExitCode != 0 {
+		switch {
+		case r.Status == "failed" || r.ExitCode != 0:
 			return r
-		}
-		if r.Stale {
-			break
-		}
-		if r.Status == "passed" && r.CountUnit != "" {
-			if uncountedTest {
-				break
+		case r.Stale && i < len(runs)-1:
+			return last
+		case r.Status == "passed" && r.CountUnit != "":
+			if isCodeTestCategory(last.Category) {
+				return last
 			}
 			return r
-		}
-		if !uncountedTest && isCodeTestCategory(r.Category) {
-			last, uncountedTest = r, true
+		case i == len(runs)-1 && r.Status != "passed":
+			return r
+		case !isCodeTestCategory(last.Category) && isCodeTestCategory(r.Category):
+			last = r
 		}
 	}
 	return last
@@ -1625,41 +1621,13 @@ func addCodeReceipt(meta map[string]any, harvest repokernel.HarvestScopeResult, 
 		meta["test_run_summary"] = auth
 		meta["test_runs_observed"] = len(runs)
 		if len(runs) > 1 {
-			start := len(runs) - maxRecentTestRuns
-			if start < 0 {
-				start = 0
-			}
-			recent := make([]llm.TestRunSummary, len(runs[start:]))
-			copy(recent, runs[start:])
-			meta["recent_test_runs"] = recent
+			meta["recent_test_runs"] = slices.Clone(runs[max(0, len(runs)-maxRecentTestRuns):])
 		}
 	}
 }
 
 // testEnvSandboxIsolated labels counts observed inside the isolated L2 copy.
 const testEnvSandboxIsolated = "sandbox_isolated"
-
-// codeClosureReady reports, from machine evidence only, that a code session
-// needs no separate verification-closure call: it finished on its own (not
-// synthesized, not timed out), delivered a non-empty change set, and its
-// authoritative test receipt passed with parsed counts, zero failures and no
-// later file edit. reconcileCodeClosure adds the delivery conditions. It
-// proves verification closure only, never requirement completeness: L1 still
-// owns the judgement on unmet deliverables. A green run yields false when its
-// database paths were skipped, nil (JSON null) when a skip was unobservable.
-func codeClosureReady(harvest repokernel.HarvestScopeResult, runs []llm.TestRunSummary, synthesized, timedOut bool) any {
-	if synthesized || timedOut || len(harvest.ModifiedFiles) == 0 {
-		return false
-	}
-	if blocker, _ := classifyCodeTestRuns(runs); blocker != "" {
-		return false
-	}
-	db := buildTestEvidence(runs).DBUnverified
-	if db == dbUnknown {
-		return nil
-	}
-	return db == false
-}
 
 // codeDiscardedGap is the truthful delivery gap recorded when code_publish is
 // false and no persistent patch artifact exists. It contains no paths or
@@ -3932,6 +3900,9 @@ func buildCandidate(raw map[string]any, req mcp.SidecarWorkerRequest, determinis
 	for k, v := range raw {
 		out[k] = v
 	}
+	if req.Mode == "code" && raw["status"] == nil {
+		out["status"] = "PARTIAL" // the draft never claimed completion
+	}
 	out["mode"] = req.Mode
 	out["asset_ref"] = req.AssetRef
 	if deterministicMeta != nil {
@@ -3954,11 +3925,21 @@ var hostOwnedKeys = map[string]bool{
 	"testspassed": true, "testsfailed": true, "testsskipped": true,
 }
 
+// hostKeyName reduces a model-written key to its letters and digits, so
+// db_unverified, db-unverified and dbUnverified are the same field everywhere.
+func hostKeyName(key string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return unicode.ToLower(r)
+		}
+		return -1
+	}, key)
+}
+
 // dropHostOwnedKeys removes top-level model copies of host-owned fields.
 func dropHostOwnedKeys(out map[string]any, mode string) {
 	for key := range out {
-		name := strings.ToLower(strings.NewReplacer("_", "", "-", "", " ", "").Replace(key))
-		if codeOnly, owned := hostOwnedKeys[name]; owned && (!codeOnly || mode == "code") {
+		if codeOnly, owned := hostOwnedKeys[hostKeyName(key)]; owned && (!codeOnly || mode == "code") {
 			delete(out, key)
 		}
 	}

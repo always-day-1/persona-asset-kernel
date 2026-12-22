@@ -2,6 +2,7 @@ package llm
 
 import (
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 )
@@ -92,6 +93,11 @@ func TestPassingOutputVisibilityMatrix(t *testing.T) {
 		{"pytest_rP_show_capture_from_env", `PYTEST_ADDOPTS="--show-capture=stderr" pytest -rP tests`, pyHead + pyPasses + pySum, false, false},
 		{"pytest_rP_second_test_hidden", "pytest -rP tests", pyHead + pyPasses + pyTitle + pyStdout + "rows=3\n" + pyTitle + pySum, false, false},
 		{"pytest_s", "python3 -m pytest -sv tests", pyHead + pySum, true, false},
+		{"pytest_s_quoted_recapture", `pytest -s "--capture=fd" tests`, pyHead + pySum, false, false},
+		{"pytest_s_only_in_pattern", `pytest -k "x -s y" tests`, pyHead + pySum, false, false},
+		{"pytest_quoted_s", `pytest "-s" 'tests'`, pyHead + pySum, true, false},
+		{"pytest_rP_quoted_show_capture", `pytest -rP "--show-""capture"='no' tests`, pyHead + pyPasses + pySum, false, false},
+		{"pytest_quoted_quiet_run_first", `bash -c "pytest -q a"; pytest -s b`, pyHead + pySum, false, false},
 		{"pytest_rs_is_not_s", "pytest -rs tests", pyHead + pySum, false, false},
 		{"pytest_xdist_s", "pytest -s -n 2 tests", pyXdist + pySum, false, false},
 		{"pytest_xdist_rP_lost", "pytest -s -rP -n 2 tests", pyXdist + pyPasses + pySum, false, false},
@@ -107,6 +113,21 @@ func TestPassingOutputVisibilityMatrix(t *testing.T) {
 		{"unittest_b", "python3 -m unittest -b tests.test_a", utOne, false, false},
 		{"unittest_vb", "python3 -m unittest -vb tests.test_a", utOne, false, false},
 		{"unittest_buffer", "python3 -m unittest --buffer tests.test_a", utOne, false, false},
+		{"unittest_quoted_b", `python3 -m unittest "-b" tests.test_a`, utOne, false, false},
+		{"unittest_quoted_inside_word", `python3 -m unittest -'b' tests.test_a`, utOne, false, false},
+		{"unittest_escaped_b", `python3 -m unittest \-b tests.test_a`, utOne, false, false},
+		{"unittest_ansi_c_quoted_b", `python3 -m unittest $'\x2db' tests.test_a`, utOne, false, false},
+		{"unittest_quoted_module_and_b", `python3 -m "unittest" "--buffer" tests.test_a`, utOne, false, false},
+		{"unittest_b_from_variable", `O=-b; python3 -m unittest $O tests.test_a`, utOne, false, false},
+		{"unittest_b_from_braces", `python3 -m unittest {-b,tests.test_a}`, utOne, false, false},
+		{"unittest_b_from_xargs", `echo -b | xargs python3 -m unittest tests.test_a`, utOne, false, false},
+		{"unittest_b_in_subshell", `(cd a; python3 -m unittest -b)`, utOne, false, false},
+		{"unittest_in_substitution", `out=$(cd a; python3 -m unittest b); echo "$out"`, utOne, false, false},
+		{"unittest_in_nested_shell", `bash -c "python3 -m unittest -b b"`, utOne, false, false},
+		{"unittest_unbalanced_quote", `python3 -m unittest tests.test_a "`, utOne, false, false},
+		{"unittest_here_document", "python3 -m unittest tests.test_a <<EOF\nx\nEOF", utOne, false, false},
+		{"unittest_b_only_in_pattern", `cd "my dir" && python3 -m unittest 'tests.test_a' -k "x -b y" # it's fine`, utOne, true, false},
+		{"unittest_after_quoted_echo", `echo "== python3 -m unittest =="; python3 -m unittest tests.test_a 2>&1; echo "exit=$?"`, utOne, true, false},
 		{"unittest_unknown_wrapper", "make test", utOne, false, false},
 		{"unittest_skip_unexplained", "python3 -m unittest tests.test_a", utSkip, false, false},
 		{"unittest_v_skip_explained", "python3 -m unittest -v tests.test_a", utSkipV, true, false},
@@ -123,6 +144,8 @@ func TestPassingOutputVisibilityMatrix(t *testing.T) {
 		{"npm_explicit", "npm test -- --silent=false --verbose", jestList, true, false},
 		{"npm_silent_is_npms_own", "npm test --silent=false", jestList, false, false},
 		{"jest_overridden_again", "npx jest --verbose --silent=false --silent a.test.js", jestList, false, false},
+		{"jest_quoted_silent", `npx jest --verbose --silent=false "--sil"'ent' a.test.js`, jestList, false, false},
+		{"jest_explicit_only_in_pattern", `npx jest --verbose -t "x --silent=false y"`, jestList, false, false},
 		{"jest_skip_unlisted", "npx jest", jestSkip, false, false},
 		{"vitest_agent_reporter", "npx vitest run --silent=false", viteAgent, false, false},
 		{"vitest_config_silent", "npx vitest run --reporter=verbose", viteList, false, false},
@@ -134,6 +157,44 @@ func TestPassingOutputVisibilityMatrix(t *testing.T) {
 			t.Errorf("%s: got %+v want shown=%v db=%v", tc.name, run, tc.shown, tc.db)
 		}
 	}
+}
+
+// TestRunnerControls replays real output of seven runners, captured with
+// synthetic projects: clean tests that print nothing or something, an explicit
+// database skip, and a passing test whose printed skip the command hid.
+func TestRunnerControls(t *testing.T) {
+	raw, err := os.ReadFile("testdata/runner_controls.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []struct {
+		Runner, Kind, Command, Output string
+		IsError                       bool `json:"is_error"`
+	}
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		t.Fatal(err)
+	}
+	type tally struct{ total, green int }
+	kinds, covered := map[string]tally{}, map[string]bool{}
+	for _, r := range rows {
+		run := summarizeTestCommand(r.Command, r.Output, r.IsError)
+		green := run.Status == "passed" && run.CountUnit == "tests" && !run.OutputHidden && !run.DBUnverified
+		sum := kinds[r.Kind]
+		sum.total++
+		if green {
+			sum.green++
+		}
+		kinds[r.Kind], covered[r.Runner+"/"+r.Kind] = sum, true
+		if clean := strings.HasPrefix(r.Kind, "clean_"); r.Kind != "everyday_clean" && green != clean {
+			t.Errorf("%s %s: green=%v for %q: %+v", r.Runner, r.Kind, green, r.Command, run)
+		}
+	}
+	if len(covered) != 7*5 {
+		t.Errorf("every runner needs every control, got %d: %v", len(covered), covered)
+	}
+	bad, clean, everyday := kinds["db_skip"].total+kinds["hidden"].total, kinds["clean_silent"].total+kinds["clean_output"].total, kinds["everyday_clean"]
+	t.Logf("false green %d/%d; clean runs reported unknown: %d/%d with the recommended command, %d/%d with the everyday one",
+		kinds["db_skip"].green+kinds["hidden"].green, bad, clean-kinds["clean_silent"].green-kinds["clean_output"].green, clean, everyday.total-everyday.green, everyday.total)
 }
 
 // The verdict must survive the real stream path, where only the tool call
