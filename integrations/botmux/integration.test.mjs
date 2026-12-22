@@ -23,6 +23,7 @@ import {
   isSerialDispatchCli,
   ensureSecureL2TempDir,
   isTrustedDarwinPackageDir,
+  isTrustedRootSymlinkEntry,
   loadConfig,
   masks,
   runPreflightCheck,
@@ -2127,5 +2128,56 @@ test('L2 temp-root mask folding preserves protection under missing credential an
         await assert.rejects(() => tryLaunch(baseCfg, {}, { shortL2TempRoot: badShort }), /L2 temp root unavailable; launch denied/);
       }
     }
+  }
+});
+
+test('L2 temp-root ancestor trust allows only root-owned non-writable system symlinks and rejects user symlink ancestors', async t => {
+  // 1. Unit-test the root-symlink predicate across trust boundary cases.
+  const mkStat = ({ symlink = false, dir = false, uid = 0, mode = 0o40755 }) => ({
+    uid,
+    mode,
+    isSymbolicLink: () => symlink,
+    isDirectory: () => dir,
+  });
+  const rootParent = mkStat({ dir: true, uid: 0, mode: 0o40755 });
+  assert.equal(isTrustedRootSymlinkEntry(mkStat({ symlink: true, uid: 0, mode: 0o120777 }), rootParent), true);
+  // Non-root symlink must always be refused.
+  assert.equal(isTrustedRootSymlinkEntry(mkStat({ symlink: true, uid: 1000, mode: 0o120777 }), rootParent), false);
+  // Group-writable, world-writable, sticky (/tmp), or non-root parent must always be refused.
+  assert.equal(isTrustedRootSymlinkEntry(mkStat({ symlink: true, uid: 0 }), mkStat({ dir: true, uid: 0, mode: 0o40775 })), false);
+  assert.equal(isTrustedRootSymlinkEntry(mkStat({ symlink: true, uid: 0 }), mkStat({ dir: true, uid: 0, mode: 0o41777 })), false);
+  assert.equal(isTrustedRootSymlinkEntry(mkStat({ symlink: true, uid: 0 }), mkStat({ dir: true, uid: 1000, mode: 0o40755 })), false);
+  // Non-symlink entry is not a symlink.
+  assert.equal(isTrustedRootSymlinkEntry(mkStat({ dir: true, uid: 0, mode: 0o40755 }), rootParent), false);
+
+  // 2. Real filesystem attack: user-owned symlink ancestor (both direct and nested
+  //    existing subdir) MUST fail closed BEFORE mkdirSync touches the target.
+  if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+    const base = mkdtempSync(join(isDarwin ? '/private/tmp' : tmpdir(), 'bm-l2sym-'));
+    t.after(() => rmSync(base, { recursive: true, force: true }));
+    const realBase = (realpathSync.native ?? realpathSync)(base);
+    const realHome = join(realBase, 'real-home');
+    const existingSub = join(realHome, '.cache', 'persona-asset-kernel');
+    mkdirSync(existingSub, { recursive: true, mode: 0o700 });
+    const existingLeaf = join(existingSub, 'l2-tmp');
+    mkdirSync(existingLeaf, { mode: 0o700 });
+    chmodSync(existingLeaf, 0o700);
+
+    const userSymHome = join(realBase, 'sym-home');
+    symlinkSync(realHome, userSymHome);
+
+    // Existing leaf reached through user-owned symlink ancestor MUST be refused.
+    assert.throws(
+      () => verifyExistingSecureL2TempDir(join(userSymHome, '.cache', 'persona-asset-kernel', 'l2-tmp')),
+      /must not traverse symlinks/,
+    );
+    // Missing leaf under existing subdir behind user-owned symlink MUST be refused
+    // without creating any directory inside realHome.
+    const uncreatedThroughSym = join(userSymHome, '.cache', 'persona-asset-kernel', 'never-create');
+    assert.throws(
+      () => ensureSecureL2TempDir(uncreatedThroughSym),
+      /ancestor must be a real directory/,
+    );
+    assert.equal(existsSync(join(existingSub, 'never-create')), false, 'must not mkdir through untrusted symlink ancestor');
   }
 });
