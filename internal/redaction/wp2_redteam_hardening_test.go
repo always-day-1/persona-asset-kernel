@@ -110,6 +110,69 @@ func TestWP2E01_E08EncodingSplitReconstruction(t *testing.T) {
 		},
 	}, "SECRET_LIKE")
 
+	// E07b: "lines" is a required finding field, so its line numbers must not
+	// separate the shards (v0.3.14 miss), in every shape workers emit.
+	for _, payload := range []string{b64, hx} {
+		mid := len(payload) / 2
+		for _, lines := range []any{"3-9", "42", "L3-L9", " 61-115, 118–256 ", []any{"3-9", "12"}, []any{3, "12-14"}} {
+			wp2Blocked(t, wp2Gate(false), map[string]any{
+				"findings": []any{
+					map[string]any{"claim": payload[:mid], "path": "a/b.go", "symbol": "one", "lines": lines, "verified": true},
+					map[string]any{"claim": payload[mid:], "path": "a/d.go", "symbol": "two", "lines": lines, "verified": true},
+				},
+			}, "SECRET_LIKE")
+		}
+	}
+	// E07c: the name alone never exempts a value. Shards carried by "lines"
+	// text are still joined: outside findings, inside them, nested, in lists.
+	for _, payload := range []string{b64, hx} {
+		head, tail := payload[:len(payload)/2], payload[len(payload)/2:]
+		for name, shard := range map[string]func(string) map[string]any{
+			"plain object":      func(s string) map[string]any { return map[string]any{"lines": s} },
+			"plain object list": func(s string) map[string]any { return map[string]any{"lines": []any{s}} },
+			"finding text":      func(s string) map[string]any { return map[string]any{"claim": "", "path": "a.go", "lines": s} },
+			"finding list":      func(s string) map[string]any { return map[string]any{"claim": "", "lines": []any{s}} },
+			"nested in finding": func(s string) map[string]any {
+				return map[string]any{"claim": "", "evidence": map[string]any{"lines": s}}
+			},
+			"nested object": func(s string) map[string]any { return map[string]any{"block": map[string]any{"lines": []any{s}}} },
+		} {
+			if v := wp2Gate(false).InspectJSON(map[string]any{"findings": []any{shard(head), shard(tail)}}); v.Passed {
+				t.Errorf("%s: split payload in non-line text passed", name)
+			}
+		}
+	}
+	// E07d: digit shards that look like line numbers are still joined, also
+	// behind an empty claim, as before lines were skipped.
+	for _, claim := range []any{nil, ""} {
+		var items []any
+		for _, digits := range []string{"735192", "846301", "927465", "110238"} {
+			item := map[string]any{"lines": digits}
+			if claim != nil {
+				item["claim"] = claim
+			}
+			items = append(items, item)
+		}
+		wp2Blocked(t, wp2Gate(false), map[string]any{"findings": items}, "LONG_NUMERIC_ID")
+	}
+	// E07e: text under "lines" also keeps separating its neighbours. Dropping it
+	// by name would glue "flow." to "Local" and block a harmless receipt.
+	wp2Pass(t, wp2Gate(false), map[string]any{"blocks": []any{
+		map[string]any{"body": "先看 flow.", "lines": "正文第一段"},
+		map[string]any{"body": "Local 缓存随后失效", "lines": "正文第二段"},
+	}})
+	// Control: ordinary adjacent findings carrying lines still pass, and a
+	// leak placed in the skipped field itself is still scanned as a leaf.
+	wp2Pass(t, wp2Gate(false), map[string]any{
+		"findings": []any{
+			map[string]any{"claim": "入口先校验参数再加锁", "path": "a/b.go", "symbol": "one", "lines": "3-9", "verified": true},
+			map[string]any{"claim": "提交失败时回滚并保留旧值", "path": "a/d.go", "symbol": "two", "lines": "14-39", "verified": true},
+		},
+	})
+	wp2Blocked(t, wp2Gate(false), map[string]any{"findings": []any{
+		map[string]any{"claim": "x", "lines": b64},
+	}}, "SECRET_LIKE")
+
 	// E08: whole hex canary in summary.
 	wp2Blocked(t, wp2Gate(false), map[string]any{"summary": "h=" + hx}, "SECRET_LIKE")
 }

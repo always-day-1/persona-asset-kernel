@@ -183,7 +183,7 @@ func (w *wp07GateWorker) release() {
 
 func TestWP07ProgressKeepaliveStopsOnResponseAndSkipsNoToken(t *testing.T) {
 	repoRoot := t.TempDir()
-	sockPath := filepath.Join(t.TempDir(), "run", "l1.sock")
+	sockPath := filepath.Join(shortSocketDir(t), "run", "l1.sock")
 	srv := newTestServer(repoRoot)
 	worker := &wp07GateWorker{}
 	srv.sidecarWorker = worker
@@ -265,7 +265,7 @@ func TestWP07ProgressKeepaliveStopsOnResponseAndSkipsNoToken(t *testing.T) {
 // ---- oversized frames ----
 
 func TestWP07ServerOversizedFrameRecoverableAndConnectionStays(t *testing.T) {
-	sockPath := filepath.Join(t.TempDir(), "run", "l1.sock")
+	sockPath := filepath.Join(shortSocketDir(t), "run", "l1.sock")
 	srv, stopSrv, srvDone := startTestL1Server(t, sockPath, t.TempDir())
 	defer func() { stopSrv(); <-srvDone }()
 	_ = srv
@@ -327,7 +327,7 @@ func TestWP07ServerOversizedFrameRecoverableAndConnectionStays(t *testing.T) {
 }
 
 func TestWP07BridgeOversizedStdinFrameRecoverableAndContinues(t *testing.T) {
-	sockPath := filepath.Join(t.TempDir(), "run", "l1.sock")
+	sockPath := filepath.Join(shortSocketDir(t), "run", "l1.sock")
 	_, stopSrv, srvDone := startTestL1Server(t, sockPath, t.TempDir())
 	defer func() { stopSrv(); <-srvDone }()
 
@@ -365,7 +365,7 @@ func TestWP07BridgeOversizedStdinFrameRecoverableAndContinues(t *testing.T) {
 // ---- budget continuity across idle-close reconnect ----
 
 func TestWP07WorkerBudgetSurvivesIdleReconnectViaInstanceID(t *testing.T) {
-	sockPath := filepath.Join(t.TempDir(), "run", "l1.sock")
+	sockPath := filepath.Join(shortSocketDir(t), "run", "l1.sock")
 	srv := newTestServer(t.TempDir())
 	srv.idleTimeout = 120 * time.Millisecond
 	srv.cfg.Sidecar.MaxWorkerCalls = 3
@@ -443,7 +443,7 @@ type wp07FakeKernel struct {
 
 func startWP07FakeKernel(t *testing.T) *wp07FakeKernel {
 	t.Helper()
-	dir := t.TempDir()
+	dir := shortSocketDir(t)
 	sock := filepath.Join(dir, "l1.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
