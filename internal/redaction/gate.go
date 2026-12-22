@@ -1638,7 +1638,7 @@ var reconSkipKeys = map[string]bool{
 	"type": true, "kind": true, "category": true, "rule": true, "rule_id": true,
 	"id": true, "identifier": true,
 	"verified": true, "ok": true, "valid": true, "confirmed": true,
-	"line": true, "lineno": true, "line_number": true, "start_line": true,
+	"line": true, "lines": true, "lineno": true, "line_number": true, "start_line": true,
 	"end_line": true, "line_start": true, "line_end": true, "column": true,
 	"col": true, "offset": true, "index": true, "idx": true, "position": true,
 	"severity": true, "level": true, "confidence": true, "score": true,

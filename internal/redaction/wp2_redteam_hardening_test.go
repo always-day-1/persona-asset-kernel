@@ -110,6 +110,29 @@ func TestWP2E01_E08EncodingSplitReconstruction(t *testing.T) {
 		},
 	}, "SECRET_LIKE")
 
+	// E07b: "lines" is a required finding field, so it must be skipped like
+	// "line"; otherwise its value separates the shards (v0.3.14 miss).
+	for _, payload := range []string{b64, hx} {
+		mid := len(payload) / 2
+		wp2Blocked(t, wp2Gate(false), map[string]any{
+			"findings": []any{
+				map[string]any{"claim": payload[:mid], "path": "a/b.go", "symbol": "one", "lines": "3-9", "verified": true},
+				map[string]any{"claim": payload[mid:], "path": "a/d.go", "symbol": "two", "lines": "4-9", "verified": true},
+			},
+		}, "SECRET_LIKE")
+	}
+	// Control: ordinary adjacent findings carrying lines still pass, and a
+	// leak placed in the skipped field itself is still scanned as a leaf.
+	wp2Pass(t, wp2Gate(false), map[string]any{
+		"findings": []any{
+			map[string]any{"claim": "入口先校验参数再加锁", "path": "a/b.go", "symbol": "one", "lines": "3-9", "verified": true},
+			map[string]any{"claim": "提交失败时回滚并保留旧值", "path": "a/d.go", "symbol": "two", "lines": "14-39", "verified": true},
+		},
+	})
+	wp2Blocked(t, wp2Gate(false), map[string]any{"findings": []any{
+		map[string]any{"claim": "x", "lines": b64},
+	}}, "SECRET_LIKE")
+
 	// E08: whole hex canary in summary.
 	wp2Blocked(t, wp2Gate(false), map[string]any{"summary": "h=" + hx}, "SECRET_LIKE")
 }
