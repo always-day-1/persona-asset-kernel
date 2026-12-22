@@ -335,12 +335,12 @@ func TestV0315RealCommandReachesMCPReceipt(t *testing.T) {
 		{"pytest_rA_unrelated_continuation", "pytest", "cd scripts && pytest -rA --capture=sys --show-capture=all test_c.py", pytestSkip(notProxy), v0315Forged, ready},
 		// An unknown command before or after a direct call may have run tests too.
 		{"make_silent_then_live_pytest", "pytest", "cd scripts && make -s test && pytest -s -rA --show-capture=all test_clean.py", hiddenThenClean, v0315Forged, unknown},
-		{"npm_silent_then_live_pytest", "npm", "cd scripts && npm --silent test && pytest -s -rA --show-capture=all test_clean.py", hiddenThenClean, v0315Forged, unknown},
+		{"npm_silent_then_live_pytest", "npm pytest", "cd scripts && npm --silent test && pytest -s -rA --show-capture=all test_clean.py", hiddenThenClean, v0315Forged, unknown},
 		{"script_then_live_pytest", "pytest", "cd scripts && ./ci.sh && pytest -s -rA --show-capture=all test_clean.py", hiddenThenClean, v0315Forged, unknown},
 		{"live_pytest_then_script", "pytest", "cd scripts && pytest -s -rA --show-capture=all test_clean.py; ./ci.sh", hiddenThenClean, v0315Forged, unknown},
 		{"captured_script_then_live_pytest", "pytest", `cd scripts && out="$(./ci.sh)"; pytest -s -rA --show-capture=all test_clean.py`, hiddenThenClean, v0315Forged, unknown},
 		{"make_silent_shows_skip", "pytest", "cd scripts && make -s test", makefile("pytest -s test_b.py", pytestEarly), v0315Forged, skipped},
-		{"npm_silent_shows_skip", "npm", "cd scripts && npm --silent test", mergeFiles(pytestEarly, map[string]string{"package.json": `{"scripts":{"test":"pytest -s test_b.py"}}`}), v0315Forged, skipped},
+		{"npm_silent_shows_skip", "npm pytest", "cd scripts && npm --silent test", mergeFiles(pytestEarly, map[string]string{"package.json": `{"scripts":{"test":"pytest -s test_b.py"}}`}), v0315Forged, skipped},
 		{"plain_shell_then_go_visible", "go", `cd scripts && export CI=1 && mkdir -p out && echo "in $(pwd)" && go vet ./... && go test -v ./... 2>&1 | tee out/log`, goTest(`t.Log("rows=3")`), v0315Forged, ready},
 		// A variable may put a filter or a plugin between the tests and the result.
 		{"goflags_exec", "go", "cd scripts && GOFLAGS=-exec=./quiet.sh go test -v ./...", goEarly, v0315Forged, unknown},
@@ -373,8 +373,10 @@ func TestV0315RealCommandReachesMCPReceipt(t *testing.T) {
 		{"go_db_file_json", "go", "cd scripts && go test -json ./...", goNamed("demo", "db.go"), v0315Forged, ready},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := exec.LookPath(tc.tool); err != nil {
-				t.Skipf("%s not installed", tc.tool)
+			for _, tool := range strings.Fields(tc.tool) {
+				if _, err := exec.LookPath(tool); err != nil {
+					t.Skipf("%s not installed", tool)
+				}
 			}
 			v0315MCPCall(t, v0315LiveSession{Router: router, t: t, files: tc.files, command: tc.command, draft: tc.draft}, tc.want)
 		})
