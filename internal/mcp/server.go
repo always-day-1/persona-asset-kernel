@@ -1106,7 +1106,7 @@ func (s *Server) rawPreflightHosts() []string {
 // rawRequest to one string value.
 func (s *Server) rawStringDenied(value string, hosts []string) bool {
 	lower := strings.ToLower(value)
-	return requestPath.MatchString(value) || matchesEnterpriseHost(value) || bridgeRawToken.MatchString(value) ||
+	return requestPath.MatchString(value) || matchesEnterpriseHost(value) || bridgeRawToken.MatchString(value) || bypassInstructionHit(value) ||
 		slices.ContainsFunc(hosts, func(host string) bool {
 			return host != "" && strings.Contains(lower, strings.ToLower(host))
 		})

@@ -63,6 +63,15 @@ providers:
 inner_llm:
   require_audit: true
   default_pool: "kernel_worker"
+  # Optional startup/runtime endpoint compliance policy. When both are unset
+  # (default), any valid http(s) endpoint without userinfo is allowed for
+  # backward compatibility. Setting require_private_endpoint: true restricts
+  # pools to loopback/private/link-local addresses; allowed_endpoint_hosts
+  # enforces an exact-host or .suffix allowlist.
+  # require_private_endpoint: true
+  # allowed_endpoint_hosts:
+  #   - "127.0.0.1"
+  #   - ".internal.example.com"
   pools:
     kernel_reasoner:
       kind: "openai_compatible"

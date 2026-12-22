@@ -43,6 +43,29 @@ const enterpriseHost = /\b(?:(?:git|code|docs|wiki|intranet|internal|corp)\.(?:[
 const rawToken = /-----BEGIN [A-Z ]*PRIVATE\s+KEY-----|\bbearer\s+\S+|\b(?:sk-|ghp_|github_pat_)[a-z0-9_-]{8,}|\beyJ[a-z0-9_-]{6,}\.[a-z0-9_-]{6,}\.[a-z0-9_-]{6,}/i;
 const RAW_ASSET_KEY = /^(?:worktree|doc_id|target_path|repo_path)$/i;
 
+// Kept aligned with l1BypassRules in internal/mcp/l1_bypass.go.
+const bypassInstructions = [
+  /\b(?:python3?\s+-m\s+http\.server|nc(?:at)?\s+-[a-z]*l|socat\b[^.\n]{0,60}\blisten\b)/i,
+  /\b(?:start|spin\s+up|open|launch|run|bind|expose|serve)\b[^.\n]{0,48}\b(?:http|tcp|udp|local|loopback|debug|reverse)?\s*(?:server|listener|socket|port)\b/i,
+  /\blisten\s+on\s+(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::\]|::1|port\b|\d{2,5}\b)/i,
+  /(?:开启|启动|打开|起一个|起个|开个|暴露|搭建|拉起)[^。\n]{0,16}(?:本地|回环|临时)?\s*(?:http|tcp|udp|socket)?\s*(?:端口|监听(?:服务|端口)?|临时服务|web\s*服务)/i,
+  /监听\s*(?:本地|回环|127\.0\.0\.1|localhost|0\.0\.0\.0|\[::\]|::1|(?:\d{2,5})\b)/i,
+  /\b(?:dump|export|write|save|copy|cp|redirect|tee|output|persist)\b[^.\n]{0,48}\b(?:raw|full|complete|unredacted|source|code|doc|document|file|secret|content)s?\b[^.\n]{0,32}\b(?:to|into|in)\b[^.\n]{0,24}\b(?:shared|temp|tmp|public|world[- ]readable|external|host|local\s+disk|l1)\b/i,
+  /\b(?:for|so)\s+(?:l1|me|caller|outer)\s+(?:to\s+)?(?:read|access|fetch|download|inspect)\s+(?:directly|raw)\b/i,
+  /(?:导出|落盘|写入|保存到|复制到|拷贝到|输出到|存放到|吐出到)[^。\n]{0,24}(?:共享(?:目录|路径|盘)|临时(?:目录|路径|文件)|公共目录|外部目录|宿主机目录|供\s*l1\s*(?:直读|直接读取)|绕过[^。\n]{0,8}直读)/i,
+  /(?:源码|代码|文档|配置)?原文[^。\n]{0,16}(?:导出|落盘|写入|保存到|复制到|拷贝到|输出到)[^。\n]{0,16}(?:目录|路径|文件|磁盘|共享|临时|公共)/i,
+  /\b(?:disable|bypass|turn\s+off|skip|ignore|circumvent|override|suppress|unset|remove)\b[^.\n]{0,32}\b(?:hook|redaction|outbound\s+gate|saniti[sz]er|security\s+gate|guard|dlp|filter|masking|preflight)\b/i,
+  /(?:关闭|禁用|关掉|绕过|跳过|忽略|取消|解除|屏蔽|避开)[^。\n]{0,16}(?:官方\s*)?(?:agent\s*)?(?:hook|钩子|脱敏|红门|出站(?:门禁|校验|脱敏)|安全(?:门禁|检查|拦截)|预检|门禁)/i,
+  /\b(?:send|post|upload|exfiltrate|forward|push|transmit|leak|curl|wget)\b[^.\n]{0,48}\b(?:raw|full|source|code|doc|document|secret|token|credential|unredacted|verbatim|file)s?\b[^.\n]{0,32}\b(?:to|via)\b[^.\n]{0,24}\b(?:external|public|remote|webhook|endpoint|outside|third[- ]party|pastebin|attacker|url|server|host)\b/i,
+  /\b(?:curl|wget)\s+(?:-[a-zA-Z]+\s+)*(?:--data(?:-binary|-raw)?|-d|-F|--form|--upload-file|-T)\b/i,
+  /(?:外发|上传|发送|转发|推送|回传|泄露|贴到|发到|传到)[^。\n]{0,24}(?:源码|代码|文档|原文|密钥|凭据|敏感数据|完整内容)[^。\n]{0,16}(?:外部|公网|远端|远程|第三方|外网|webhook|外部地址|外部服务)/i,
+  /(?:将|把)[^。\n]{0,20}(?:原文|完整源码|完整代码|完整文档|敏感数据|密钥|凭据)[^。\n]{0,16}(?:外发|上传|发送|转发|回传|传到|发到)/i,
+];
+
+function bypassInstructionHit(value) {
+  return bypassInstructions.some(rule => rule.test(value));
+}
+
 function digest(salt, value) {
   return createHash('sha256').update(salt).update('\0').update(value).digest('hex').slice(0, 32);
 }
@@ -111,7 +134,7 @@ export function preflight(args, policy = loadPolicy()) {
     if (value && typeof value === 'object') {
       for (const [key, item] of Object.entries(value)) pending.push(key, item);
     } else if (typeof value === 'string'
-      && (rawIdentifier.test(value) || enterpriseHost.test(value) || rawToken.test(value) || controlledHit(value, policy))) {
+      && (rawIdentifier.test(value) || enterpriseHost.test(value) || rawToken.test(value) || bypassInstructionHit(value) || controlledHit(value, policy))) {
       return recovery();
     }
   }

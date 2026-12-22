@@ -229,7 +229,7 @@ func PreflightL1ArgsField(args json.RawMessage, policy *PreflightPolicy) string 
 		}
 	}
 	field := firstViolatingStringField(trimmed, func(s string) bool {
-		return requestPath.MatchString(s) || matchesEnterpriseHost(s) || bridgeRawToken.MatchString(s) || policy.matches(s)
+		return requestPath.MatchString(s) || matchesEnterpriseHost(s) || bridgeRawToken.MatchString(s) || bypassInstructionHit(s) || policy.matches(s)
 	})
 	return field
 }

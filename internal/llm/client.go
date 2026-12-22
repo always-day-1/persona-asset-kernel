@@ -280,6 +280,9 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 			ctxA := withAudit(callCtx, audit)
 			switch kind {
 			case "worktree_agent":
+				if err := config.ValidateEndpoint(pool.Endpoint, r.cfg.RequirePrivateEndpoint, r.cfg.AllowedEndpointHosts); err != nil {
+					return CompletionResponse{}, fmt.Errorf("POLICY_DENIED: pool %q %w", poolName, err)
+				}
 				resp, err = callAgent(ctxA, poolName, pool, req, maxTokens)
 			case "openai_compatible":
 				resp, err = r.callOpenAICompatible(ctxA, poolName, pool, req, maxTokens)
@@ -623,6 +626,9 @@ func (r *Router) callOpenAICompatible(ctx context.Context, poolName string, pool
 	if strings.TrimSpace(pool.Endpoint) == "" {
 		return CompletionResponse{}, fmt.Errorf("pool %q missing endpoint", poolName)
 	}
+	if err := config.ValidateEndpoint(pool.Endpoint, r.cfg.RequirePrivateEndpoint, r.cfg.AllowedEndpointHosts); err != nil {
+		return CompletionResponse{}, fmt.Errorf("POLICY_DENIED: pool %q %w", poolName, err)
+	}
 	bodyObj := map[string]any{
 		"model":          pool.Model,
 		"max_tokens":     maxTokens,
@@ -797,6 +803,9 @@ func parseOpenAISSE(r io.Reader, poolName, model string, audit *CallAudit) (Comp
 func (r *Router) callAnthropicMessages(ctx context.Context, poolName string, pool config.LLMPoolConfig, req CompletionRequest, maxTokens int) (CompletionResponse, error) {
 	if strings.TrimSpace(pool.Endpoint) == "" {
 		return CompletionResponse{}, fmt.Errorf("pool %q missing endpoint", poolName)
+	}
+	if err := config.ValidateEndpoint(pool.Endpoint, r.cfg.RequirePrivateEndpoint, r.cfg.AllowedEndpointHosts); err != nil {
+		return CompletionResponse{}, fmt.Errorf("POLICY_DENIED: pool %q %w", poolName, err)
 	}
 	bodyObj := map[string]any{
 		"model":      pool.Model,
