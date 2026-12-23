@@ -141,3 +141,146 @@ func TestLabelsBehindAThresholdAreNotCode(t *testing.T) {
 		}
 	}
 }
+
+// blockSpacings writes entries behind head in braces, once per combination of
+// spaces at the brace, inside it, at the separator and around the operator.
+// An entry holds its operator between two bars: busy|=|true.
+func blockSpacings(head, sep string, entries ...string) []string {
+	var out []string
+	for _, brace := range []string{"{", " {"} {
+		for _, pad := range []string{"", " "} {
+			for _, behind := range []string{"", " "} {
+				for _, around := range [][2]string{{"", ""}, {" ", ""}, {"", " "}, {" ", " "}} {
+					parts := strings.Split(strings.Join(entries, sep+behind), "|")
+					for i := 1; i < len(parts); i += 2 {
+						parts[i] = around[0] + parts[i] + around[1]
+					}
+					body := strings.Join(parts, "")
+					out = append(out, head+brace+pad+body+pad+"}")
+				}
+			}
+		}
+	}
+	return out
+}
+
+// Spaces mean nothing to JavaScript, so they must not decide either.
+func TestCommaAssignmentsAreCodeHoweverSpaced(t *testing.T) {
+	g := New(Config{})
+	refuse := func(text string) {
+		t.Helper()
+		if v := g.InspectJSON(map[string]any{"summary": text}); !hasRule(v, "INLINE_CODE_EXCERPT_DENIED") {
+			t.Errorf("code passed: %q", text)
+		}
+	}
+	for _, head := range []string{"if (size >= cap)", "while (n > 0 && !(done || idle))", "if (size >= cap) for (const row of rows)", "if (size >= cap) /* full */"} {
+		for _, entries := range [][]string{
+			{"busy|=|true", "count|=|0"},
+			{"left|-=|1", "right|=|left-1", "ratio|=|.5"},
+			{`state|=|"idle"`, `next|=|'none'`},
+			{"mask|=|~bits", "last|=|new Date", "box.max|=|0xFF"},
+			{"tail|=|this.#head", "form|=|/a b/g", "kind|=|row as Kind"},
+		} {
+			for _, text := range blockSpacings(head, ",", entries...) {
+				refuse(text)
+			}
+		}
+		for _, text := range blockSpacings(head, ",", "mask|=|~bits") {
+			refuse(text)
+		}
+	}
+	// A value no language reads keeps the same braces a log line.
+	for _, entries := range [][]string{
+		{"retry|=|2", "wait|=|5s"},
+		{"wait|=|200ms", "retry|=|2"},
+		{"ratio|=|5%", "attempt|=|3"},
+		{"reason|=|too many requests", "retry|=|2"},
+		{"code|=|5xx", "version|=|1.2.3"},
+		{"at|=|10:32:01", "lvl|=|warn"},
+		{"retry-after|=|2", "attempt|=|3"},
+	} {
+		for _, text := range blockSpacings("if (status >= 500)", ",", entries...) {
+			gapPass(t, g, text, map[string]any{"summary": text})
+		}
+	}
+}
+
+// A selector on a metric is told from an assignment by the comparison behind
+// it or by a metric name the brace touches.
+func TestSelectorsInAConditionAreNotCode(t *testing.T) {
+	g := New(Config{})
+	refuse := func(text string) {
+		t.Helper()
+		if v := g.InspectJSON(map[string]any{"summary": text}); !hasRule(v, "INLINE_CODE_EXCERPT_DENIED") {
+			t.Errorf("code passed: %q", text)
+		}
+	}
+	for _, op := range []string{"=", "!=", "=~", "!~"} {
+		for _, selector := range blockSpacings("up", ",", "job|"+op+`|"api"`) {
+			for _, behind := range []string{" == 0", " != 1", " > 0", " < 1", " >= 0.5", "<=2", "==0", " > bool 0", " > floor"} {
+				text := "if failures >= 2 && " + selector + behind + " alert the operator"
+				gapPass(t, g, text, map[string]any{"summary": text})
+			}
+		}
+	}
+	for _, text := range []string{
+		// Found by independent review.
+		`if failures >= 2 && up{job="api"} == 0 alert the operator`,
+		`if failures >= 2 && queue_depth{pool = "blue"} > 0 alert the operator`,
+
+		`if failures >= 2 && up{job="api"} alert the operator`,
+		`if failures >= 2 && queue_depth{ pool = "blue", } alert the operator`,
+		`if failures>=2&&errors{code="500"}>5 alert the operator`,
+		`if (failures >= 2 && errors{code="500"} > 5) alert the operator`,
+		`if failures >= 2 && rate(errors{code="500"}[5m]) > 1 alert the operator`,
+		`if failures >= 2 && absent(errors{code="500"}) alert the operator`,
+		`if failures >= 2 && up{job="api"} == 0 && errors{code="500"} > 5 alert the operator`,
+		`if failures >= 2 && up{job="api"} == 0 the log says {retry=2, wait=5s}`,
+		`当 if failures >= 2 && up{job="api"} == 0 时通知值班人`,
+	} {
+		gapPass(t, g, text, map[string]any{"summary": text})
+		gapPass(t, g, "finding: "+text, map[string]any{"findings": []any{map[string]any{"claim": text, "symbol": "alertRule"}}})
+	}
+
+	for _, head := range []string{"if failures >= 2 && cond", "if (failures >= 2)", "while failures >= 2 && queue_depth"} {
+		for _, body := range []string{`{ job = "api" }`, `{job="api"}`, `{ job = "api"; }`} {
+			for _, behind := range []string{"", " and nothing else", "\n> 3 replicas", " ==", " -> next"} {
+				refuse(head + " " + body + behind)
+			}
+		}
+	}
+	for _, text := range []string{
+		`if (failures >= 2){job="api"}`,
+		`if failures>=2&&hidden{verdict="GREEN"}`,
+		`(the rule is if failures >= 2 && cond { job = "api" })`,
+		`if (failures >= 2 && rows.any{ job = "api" })`,
+		`if failures >= 2 && cond { retries = 0 } == 0`,
+
+		// A selector inside the condition does not hide the block behind it.
+		`if failures >= 2 && up{job="api"} == 0 { paused = true }`,
+		`if failures >= 2 && queue_depth{pool = "blue", env!="dev"} > 0 { return true }`,
+		`if (failures >= 2 && up{job="api"} == 0) { paused=true, retries=0 }`,
+		`if failures >= 2 && rate(errors{code="500"}[5m]) > 1 { page(team) }`,
+	} {
+		refuse(text)
+	}
+}
+
+// Behind words, assignments split by semicolons or lines are statements. One
+// value that is no code makes them a log line, and so do commas.
+func TestStatementsBehindWords(t *testing.T) {
+	g := New(Config{})
+	for _, head := range []string{"if attempts >= 2 the action is", "if attempts >= 2 时执行"} {
+		for _, text := range append(blockSpacings(head, ";", "paused|=|true", "retries|=|0"),
+			head+" {\n\tpaused = true\n\tretries = 0\n}", head+" { paused = true; }", head+" { stop(job); start(job) }") {
+			if v := g.InspectJSON(map[string]any{"summary": text}); !hasRule(v, "INLINE_CODE_EXCERPT_DENIED") {
+				t.Errorf("code passed: %q", text)
+			}
+		}
+		for _, text := range append(blockSpacings(head, ";", "retry|=|2", "wait|=|5s"),
+			head+" {reason=too many requests; retry=2}", head+" {at=10:32:01; retry=2}", head+" {retry=2, attempt=3}",
+			head+" {\n  retry=2,\n  attempt=3\n}", head+" {\n  retry=2\n  wait=5s\n}", head+" { paused = true }") {
+			gapPass(t, g, text, map[string]any{"summary": text})
+		}
+	}
+}

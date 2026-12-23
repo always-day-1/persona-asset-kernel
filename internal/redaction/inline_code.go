@@ -38,17 +38,29 @@ var (
 	labelListRX = regexp.MustCompile(`^\s*` + labelEntry + `(?:,\s*` + labelEntry + `)+,?\s*$|^[ \t]*` + compactEntry + `(?:[ \t]+` + compactEntry + `)+[ \t]*$`)
 	// anyLabelsRX takes one entry too, and the separators of statements.
 	anyLabelsRX = regexp.MustCompile(`^\s*` + labelEntry + `(?:[,;\n]\s*` + labelEntry + `)*[,;]?\s*$`)
-	// foreignLabelRX matches one entry no language reads as an assignment: a
-	// matcher operator, or a number with a unit.
-	foreignLabelRX = regexp.MustCompile(`^\s*[\w.]+\s*(?:=~|=\s*[-+]?\d[\d.]*` + labelUnit + `\s*$)`)
-	// unitRX finds such a number inside a list.
-	unitRX = regexp.MustCompile(`=\s*[-+]?\d[\d.]*` + labelUnit + `\s*(?:,|$)`)
-	// quotedLabelRX matches a single region="west", emptied.
-	quotedLabelRX = regexp.MustCompile(`^[\w.]+=""$`)
+	// assignmentsRX matches entries that all read as assignments, however they
+	// are spaced: busy=true, left-=1. A unit, a version, a time or two words
+	// in a row are values of a log line only.
+	assignmentsRX = regexp.MustCompile(`^\s*` + assignEntry + `(?:(?:\s*[,;]\s*|\s+)` + assignEntry + `)*\s*[,;]?\s*$`)
+	// foreignLabelRX matches what no language reads as an assignment: a
+	// matcher in front of a string, or one number with a unit.
+	foreignLabelRX = regexp.MustCompile(`^\s*[\w.]+\s*(?:=~\s*""|=\s*[-+]?\d[\d.]*` + labelUnit + `\s*$)`)
+	// quotedLabelRX matches a single region = "west", emptied.
+	quotedLabelRX = regexp.MustCompile(`^\s*[\w.]+\s*=\s*""\s*,?\s*$`)
 	// metricTailRX matches a metric name in front of its selector. Names of
-	// metrics are in snake case, which a field such as run.Hidden is not.
-	metricTailRX = regexp.MustCompile(`(?:^|[\s(])[A-Za-z]\w*[_:][\w:]*$`)
-	quantityRX   = regexp.MustCompile(`^\d[\d.]*` + labelUnit + `$`)
+	// metrics are in snake case, which a field such as run.Hidden is not. The
+	// one short name every Prometheus server has is up.
+	metricTailRX = regexp.MustCompile(`(?:^|[\s(])(?:[A-Za-z]\w*[_:][\w:]*|up)$`)
+	nameTailRX   = regexp.MustCompile(`(?:^|[^\w.$:!])[A-Za-z_:][\w:]*[ \t]*$`)
+	// selectorRX matches a whole selector on its name: up{job="api"}[5m].
+	selectorRX = regexp.MustCompile(`([A-Za-z_:][\w:]*)[ \t]*\{\s*` + matcherEntry + `(?:,\s*` + matcherEntry + `)*,?\s*\}(?:\[[\w:]+\])?`)
+	// comparedRX matches a comparison behind a selector: {job="api"} == 0, or
+	// {code="500"}[5m]) > 1. No language compares a block. A name on the right
+	// needs a space, and a line starting with > is a quotation.
+	comparedRX = regexp.MustCompile(`^(?:\[[\w:]+\])?[ \t)]*(?:[=!]=|[<>]=?)(?:[ \t]*[-+]?\.?\d|[ \t]+[A-Za-z_])`)
+	// callEndRX matches the end of a call around a selector.
+	callEndRX  = regexp.MustCompile(`^(?:\[[\w:]+\])?[ \t]*\)`)
+	quantityRX = regexp.MustCompile(`^\d[\d.]*` + labelUnit + `$`)
 	// quoteTailRX matches marks that quote the condition itself rather than a
 	// value in it: `if a > b` `{ c = 1 }`, **if a > b** { c = 1 }.
 	quoteTailRX = regexp.MustCompile("([\\w)\\]])(?:[`\"'*]\\s*)+$")
@@ -59,6 +71,14 @@ const (
 	labelEntry   = `[A-Za-z_][\w.\-]*\s*(?:=~|!~|!=|=)\s*(?:""|\[\]|[^\s"=;,(){}\[\]+*|&<>!?]+(?:[ \t]+[\w.:/%\-]+)*)\s*`
 	labelUnit    = `(?:%|[mun]?s|min|[hd]|[KMGkmg]i?[Bb]?|[qr]ps)`
 	compactEntry = `[A-Za-z_][\w.\-]*(?:=~|!~|!=|=)(?:""|\[\]|[^\s"=;,(){}\[\]+*|&<>!?]+)`
+
+	matcherEntry = `[\w.]+\s*(?:=~|!~|!=|=)\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*`
+
+	assignNumber  = `(?:0[xXbBoO][\da-fA-F_]+n?|(?:\d[\d_]*\.?\d*|\.\d+)(?:[eE]-?\d+)?[nfFuUlL]*)`
+	assignName    = `[\pL_$][\pL\w$]*(?:\s*(?:\.|::|->)\s*#?[\pL_$][\pL\w$]*)*`
+	assignOperand = `(?:""|\[\]|/(?:[^/\\\n]|\\.)+/[dgimsuvy]*|(?:[-~]\s*)*(?:` + assignNumber + `|` + assignName + `)(?:--)?)`
+	assignValue   = `(?:(?:new|await|typeof|void|delete|yield)\s+)*` + assignOperand + `(?:(?:\s*[-/%^]\s*|\s+(?:as|in|instanceof|satisfies)\s+)` + assignOperand + `)*(?:[ \t]+//[^\n]*)?`
+	assignEntry   = `[A-Za-z_][\w.]*\s*-?=\s*` + assignValue
 )
 
 // controlBlockCount counts branches and loops written as code, such as
@@ -75,17 +95,44 @@ func controlBlockCount(s string) int {
 	n := 0
 	for _, loc := range blockStatementRX.FindAllStringIndex(s, -1) {
 		head := s[max(0, loc[0]-controlBlockMaxHead):loc[0]]
-		head = head[strings.LastIndexAny(head, "\n{}")+1:]
-		if controlHeadRX.MatchString(head) && isControlBlock(head, blockBody(s[loc[0]+1:])) {
+		head = lastClause(joinSelectors(head))
+		if controlHeadRX.MatchString(head) && isControlBlock(head, s[loc[0]+1:]) {
 			n++
 		}
 	}
 	return n
 }
 
+// lastClause returns the part of head no brace or line break separates from its
+// end.
+func lastClause(head string) string {
+	return head[strings.LastIndexAny(head, "\n{}")+1:]
+}
+
+// joinSelectors drops the labels of selectors inside a condition, or their
+// braces would hide it from the block: if n > 2 && up{job="api"} == 0 { c = 1 }.
+func joinSelectors(head string) string {
+	if !strings.Contains(head, "}") {
+		return head
+	}
+	joined, last, inside := "", 0, false
+	for _, loc := range selectorRX.FindAllStringSubmatchIndex(head, -1) {
+		between := head[last:loc[3]]
+		joined += between
+		inside = inside && !strings.ContainsAny(between, "\n{}") || controlHeadRX.MatchString(lastClause(joined))
+		if inside {
+			joined += " "
+		} else {
+			joined += head[loc[3]:loc[1]]
+		}
+		last = loc[1]
+	}
+	return joined + head[last:]
+}
+
 // blockBody returns the text up to the closing brace, or all of it when the
-// block is cut short, with every string emptied.
-func blockBody(s string) string {
+// block is cut short, and the text behind the brace, with every string emptied.
+func blockBody(s string) (body, rest string) {
 	s = quotedRX.ReplaceAllString(s[:min(len(s), controlBlockMaxBody)], `""`)
 	depth := 0
 	for i := range len(s) {
@@ -94,43 +141,67 @@ func blockBody(s string) string {
 			depth++
 		case '}':
 			if depth--; depth < 0 {
-				return s[:i]
+				return s[:i], s[i+1:]
 			}
 		}
 	}
-	return s
+	return s, ""
 }
 
-// isControlBlock decides whether head and body are a branch or loop.
-func isControlBlock(head, body string) bool {
-	found, closed := false, false
-	for _, loc := range controlWordRX.FindAllStringIndex(head, -1) {
-		if controlHeadRX.MatchString(head[loc[0]:]) {
-			ok, c := readCondition(head[loc[1]:])
-			if !ok {
-				ok, c = readCondition(quoteTailRX.ReplaceAllString(head[loc[1]:], "$1"))
-			}
-			if ok {
-				found, closed = true, closed || c
-			}
+// isSelector reports whether body, a single label, selects series of the
+// metric head ends with. The label alone could be an assignment, so either the
+// name or the text behind the brace has to tell. In call, head ends inside
+// parentheses, as in absent(up{job="api"}).
+func isSelector(head, body, rest string, call bool) bool {
+	switch {
+	case !quotedLabelRX.MatchString(body) || !nameTailRX.MatchString(head):
+		return false
+	case metricTailRX.MatchString(head) || comparedRX.MatchString(rest):
+		return true
+	}
+	return call && !strings.HasSuffix(head, " ") && callEndRX.MatchString(rest)
+}
+
+// isControlBlock decides whether head and the text behind its brace are a
+// branch or loop.
+func isControlBlock(head, block string) bool {
+	body, rest := blockBody(block)
+	list := labelListRX.MatchString(body)
+	found, closed, call := false, false, false
+	words := controlWordRX.FindAllStringIndex(head, -1)
+	// The nearest word mostly decides. Only a list asks for parentheses too.
+	for i := len(words) - 1; i >= 0 && (!found || list && !closed); i-- {
+		if !controlHeadRX.MatchString(head[words[i][0]:]) {
+			continue
+		}
+		cond := head[words[i][1]:]
+		ok, c := readCondition(cond)
+		if bare := quoteTailRX.ReplaceAllString(cond, "$1"); !ok && bare != cond {
+			ok, c = readCondition(bare)
+		}
+		if ok {
+			found, closed = true, closed || c
+			call = call || strings.Count(cond, "(") > strings.Count(cond, ")")
 		}
 	}
-	list := labelListRX.MatchString(body)
 	if !list && !anyLabelsRX.MatchString(body) {
 		// Several statements are code whatever stands in front of them.
 		return found || strings.Contains(body, ";") || strings.HasPrefix(strings.TrimLeft(body, " \t\r"), "\n")
 	}
+	assigns := assignmentsRX.MatchString(body)
 	switch {
-	case !found || foreignLabelRX.MatchString(body):
+	case foreignLabelRX.MatchString(body):
+		return false
+	case !list && (strings.Contains(body, ";") || strings.Count(body, "=") > 1):
+		// So are several assignments, unless a value among them is no code.
+		return found || assigns
+	case !found:
 		return false
 	case list:
 		// JavaScript joins assignments with commas: if (a > b) { c = 1, d = 2 }.
-		return closed && !unitRX.MatchString(body) && (strings.HasSuffix(head, ")") || strings.Contains(body, " = "))
-	case !closed && quotedLabelRX.MatchString(body):
-		// metric{region="west"}: a selector touches the name it belongs to.
-		return !metricTailRX.MatchString(head)
+		return closed && assigns
 	}
-	return true
+	return !isSelector(head, body, rest, call)
 }
 
 // readCondition reads the text between a control word and a brace. It reports
@@ -144,13 +215,16 @@ func readCondition(s string) (ok, closed bool) {
 		number  bool
 	}
 	var toks []token
-	depth, first := 0, 0
+	depth, start, first := 0, 0, 0
 	for _, loc := range codeTokenRX.FindAllStringIndex(s, -1) {
 		t := token{text: s[loc[0]:loc[1]]}
 		c := t.text[0]
 		switch {
 		case strings.HasPrefix(t.text, "/*"):
 			continue
+		case depth == 0 && first > 0 && first == len(toks) && (t.text == "for" || t.text == "while" || t.text == "if"):
+			// if (a > b) for (x of y): the parentheses to enclose start anew.
+			t.operand, start, first = true, len(toks)+1, 0
 		case infixWords[t.text] || prefixWords[t.text] || openerWords[t.text] || t.text == "if" && depth > 0:
 			t.word = true
 		case c >= '0' && c <= '9':
@@ -215,7 +289,7 @@ func readCondition(s string) (ok, closed bool) {
 	default:
 		return false, false // a block does not follow an operator
 	}
-	closed = toks[0].text == "(" && first == len(toks)
+	closed = at(start).text == "(" && first == len(toks)
 	return true, closed
 }
 
