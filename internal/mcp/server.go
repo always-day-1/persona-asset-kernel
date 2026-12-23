@@ -809,7 +809,7 @@ func (s *Server) handleToolCall(ctx context.Context, caller tier.Tier, id json.R
 		if field == "" {
 			field = "arguments"
 		}
-		return s.rawIdentifierProblem(field, ctx).response(ctx, id, def.name)
+		return s.inboundTextProblem(call.Arguments, field, ctx).response(ctx, id, def.name)
 	}
 	if caller == tier.L1 {
 		if problem := s.checkArguments(def, call.Arguments); problem != nil {
@@ -879,7 +879,7 @@ func (s *Server) handleToolCall(ctx context.Context, caller tier.Tier, id json.R
 			if field == "" {
 				field = "arguments"
 			}
-			return s.rawIdentifierProblem(field, ctx).response(ctx, id, def.name)
+			return s.inboundTextProblem(call.Arguments, field, ctx).response(ctx, id, def.name)
 		}
 		var problem *argumentProblem
 		if errors.As(err, &problem) {
@@ -1079,15 +1079,12 @@ func (s *Server) rawRequest(args json.RawMessage) bool {
 // preflight denials. It never echoes the refused value.
 const rawIdentifierHint = "Remove host paths, links, host names and credentials from text. Retry with a registered asset_ref from list_assets and relative file names."
 
-// rawIdentifierProblem builds the shared recoverable envelope for an inbound
-// raw path/URL/host/token preflight hit, attributing it to the exact field.
-func (s *Server) rawIdentifierProblem(field string, ctx context.Context) *argumentProblem {
-	if strings.TrimSpace(field) == "" {
-		field = "arguments"
-	}
-	return recoveryProblem(errRawIdentifier.Error(), field, "RAW_IDENTIFIER_DENIED").
-		withAction(actionRewriteField).
-		withHint(rawIdentifierHint).
+// inboundTextProblem builds the shared recoverable envelope for an inbound
+// preflight hit (raw path/URL/host/token, or a boundary-bypass instruction),
+// attributing it to the exact field.
+func (s *Server) inboundTextProblem(args json.RawMessage, field string, ctx context.Context) *argumentProblem {
+	hosts := s.rawPreflightHosts()
+	return inboundDenial(args, field, func(value string) bool { return s.rawIdentifierHit(value, hosts) }).
 		withBudget(s.currentBudget(ctx))
 }
 
@@ -1102,11 +1099,20 @@ func (s *Server) rawPreflightHosts() []string {
 	return hosts
 }
 
-// rawStringDenied applies the same inbound raw-identifier predicates as
-// rawRequest to one string value.
+// rawTextDenied reports a raw path, URL, enterprise host or token in value.
+func rawTextDenied(value string) bool {
+	return requestPath.MatchString(value) || matchesEnterpriseHost(value) || bridgeRawToken.MatchString(value)
+}
+
+// rawStringDenied applies the same inbound predicates as rawRequest to one
+// string value: raw identifiers and boundary-bypass instructions.
 func (s *Server) rawStringDenied(value string, hosts []string) bool {
+	return s.rawIdentifierHit(value, hosts) || bypassInstructionHit(value)
+}
+
+func (s *Server) rawIdentifierHit(value string, hosts []string) bool {
 	lower := strings.ToLower(value)
-	return requestPath.MatchString(value) || matchesEnterpriseHost(value) || bridgeRawToken.MatchString(value) ||
+	return rawTextDenied(value) ||
 		slices.ContainsFunc(hosts, func(host string) bool {
 			return host != "" && strings.Contains(lower, strings.ToLower(host))
 		})

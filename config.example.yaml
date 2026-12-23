@@ -63,6 +63,28 @@ providers:
 inner_llm:
   require_audit: true
   default_pool: "kernel_worker"
+  # Optional endpoint policy, checked at startup and before every model call.
+  # Always (AND): the endpoint is http(s) with a host and no user:password@.
+  # Then exactly one host rule applies, in this order of precedence:
+  #   1. allowed_endpoint_hosts is not empty: the host must match ANY entry (OR).
+  #      The list decides alone and require_private_endpoint is not consulted:
+  #      a listed public host is accepted, an unlisted private one is refused.
+  #   2. the list is empty and require_private_endpoint is true: only localhost
+  #      and loopback/private/link-local IP literals. Names are not resolved, so
+  #      an internal host name has to be listed in allowed_endpoint_hosts.
+  #   3. neither is set (default): any host, for backward compatibility.
+  # To allow private addresses plus one gateway, list every one of them.
+  #
+  # Entries: exact host, .suffix (subdomains only, not the bare domain), IPv4 or
+  # IPv6 literal with or without brackets. ":port" limits an entry to that port;
+  # without it every port matches. An IPv6 literal needs brackets to carry a
+  # port. All spellings of one IPv6 address are equal.
+  # require_private_endpoint: true
+  # allowed_endpoint_hosts:
+  #   - "127.0.0.1"
+  #   - "::1"
+  #   - "[2001:db8::10]:8080"
+  #   - ".internal.example.com"
   pools:
     kernel_reasoner:
       kind: "openai_compatible"

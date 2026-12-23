@@ -209,10 +209,11 @@ var categoryGuidance = map[string]string{
 		"such as 'an internal search tool'; never spell, abbreviate or partially mask it. The surrounding conclusion stays.",
 	"network_identifier": "IPv4 addresses or internal, controlled or document hostnames matched. Refer to the service by its logical role " +
 		"(for example 'the model gateway' or 'the document provider').",
-	"pii_or_identity": "Email addresses matched. Refer to teams or roles generically.",
-	"credential":      "Credential or token material matched. Delete it entirely and state only that a credential is required.",
-	"raw_identifier":  "Long raw identifiers, host paths or document IDs matched. Describe them generically or use the registered asset_ref handle.",
-	"format":          "The payload is not valid JSON. Return exactly one valid JSON object.",
+	"pii_or_identity": "Personal data (email addresses, phone, identity card or bank card numbers) matched. Remove the value and refer to people, teams or roles generically.",
+	"credential": "Credential or token material matched. Delete it entirely and state only that a credential is required. " +
+		"For CREDENTIAL_KEY_CONTEXT_DENIED the field name marks the credential: set that value to exactly [redacted].",
+	"raw_identifier": "Long raw identifiers, host paths or document IDs matched. Describe them generically or use the registered asset_ref handle.",
+	"format":         "The payload is not valid JSON. Return exactly one valid JSON object.",
 }
 
 // BriefByCategory groups rewrite feedback by rule category in a stable order
@@ -493,18 +494,28 @@ var (
 		`(?m)(?:\b(?:const|let|var)\s+[A-Za-z_$]\w*\s*=|\b(?:export\s+(?:default\s+)?(?:async\s+)?)?function\s+[A-Za-z_$]\w*\s*\(|\bimport\s+\{[^}]+\}\s+from\b|\bpackage\s+[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)+(?:\s*;|\b)|^\s*package\s+[A-Za-z_]\w*\s*;|^\s*package\s+[a-z_][a-z0-9_]*[ \t]*(?://[^\n]*)?\r?\n(?:[ \t]*\r?\n)*[ \t]*(?:(?:import|func|type|const|var|class|interface|package)\b|//|/\*)|\bfunc\s+(?:\([^)]*\)\s*)?[A-Za-z_]\w*\s*\(|\bdef\s+[A-Za-z_]\w*\s*\([^)]*\)\s*:|\b[A-Za-z_]\w*\s*:=\s*[^=\s]|\breturn\s+[A-Za-z_]\w*\.[A-Za-z_]\w*\(|\s=>\s*\{)`,
 	)
 
-	// Credential patterns (zero-tolerance).
+	// Credential patterns (zero-tolerance). literals are lowercase substrings
+	// of which at least one occurs in every match; they keep the expensive
+	// expressions off text that cannot match. Families with a distinctive
+	// prefix have no right word boundary: a character glued behind the token
+	// must not hide it.
 	credentialPatterns = []struct {
-		id string
-		rx *regexp.Regexp
+		id       string
+		rx       *regexp.Regexp
+		literals []string
 	}{
-		{"CRED_PRIVATE_KEY", regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*` + `PRIVATE` + `\s+KEY-----`)},
-		{"CRED_GITHUB_PAT", regexp.MustCompile(`\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b`)},
-		{"CRED_AWS_KEY", regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)},
-		{"CRED_SK_KEY", regexp.MustCompile(`\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b`)},
-		{"CRED_BEARER", regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._+/=-]{20,}`)},
-		{"CRED_TENANT_TOKEN", regexp.MustCompile(`\b(?:t|u)-[a-z0-9]{20,}\b`)},
-		{"CRED_SECRET_ASSIGN", regexp.MustCompile(`(?i)\b(?:api_key|api_secret|access_token|app_secret|client_secret|private_key|password)\s*[:=]\s*['"][^'"\s]{12,}['"]`)},
+		{"CRED_PRIVATE_KEY", regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*` + `PRIVATE` + `\s+KEY-----`), []string{"-----"}},
+		{"CRED_GITHUB_PAT", regexp.MustCompile(`\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})`), []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"}},
+		{"CRED_AWS_KEY", regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}`), []string{"akia", "asia"}},
+		{"CRED_SK_KEY", regexp.MustCompile(`\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b`), []string{"sk-"}},
+		{"CRED_BEARER", regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._+/=-]{20,}`), []string{"bearer"}},
+		{"CRED_TENANT_TOKEN", regexp.MustCompile(`\b(?:t|u)-[a-z0-9]{20,}\b`), []string{"t-", "u-"}},
+		{"CRED_SECRET_ASSIGN", regexp.MustCompile(`(?i)\b(?:api_key|api_secret|access_token|app_secret|client_secret|private_key|password)\s*[:=]\s*['"][^'"\s]{12,}['"]`), []string{"api_", "_token", "_secret", "_key", "password"}},
+		{"CRED_SLACK_TOKEN", regexp.MustCompile(`\bxox[abeoprs]-[A-Za-z0-9-]{10,}|\bxapp-\d-[A-Za-z0-9-]{10,}`), []string{"xox", "xapp-"}},
+		{"CRED_GOOGLE_API_KEY", regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}|\bya29\.[0-9A-Za-z_-]{20,}|\bGOCSPX-[0-9A-Za-z_-]{20,}`), []string{"aiza", "ya29.", "gocspx-"}},
+		{"CRED_JWT", regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`), []string{"eyj"}},
+		{"CRED_VENDOR_TOKEN", regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{20,}|\b(?:sk|rk)_live_[A-Za-z0-9]{16,}|\b(?:sk|rk)_test_[A-Za-z0-9]{16,}|\bnpm_[A-Za-z0-9]{36}|\bhf_[A-Za-z0-9]{30,}|\bpypi-[A-Za-z0-9_-]{40,}|\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|\bLTAI[A-Za-z0-9]{16,}|\bAKLT[A-Za-z0-9_-]{16,}`),
+			[]string{"glpat-", "_live_", "_test_", "npm_", "hf_", "pypi-", "sg.", "ltai", "aklt"}},
 	}
 
 	urlSchemeRX = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://`)
@@ -885,12 +896,16 @@ func cloneRelPathIndex(x relPathIndex) relPathIndex {
 	out := relPathIndex{
 		byPrefix: make(map[string][]string, len(x.byPrefix)),
 		exact:    make(map[string]bool, len(x.exact)),
+		dirs:     make(map[string]bool, len(x.dirs)),
 	}
 	for k, v := range x.byPrefix {
 		out.byPrefix[k] = slices.Clone(v)
 	}
 	for k, v := range x.exact {
 		out.exact[k] = v
+	}
+	for k, v := range x.dirs {
+		out.dirs[k] = v
 	}
 	return out
 }
@@ -1299,15 +1314,10 @@ type textIndexer struct {
 
 	tokenizeNs int64
 	arena      substringArena
-	codeHasher codeDualChunkHasher
 	textHasher textChunkHasher
+	plan       windowPlan
 	joinBuf    []byte
-}
-
-func (x *textIndexer) hashCode(chunks []string, width, minJoined int, set, anchor *hashSet) {
-	start := time.Now()
-	x.codeHasher.scan(chunks, width, minJoined, set, anchor)
-	x.tokenizeNs += time.Since(start).Nanoseconds()
+	runLines   []runLine
 }
 
 func (x *textIndexer) hashText(chunks []string, width, minJoined int, set *hashSet, lower bool) {
@@ -1364,87 +1374,210 @@ func (x *textIndexer) indexSource(label string, content string) {
 	isMarkdown := strings.HasSuffix(strings.ToLower(strings.TrimSpace(label)), ".md")
 	lines := buildIndexedLines(content)
 	x.indexSourceProseFingerprints(lines)
+	start := time.Now()
+	defer x.timed(start)
+	p := &x.plan
+	p.begin(lines)
+	// The passes below register stretches of non-blank lines; k is the ordinal
+	// of the current line among those, and joining lines is the same as taking
+	// consecutive ordinals.
+	k, added3 := 0, 0
 	for i := range lines {
 		ln := &lines[i]
-		if ln.raw == "" || ln.ignorable {
-			continue
-		}
-		if len(ln.norm) >= 42 && ln.codePunct {
-			x.sourceSubstrings.addWithArena(ln.norm, &x.arena)
-			chunks := [1]string{ln.norm}
-			x.hashCode(chunks[:], x.codeWindow, 30, x.codeNgrams, x.anchorNgrams)
-		} else if isMarkdown && len(ln.norm) >= 42 {
-			chunks := [1]string{ln.norm}
-			x.hashText(chunks[:], x.docWindow, 20, x.docNgrams, true)
-		}
-	}
-	for i := 0; i+1 < len(lines); i++ {
-		l1, l2 := &lines[i], &lines[i+1]
-		if l1.raw == "" || l2.raw == "" || (l1.ignorable && l2.ignorable) {
-			continue
+		blank := ln.raw == ""
+		if !blank && !ln.ignorable && len(ln.norm) >= 42 {
+			if ln.codePunct {
+				x.sourceSubstrings.addWithArena(ln.norm, &x.arena)
+				p.coverLines(p.line, k, k+1)
+			} else if isMarkdown {
+				p.coverLines(p.text, k, k+1)
+			}
 		}
 		// A space-separated join cannot create punctuation across the two
-		// lines, so the OR of raw line flags equals hasCodePunct(chunk).
-		if !(l1.codePunct || l2.codePunct) {
-			continue
-		}
-		chunks := [2]string{l1.norm, l2.norm}
-		x.hashCode(chunks[:], x.codeWindow, 32, x.codeNgrams, x.anchorNgrams)
-	}
-	// Also index 3-line windows for multi-line fingerprint coverage.
-	// Windows with code punctuation stay on the tight 8-token code window;
-	// pure prose windows (especially in .md docs) use the 18-token doc window.
-	added3 := 0
-	for i := 0; i+2 < len(lines); i++ {
-		var selected [3]*indexedLine
-		n := 0
-		allIgnorable := true
-		hasPunct := false
-		normLen := 0
-		for j := range lines[i : i+3] {
-			ln := &lines[i+j]
-			if ln.raw == "" {
-				continue
+		// lines, so the OR of raw line flags equals hasCodePunct(join).
+		if i+1 < len(lines) && !blank && lines[i+1].raw != "" {
+			if next := &lines[i+1]; (ln.codePunct || next.codePunct) && !(ln.ignorable && next.ignorable) {
+				p.coverLines(p.code, k, k+2)
 			}
-			selected[n] = ln
-			n++
-			allIgnorable = allIgnorable && ln.ignorable
-			hasPunct = hasPunct || ln.codePunct
-			normLen += len(ln.norm)
 		}
-		if n == 0 || allIgnorable {
-			continue
-		}
-		// Join inserts exactly one ASCII space between non-empty lines.
-		normLen += n - 1
-		if normLen >= 50 {
+		// Also index 3-line windows for multi-line fingerprint coverage.
+		// Windows with code punctuation stay on the tight 8-token code window;
+		// pure prose windows (especially in .md docs) use the 18-token doc
+		// window.
+		if i+2 < len(lines) {
 			var chunks [3]string
-			for j := 0; j < n; j++ {
-				chunks[j] = selected[j].norm
+			n, normLen := 0, 0
+			allIgnorable, hasPunct := true, false
+			for j := i; j < i+3; j++ {
+				l := &lines[j]
+				if l.raw == "" {
+					continue
+				}
+				chunks[n] = l.norm
+				n++
+				allIgnorable = allIgnorable && l.ignorable
+				hasPunct = hasPunct || l.codePunct
+				normLen += len(l.norm)
 			}
-			switch {
-			case !isMarkdown && hasPunct:
-				joined := x.joinNormalized(chunks[:n])
-				x.sourceSubstrings.addWithArena(joined, &x.arena)
-				x.hashCode(chunks[:n], x.codeWindow, 32, x.codeNgrams, x.anchorNgrams)
-			case isMarkdown && hasPunct:
-				x.hashCode(chunks[:n], x.codeWindow, 32, x.codeNgrams, x.anchorNgrams)
-			default:
-				x.hashText(chunks[:n], x.docWindow, 20, x.docNgrams, true)
-			}
-			added3++
-			if added3 >= 80 {
-				break
+			// Join inserts exactly one ASCII space between non-empty lines.
+			if n > 0 && !allIgnorable && normLen+n-1 >= 50 {
+				// The first maxVerbatimLineWindows windows of a file are also
+				// kept verbatim. Later ones need no copy: the line and pair
+				// passes and indexShortLineRuns cover every later code window,
+				// so only prose windows still have to be registered here.
+				added3++
+				switch {
+				case !hasPunct:
+					p.coverLines(p.text, k, k+n)
+				case added3 <= maxVerbatimLineWindows:
+					if !isMarkdown {
+						x.sourceSubstrings.addWithArena(x.joinNormalized(chunks[:n]), &x.arena)
+					}
+					p.coverLines(p.code, k, k+n)
+				}
 			}
 		}
+		if !blank {
+			k++
+		}
+	}
+	x.indexShortLineRuns(lines, x.sourceSubstrings, true)
+	p.hash(x.codeWindow, x.docWindow, x.codeNgrams, x.anchorNgrams, x.docNgrams)
+}
+
+const (
+	// maxVerbatimLineWindows bounds the verbatim copies of 3-line windows kept
+	// per file; it limits memory, not coverage.
+	maxVerbatimLineWindows = 80
+	// shortRunMinVerbatim is the shortest joined text of three short lines
+	// kept verbatim.
+	shortRunMinVerbatim = 42
+)
+
+// indexShortLineRuns fingerprints blocks of short lines, such as thresholds in
+// a config file or a const group. Two adjacent lines there hold fewer than one
+// window of tokens, so each start line is extended over the following
+// non-blank lines until every window beginning in it is complete. Three-line
+// excerpts too short for any window are kept verbatim instead.
+func (x *textIndexer) indexShortLineRuns(lines []indexedLine, substrings *substringIndex, codeOnly bool) {
+	p := &x.plan
+	width := x.codeWindow
+	x.runLines = x.runLines[:0]
+	for i := range lines {
+		if ln := &lines[i]; ln.raw != "" {
+			x.runLines = append(x.runLines, runLine{line: ln, index: i, tokens: p.tokens(len(x.runLines))})
+		}
+	}
+	runs := x.runLines
+	win := runWindow{runs: runs, need: width - 1}
+	// Neighbouring start lines overlap almost entirely, so they are merged
+	// into one region [first, last).
+	first, last := -1, 0
+	flush := func() {
+		if first < 0 {
+			return
+		}
+		// Code windows inside the first or last line belong to the line pass.
+		from := max(p.lineTok[first], p.lineTok[first+1]-int32(width-1))
+		to := min(p.lineTok[last], p.lineTok[last-1]+int32(width-1))
+		p.code.cover(from, to)
+		first = -1
+	}
+	for i := 0; i+1 < len(runs); i++ {
+		end, punct, ignorable := win.at(i)
+		if codeOnly && (!punct || ignorable) {
+			flush()
+			continue
+		}
+		if end == i+2 && runs[i+1].index == runs[i].index+1 {
+			// One adjacent line completes the windows: the pair pass has
+			// registered them already.
+			flush()
+		} else {
+			if first < 0 {
+				first = i
+			}
+			last = end
+		}
+		if i+2 < len(runs) && runs[i].tokens > 0 && runs[i].tokens+runs[i+1].tokens+runs[i+2].tokens < width {
+			a, b, c := runs[i].line, runs[i+1].line, runs[i+2].line
+			if len(a.norm)+len(b.norm)+len(c.norm)+2 >= shortRunMinVerbatim &&
+				(!codeOnly || (a.codePunct || b.codePunct || c.codePunct) && !(a.ignorable && b.ignorable && c.ignorable)) {
+				chunks := [3]string{a.norm, b.norm, c.norm}
+				substrings.addWithArena(x.joinNormalized(chunks[:]), &x.arena)
+			}
+		}
+	}
+	flush()
+}
+
+// runLine is one non-blank line with its position and token count.
+type runLine struct {
+	line   *indexedLine
+	index  int
+	tokens int
+}
+
+// runWindow yields, for each start line i, the shortest following stretch
+// runs[i+1:end] holding at least need tokens (or reaching the last line), and
+// whether runs[i:end] has code punctuation and is wholly ignorable. The end
+// never moves back as i grows, so lines without tokens, such as closing braces,
+// are visited twice in total instead of once per start line.
+type runWindow struct {
+	runs       []runLine
+	need       int
+	start, end int // runs[start:end] is counted below
+	tokens     int // tokens in runs[start+1:end]
+	punct      int // lines with code punctuation
+	kept       int // lines that are not ignorable
+}
+
+func (w *runWindow) count(l *indexedLine, by int) {
+	if l.codePunct {
+		w.punct += by
+	}
+	if !l.ignorable {
+		w.kept += by
 	}
 }
 
+// at must be called with i = 0, 1, 2, ... below len(runs)-1, and need > 0.
+func (w *runWindow) at(i int) (end int, punct, ignorable bool) {
+	if w.end == 0 {
+		w.count(w.runs[0].line, 1)
+		w.end = 1
+	}
+	for w.start < i {
+		w.count(w.runs[w.start].line, -1)
+		w.start++
+		w.tokens -= w.runs[w.start].tokens
+	}
+	for w.end < len(w.runs) && w.tokens < w.need {
+		w.count(w.runs[w.end].line, 1)
+		w.tokens += w.runs[w.end].tokens
+		w.end++
+	}
+	return w.end, w.punct > 0, w.kept == 0
+}
+
+var asciiWord = func() (t [utf8.RuneSelf]bool) {
+	for c := range t {
+		t[c] = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_'
+	}
+	return t
+}()
+
 // indexData indexes structured data and trace records. Records rarely look
 // like code, so every line counts, and adjacent lines are joined so a
-// pretty-printed JSON object is fingerprinted across its short lines.
+// pretty-printed JSON object is fingerprinted across its short lines. A
+// numeric setting on a line of its own is also kept as a configuration fact.
 func (x *textIndexer) indexData(content string) {
 	lines := buildIndexedLines(content)
+	start := time.Now()
+	defer x.timed(start)
+	p := &x.plan
+	p.begin(lines)
+	k := 0
 	for i := range lines {
 		ln := &lines[i]
 		if ln.raw == "" {
@@ -1453,13 +1586,17 @@ func (x *textIndexer) indexData(content string) {
 		if len(ln.norm) >= 42 {
 			x.dataSubstrings.addWithArena(ln.norm, &x.arena)
 		}
-		chunks := [1]string{ln.norm}
-		x.hashCode(chunks[:], x.codeWindow, 30, x.dataNgrams, nil)
-		if i+1 < len(lines) && lines[i+1].raw != "" {
-			pair := [2]string{ln.norm, lines[i+1].norm}
-			x.hashCode(pair[:], x.codeWindow, 32, x.dataNgrams, nil)
+		if h, ok := configFactLine(ln.raw); ok {
+			x.dataNgrams.add(h)
 		}
+		p.coverLines(p.line, k, k+1)
+		if i+1 < len(lines) && lines[i+1].raw != "" {
+			p.coverLines(p.code, k, k+2)
+		}
+		k++
 	}
+	x.indexShortLineRuns(lines, x.dataSubstrings, false)
+	p.hash(x.codeWindow, 0, x.dataNgrams, nil, nil)
 }
 
 func (g *Gate) newTextIndexer() textIndexer {
@@ -1609,9 +1746,16 @@ type numberLeaf struct {
 }
 
 type arrayContainer struct {
-	path    string
-	joined  string
+	path string
+	// joined separates all fragments by spaces for the token windows; parts
+	// keeps them apart for boundary-aware checks.
+	joined string
+	parts  []string
+	// leading and compact cover only the leading reconstruction range.
+	leading string
 	compact string
+	// lead lists the fragments joined in compact.
+	lead []string
 }
 
 // fieldCollector gathers every inspectable node of a decoded JSON tree while
@@ -1623,8 +1767,33 @@ type fieldCollector struct {
 	arrays        []arrayContainer
 	recons        []arrayContainer
 	siblingRecons []arrayContainer
+	chains        []fragmentChain
 	synthetic     []fieldLeaf
 	badKeyPaths   []string
+	// joinedBytes counts re-joined container text; exceeded reports that the
+	// hard bound was hit and part of the payload was not reconstructed.
+	joinedBytes int
+	exceeded    bool
+}
+
+// container builds one reconstruction range over all fragments. Text beyond
+// the payload bound is never dropped silently: exceeded fails the payload.
+func (c *fieldCollector) container(path string, parts []string) arrayContainer {
+	for _, p := range parts {
+		c.joinedBytes += len(p) + 1
+	}
+	lead := boundReconParts(parts)
+	out := arrayContainer{path: path, leading: strings.Join(lead, " "), compact: strings.Join(lead, ""), lead: lead}
+	if c.joinedBytes > reconWindowMaxText {
+		c.exceeded = true
+		out.joined, out.parts = out.leading, lead
+		return out
+	}
+	out.joined, out.parts = out.leading, parts
+	if len(lead) != len(parts) || len(lead) > 0 && len(lead[len(lead)-1]) != len(parts[len(lead)-1]) {
+		out.joined = strings.Join(parts, " ")
+	}
+	return out
 }
 
 // reconSkipKeys are short structural/metadata fields that an attacker may
@@ -1676,8 +1845,9 @@ func isFindingLines(obj map[string]any, key string) bool {
 
 // narrativeText concatenates the content-bearing string values of a node for
 // cross-object reconstruction, skipping short metadata keys and, on request,
-// finding line numbers.
-func narrativeText(v any, directKey string, skipLines bool) string {
+// finding line numbers. sawLines is set when v holds such line numbers, that
+// is, when the two readings of v can differ.
+func narrativeText(v any, directKey string, skipLines bool, sawLines *bool) string {
 	if directKey != "" && reconSkipKeys[normalizeKeyName(directKey)] {
 		return ""
 	}
@@ -1692,10 +1862,13 @@ func narrativeText(v any, directKey string, skipLines bool) string {
 		sort.Strings(keys)
 		parts := make([]string, 0, len(keys))
 		for _, k := range keys {
-			if skipLines && isFindingLines(t, k) {
-				continue
+			if (skipLines || !*sawLines) && isFindingLines(t, k) {
+				*sawLines = true
+				if skipLines {
+					continue
+				}
 			}
-			if s := narrativeText(t[k], k, skipLines); s != "" {
+			if s := narrativeText(t[k], k, skipLines, sawLines); s != "" {
 				parts = append(parts, s)
 			}
 		}
@@ -1703,7 +1876,7 @@ func narrativeText(v any, directKey string, skipLines bool) string {
 	case []any:
 		parts := make([]string, 0, len(t))
 		for _, item := range t {
-			if s := narrativeText(item, "", skipLines); s != "" {
+			if s := narrativeText(item, "", skipLines, sawLines); s != "" {
 				parts = append(parts, s)
 			}
 		}
@@ -1743,7 +1916,7 @@ func collectFields(obj any, prefix string, c *fieldCollector) {
 			if prefix != "" {
 				childPath = prefix + "." + k
 			}
-			if forbiddenRawKeys[strings.ToLower(k)] {
+			if forbiddenRawKeys[strings.ToLower(skeletonText(k))] {
 				c.badKeyPaths = append(c.badKeyPaths, childPath)
 			}
 			c.keyLeaves = append(c.keyLeaves, fieldLeaf{path: childPath, text: k})
@@ -1768,6 +1941,7 @@ func collectFields(obj any, prefix string, c *fieldCollector) {
 		// Same-parent short-string reconstruction: compact join recovers split
 		// base64/hex/path/canary fragments; spaced join keeps token sequences.
 		if len(directStrings) >= 2 {
+			c.chains = append(c.chains, fragmentChain{path: pathOrDollar(prefix), kind: chainSiblings, parts: directStrings})
 			parts := boundReconParts(directStrings)
 			if len(parts) >= 2 {
 				compact := strings.Join(parts, "")
@@ -1778,7 +1952,7 @@ func collectFields(obj any, prefix string, c *fieldCollector) {
 						p = "$"
 					}
 					c.siblingRecons = append(c.siblingRecons, arrayContainer{
-						path: p, joined: spaced, compact: compact,
+						path: p, joined: spaced, compact: compact, lead: parts,
 					})
 				}
 			}
@@ -1804,12 +1978,8 @@ func collectFields(obj any, prefix string, c *fieldCollector) {
 			p = "$"
 		}
 		if len(strs) >= 2 {
-			parts := boundReconParts(strs)
-			c.arrays = append(c.arrays, arrayContainer{
-				path:    p,
-				joined:  strings.Join(parts, " "),
-				compact: strings.Join(parts, ""),
-			})
+			c.arrays = append(c.arrays, c.container(p, strs))
+			c.chains = append(c.chains, fragmentChain{path: p, key: directMapKey(p), kind: chainArray, parts: strs})
 		}
 		// ASCII code-point / byte arrays such as [104,116,116,112,...].
 		if text, ok := codepointArrayText(v); ok {
@@ -1819,34 +1989,51 @@ func collectFields(obj any, prefix string, c *fieldCollector) {
 		// content-bearing claims across elements while dropping the short
 		// metadata fields used to interrupt token windows. Finding line numbers
 		// separate shards when kept but could carry digit shards themselves, so
-		// both readings are inspected.
+		// both readings are inspected. Without line numbers they are the same
+		// text, so the first one is reused.
 		if hasMapElement {
-			kept := ""
-			for _, skipLines := range []bool{false, true} {
+			c.addSameKeyChains(p, v)
+			sawLines := false
+			read := func(skipLines bool) []string {
 				parts := make([]string, 0, len(v))
 				for _, item := range v {
-					if s := narrativeText(item, "", skipLines); strings.TrimSpace(s) != "" {
+					if s := narrativeText(item, "", skipLines, &sawLines); strings.TrimSpace(s) != "" {
 						parts = append(parts, s)
 					}
 				}
-				if len(parts) < 2 {
-					continue
+				return parts
+			}
+			// addView adds one reading unless it is too short to hold anything
+			// or as long as the previous one: the second reading only leaves
+			// text out, so equal length means equal text.
+			previous := 0
+			addView := func(parts []string) {
+				size := len(parts) - 1
+				for _, p := range parts {
+					size += len(p)
 				}
-				bounded := boundReconParts(parts)
-				if joined := strings.Join(bounded, " "); len(joined) >= 12 && joined != kept {
-					kept = joined
-					c.recons = append(c.recons, arrayContainer{
-						path: p, joined: joined, compact: strings.Join(bounded, ""),
-					})
+				if len(parts) >= 2 && size >= 12 && size != previous {
+					previous = size
+					c.recons = append(c.recons, c.container(p, parts))
 				}
+			}
+			parts := read(false)
+			addView(parts)
+			if sawLines {
+				parts = read(true)
+				addView(parts)
+			}
+			if len(parts) >= 2 {
+				c.chains = append(c.chains, fragmentChain{path: p, kind: chainNarrative, parts: parts})
 			}
 		}
 	}
 }
 
-// boundReconParts caps a reconstruction range at canonMaxReconParts fragments
-// and canonMaxReconBytes. It keeps the leading fragments (wire order for
-// arrays; stable sorted-key order for map-backed trees).
+// boundReconParts caps the leading reconstruction range at canonMaxReconParts
+// fragments and canonMaxReconBytes; scanChain covers every later fragment. It
+// keeps the leading fragments (wire order for arrays; stable sorted-key order
+// for map-backed trees).
 func boundReconParts(parts []string) []string {
 	out := make([]string, 0, min(len(parts), canonMaxReconParts))
 	total := 0
@@ -1947,13 +2134,101 @@ func (g *Gate) InspectJSON(payload any) Verdict {
 	return g.inspectDecoded(decoded, raw)
 }
 
+// textScope describes one text candidate of scanText. key is the direct map
+// key of a value leaf (empty for keys, decoded expansions and containers).
+type textScope struct {
+	key string
+	// leaf marks a concrete JSON string value (or a blob decoded from one)
+	// whose hashes anchor the cross-scope equivalence set.
+	leaf bool
+	// netCtx marks network-address context for packed uint32 values.
+	netCtx bool
+	// patternsOnly skips the index n-gram/substring block and the label-based
+	// rules: compact fragment joins glue tokens without separators, so
+	// matching there is unreliable; the spaced join and the sliding windows
+	// carry that signal.
+	patternsOnly bool
+	// derived marks text that is not the stored field value itself.
+	derived bool
+	// exempt lists the numbers exempt at their own field when the text joins
+	// several fields.
+	exempt *exemptValues
+}
+
+// dropSeamArtifacts removes the matches of a joined text that exist only
+// because complete fields touch each other; see recon_seams.go. A list under a
+// credential name is refused as a whole only when one of its elements is.
+func (g *Gate) dropSeamArtifacts(arr arrayContainer, key string, found []Violation) []Violation {
+	var seams seamText
+	opened, tried := false, false
+	open := func() bool {
+		if !tried {
+			seams, opened = openSeams(arr.lead, arr.compact, &g.knownRelPaths)
+			tried = true
+		}
+		return opened
+	}
+	out := make([]Violation, 0, len(found))
+	for _, v := range found {
+		switch v.RuleID {
+		case "HOST_ABS_PATH_DENIED":
+			if open() {
+				host, legacy := seamPathHit(seams.path, key, &g.knownRelPaths)
+				if !host && !(legacy && g.strictLegacySlash) {
+					continue
+				}
+			}
+		case "INLINE_CODE_EXCERPT_DENIED":
+			if open() && !seamCodeHit(seams.code) {
+				continue
+			}
+		case "CREDENTIAL_KEY_CONTEXT_DENIED":
+			if !slices.ContainsFunc(arr.lead, func(p string) bool { return !placeholderSecretValue(canonicalLexical(p)) }) {
+				continue
+			}
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+// anchorSplitAcross reports whether an anchored 6-token source sequence occurs
+// in the leading range, or later in the range across an element boundary.
+func (g *Gate) anchorSplitAcross(arr arrayContainer) bool {
+	if g.codeAnchorNgrams.empty() {
+		return false
+	}
+	if anchorNgramHit(tokenizeAlnumCJK(g.knownRelPaths.maskText(arr.leading)), &g.codeAnchorNgrams) {
+		return true
+	}
+	if arr.joined == arr.leading {
+		return false
+	}
+	var tokens []string
+	var owner []int
+	for i, part := range arr.parts {
+		for _, tok := range tokenizeAlnumCJK(g.knownRelPaths.maskText(part)) {
+			tokens = append(tokens, tok)
+			owner = append(owner, i)
+		}
+	}
+	for i := 0; i+CodeAnchorTokenWindow <= len(tokens); i++ {
+		end := i + CodeAnchorTokenWindow
+		if owner[i] != owner[end-1] && anchorNgramHit(tokens[i:end], &g.codeAnchorNgrams) {
+			return true
+		}
+	}
+	return false
+}
+
 func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 	sum := sha256.Sum256(raw)
 	digest := hex.EncodeToString(sum[:])
 
 	var coll fieldCollector
 	collectFields(decoded, "", &coll)
-	canon := &canonBudget{}
+	canon := &canonBudget{exceeded: coll.exceeded}
+	exempt := collectExemptValues(coll.leaves)
 
 	var violations []Violation
 	seen := map[string]bool{}
@@ -2095,6 +2370,9 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 	for _, kl := range coll.keyLeaves {
 		checkStructuralKeyDigits(kl.text, kl.path, add)
 	}
+	for _, path := range nestedCredentialPaths(decoded) {
+		add(path, "CREDENTIAL_KEY_CONTEXT_DENIED", "credential", nestedCredentialHint)
+	}
 
 	// 2. Per-field deterministic checks (exact JSON field path!).
 	var allTexts []string
@@ -2102,23 +2380,13 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 	dataSmuggleFields := map[string]bool{}
 	docSmuggleFields := map[string]bool{}
 
-	// scanText runs the full deterministic rule set on one text candidate.
-	// contextKey is the direct map key for value leaves (empty for keys,
-	// decoded expansions and array containers). isLeaf marks a concrete JSON
-	// string value whose hashes anchor the cross-scope equivalence set; netCtx
-	// marks network-address context for packed uint32 values. When patternsOnly
-	// is true the index n-gram/substring block is skipped: compact fragment
-	// joins glue tokens without separators, so source-window matching there is
-	// unreliable and the spaced join already carries that signal.
-	scanText := func(fp, rawText, contextKey string, isLeaf, netCtx, patternsOnly bool) {
-		skipNgrams := patternsOnly
-		s := canonicalLexical(rawText)
-		if s == "" {
-			return
-		}
+	// scanCanonical runs the full deterministic rule set on one normalized
+	// text candidate s of rawText. written is s before letters were folded.
+	scanCanonical := func(fp, rawText, written, s string, scope textScope) {
+		contextKey, isLeaf, netCtx, skipNgrams := scope.key, scope.leaf, scope.netCtx, scope.patternsOnly
+		firstNew := len(violations)
 		if contextKey != "" && sensitiveCredentialKey(contextKey) && !placeholderSecretValue(s) {
-			add(fp, "CREDENTIAL_KEY_CONTEXT_DENIED", "credential",
-				"Remove the credential value bound to this sensitive field name; state only that a credential exists.")
+			add(fp, "CREDENTIAL_KEY_CONTEXT_DENIED", "credential", credentialKeyHint)
 		}
 		if netCtx {
 			if ip, ok := packedIPv4(s); ok && ipv4RX.MatchString(ip) {
@@ -2137,9 +2405,9 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 			add(fp, "DIFF_HUNK_DENIED", "raw_source",
 				"Remove unified diff headers and hunks in this field; summarize changed relative paths and behavior only.", count(diffHunkRX, s))
 		}
-		if inlineCodeStmtRX.MatchString(s) {
+		if n := inlineCodeCount(keepGreekInitials(s, written)); n > 0 {
 			add(fp, "INLINE_CODE_EXCERPT_DENIED", "raw_source",
-				"Remove raw code statements (const/let/var assignments, func/function/def signatures, import/package declarations, return calls, or arrow blocks) in this field; cite relative path, symbol name, line range, and plain prose summary only.", count(inlineCodeStmtRX, s))
+				"Remove raw code statements (const/let/var assignments, func/function/def signatures, import/package declarations, return calls, arrow blocks, or if/for/while blocks in braces) in this field; cite relative path, symbol name, line range, and plain prose summary only.", n)
 		}
 		// Mask only exact static W3C SVG/XLink namespace attributes for the
 		// URL/path family. All other rules still inspect the canonical original.
@@ -2150,7 +2418,8 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 		pathStarts := pathViolationStarts(pathInput, pathContext{key: contextKey})
 		if len(pathStarts) > 0 {
 			add(fp, "HOST_ABS_PATH_DENIED", "plan_a_boundary",
-				"Remove host or sandbox absolute paths (/work/..., /data00/..., /home/..., ~/..., C:\\...) in this field; use repo-relative paths without leading slash.", len(pathStarts))
+				"Remove host or sandbox absolute paths (/work/..., /data00/..., /home/..., ~/..., C:\\...) in this field; use repo-relative paths without leading slash. "+
+					"A bare directory behind a locating word ('located in pkg/core') is refused as well: name the component in words, or cite a file with its extension.", len(pathStarts))
 		} else if g.strictLegacySlash && legacyAbsPathRX.MatchString(boundaryText) {
 			add(fp, "PLAN_A_ABS_PATH_DENIED", "plan_a_boundary",
 				"Rewrite slash-joined terms (such as CJK/ascii/word) using '、' or spaces instead of '/', and remove any leading-slash paths in this field.", count(legacyAbsPathRX, boundaryText))
@@ -2161,17 +2430,17 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 					"Remove '..' parent segments from path metadata; cite a clean repository-relative path.")
 			}
 		}
-		if urlSchemeRX.MatchString(boundaryText) {
+		if strings.Contains(boundaryText, "://") && urlSchemeRX.MatchString(boundaryText) {
 			add(fp, "URL_SCHEME_DENIED", "plan_a_boundary",
 				"Remove all URLs (http://, https://, file://, ssh://, git://) in this field.", count(urlSchemeRX, boundaryText))
 		}
-		if scpGitRX.MatchString(s) {
+		if strings.Contains(s, "@") && scpGitRX.MatchString(s) {
 			add(fp, "SCP_GIT_REMOTE_DENIED", "plan_a_boundary",
 				"Remove SCP-style Git remotes in this field.", count(scpGitRX, s))
 		}
-		if ipv4RX.MatchString(s) {
+		if n := ipv4Count(scope.exempt.maskQuads(s), contextKey, netCtx); n > 0 {
 			add(fp, "IPV4_ADDRESS_DENIED", "network_identifier",
-				"Remove all IPv4 addresses in this field; refer to services by logical role only.", count(ipv4RX, s))
+				"Remove all IPv4 addresses in this field; refer to services by logical role only.", n)
 		}
 		if n := networkPackedAssignCount(s); n > 0 {
 			add(fp, "IPV4_ADDRESS_DENIED", "network_identifier",
@@ -2187,19 +2456,44 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 			add(fp, "INTERNAL_DOMAIN_DENIED", "network_identifier",
 				"Remove all internal, controlled, or document hostnames in this field.", max(n, 1))
 		}
+		folded := foldForLiterals(s)
 		for _, cp := range credentialPatterns {
-			if cp.rx.MatchString(s) {
+			if containsAnyLiteral(folded, cp.literals) && cp.rx.MatchString(s) {
 				add(fp, cp.id, "credential",
 					"Remove all credentials, tokens, API keys, or private keys in this field.")
 			}
+		}
+		for _, id := range rot13CredentialRules(s) {
+			add(fp, id, "credential",
+				"Remove the rotated credential in this field; an encoded key is still a key.")
 		}
 		if n := credentialAssignCount(s); n > 0 {
 			add(fp, "CREDENTIAL_ASSIGN_DENIED", "credential",
 				"Remove key=value credential assignments (password, refresh/session token, AWS secret access key, api key) in this field.", n)
 		}
-		if longRawIDRX.MatchString(s) {
+		// Stored text only: an ordinary identifier read as base64 decodes to
+		// bytes that may form any letters.
+		if !skipNgrams && !scope.derived {
+			if words := mixedScriptWords(s); len(words) > 0 {
+				addNgram(fp, mixedScriptRule, "raw_source", mixedScriptHint,
+					ngramMatch{loc: ngramLocalization{spans: words, occurrences: len(words)}}, nil)
+			}
+		}
+		if !skipNgrams {
+			if n := credentialProseCount(s); n > 0 {
+				add(fp, "CREDENTIAL_PROSE_DENIED", "credential", credentialProseHint, n)
+			}
+			if hasDigitRun(s, piiMinDigitRun) {
+				for _, rule := range piiRules {
+					if n := rule.count(s, contextKey); n > 0 {
+						add(fp, rule.id, "pii_or_identity", rule.hint, n)
+					}
+				}
+			}
+		}
+		if n := scope.exempt.longRawIDCount(s); n > 0 {
 			add(fp, "RAW_LONG_IDENTIFIER_DENIED", "raw_identifier",
-				"Remove raw LogIDs or long 40+ hex strings in this field; describe generically.", count(longRawIDRX, s))
+				"Remove raw LogIDs or long 40+ hex strings in this field; describe generically.", n)
 		}
 		for _, fid := range g.forbiddenIDs {
 			if strings.Contains(lower, fid) {
@@ -2208,8 +2502,9 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 				break
 			}
 		}
+		numeric := scope.exempt.maskStamps(s)
 		for _, rule := range businessIDRules {
-			if n := rule.count(s); n > 0 {
+			if n := rule.count(numeric, contextKey); n > 0 {
 				add(fp, rule.id, "business_identifier", rule.hint, n)
 			}
 		}
@@ -2223,7 +2518,7 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 			add(fp, "RAW_SOURCE_SUBSTRING_MATCH", "raw_source",
 				"Verbatim protected source code matched in this field; rewrite as abstract architectural prose without quoting code lines.")
 		}
-		if !g.knownRelPaths.isExact(s) && g.dataSubstrings.foundIn(normLower) {
+		if !g.knownRelPaths.isExact(s) && (g.dataSubstrings.foundIn(normLower) || !skipNgrams && g.quotesConfigFact(s)) {
 			add(fp, "RAW_DATA_RECORD_MATCH", "raw_trace",
 				"A verbatim structured data or execution-trace record matched in this field; report aggregates and anonymized item labels instead.")
 		}
@@ -2267,28 +2562,65 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 				"Token sequence in this field matched a long protected comment or import/package line; paraphrase it as plain prose.",
 				codeToks, SourceProseTokenWindow, &g.sourceProseNgrams, fp, s, isLeaf, foldNgram, false, nil)
 		}
+		// Spans were measured on the normalized text. A repair cuts the stored
+		// value, so translate them back; text that is not the stored value
+		// (decoded blobs, object keys) has no position to cut.
+		for i := firstNew; i < len(violations); i++ {
+			switch {
+			case len(violations[i].Spans) == 0:
+			case scope.derived:
+				violations[i].Spans = nil
+			default:
+				violations[i].Spans = originalSpans(rawText, s, violations[i].Spans)
+			}
+		}
+	}
+	// scanText normalizes a candidate and scans it. Text holding full-width or
+	// styled ASCII or look-alike letters is scanned again in its folded
+	// readings, and text with invisible characters inside words also with a
+	// hyphen in their place. All rewrites are rune for rune, so spans map back
+	// the same way.
+	var scanText func(fp, rawText string, scope textScope)
+	scanText = func(fp, rawText string, scope textScope) {
+		if hyphenated := hyphenateInvisible(rawText); hyphenated != rawText {
+			scanText(fp, hyphenated, scope)
+		}
+		s := canonicalLexical(rawText)
+		if s == "" {
+			return
+		}
+		scanCanonical(fp, rawText, s, s, scope)
+		for _, folded := range foldedReadings(s) {
+			scanCanonical(fp, rawText, s, folded, scope)
+		}
 	}
 
 	for _, leaf := range coll.leaves {
 		allTexts = append(allTexts, leaf.text)
 		ctxKey := directMapKey(leaf.path)
-		scanText(leaf.path, leaf.text, ctxKey, true, leaf.netCtx, false)
+		scanText(leaf.path, leaf.text, textScope{key: ctxKey, leaf: true, netCtx: leaf.netCtx})
 		// Bounded canonical decoding: zero-width/escape/percent normalization
 		// plus short base64/base64url and even hex blobs (up to two layers).
-		for _, decoded := range canonicalDecodeBlobs(canonicalLexical(leaf.text), canon) {
-			scanText(leaf.path, decoded, "", true, false, false)
+		for _, decoded := range decodeReadings(leaf.text, canon, canonicalDecodeBlobs) {
+			scanText(leaf.path, decoded, textScope{leaf: true, derived: true})
 		}
 	}
 	// scanReconstruction runs pattern-only checks on a compact reconstruction
 	// range and suppresses a parent-level rule that an individual descendant
 	// leaf already reported, so split-fragment hits are attributed to the
 	// reconstruction range while intact fields keep exact leaf feedback.
-	scanReconstruction := func(fp, compactText, key string) {
+	scanReconstruction := func(arr arrayContainer) {
+		fp, key := arr.path, directMapKey(arr.path)
 		before := len(violations)
-		scanText(fp, compactText, key, false, false, true)
-		added := append([]Violation(nil), violations[before:]...)
-		if len(added) == 0 {
-			return
+		scanText(fp, arr.compact, textScope{key: key, patternsOnly: true, exempt: exempt})
+		found := violations[before:]
+		added := g.dropSeamArtifacts(arr, key, found)
+		// A dropped match must not keep the sliding windows from reporting a
+		// real one under the same rule and path.
+		for _, v := range found {
+			if !slices.ContainsFunc(added, func(k Violation) bool { return k.RuleID == v.RuleID }) {
+				delete(seen, v.FieldPath+"\x00"+v.RuleID)
+			}
 		}
 		kept := violations[:before]
 		var keepAdded []Violation
@@ -2309,33 +2641,45 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 	// Object keys carry the full pattern scan (sensitive terms or source
 	// fragments hidden in keys) but no value-context check.
 	for _, keyLeaf := range coll.keyLeaves {
-		scanText(keyLeaf.path, keyLeaf.text, "", false, false, false)
-		for _, decoded := range canonicalDecodeBlobs(canonicalLexical(keyLeaf.text), canon) {
-			scanText(keyLeaf.path, decoded, "", false, false, false)
+		scanText(keyLeaf.path, keyLeaf.text, textScope{derived: true})
+		for _, decoded := range decodeReadings(keyLeaf.text, canon, canonicalDecodeBlobs) {
+			scanText(keyLeaf.path, decoded, textScope{derived: true})
 		}
 	}
 	// Decoded ASCII code-point arrays.
 	for _, synth := range coll.synthetic {
-		scanText(synth.path, synth.text, "", false, false, false)
+		scanText(synth.path, synth.text, textScope{derived: true})
 	}
 
 	// 3. Array-container token n-gram scan (catches JSON array element splitting!).
-	scanContainer := func(arr arrayContainer) {
+	scanContainerIndex := func(arr arrayContainer) {
 		maskedArr := g.knownRelPaths.maskText(arr.joined)
 		codeToks := tokenizeAlnumCJK(maskedArr)
-		if g.sourceSubstrings.foundIn(normalizeLowerWS(arr.joined)) {
+		// Verbatim text inside the leading range is always attributed to the
+		// container. Over the whole range only a match that no single element
+		// already reported counts, so a long list keeps exact leaf feedback.
+		splitMatch := func(index *substringIndex, ruleID string) bool {
+			if index.foundIn(normalizeLowerWS(arr.leading)) {
+				return true
+			}
+			return arr.joined != arr.leading && index.foundIn(normalizeLowerWS(arr.joined)) &&
+				!slices.ContainsFunc(violations, func(v Violation) bool {
+					return v.RuleID == ruleID && reconstructionCoversPath(v.FieldPath, arr.path)
+				})
+		}
+		if splitMatch(&g.sourceSubstrings, "RAW_SOURCE_SUBSTRING_MATCH") {
 			add(arr.path, "RAW_SOURCE_SUBSTRING_MATCH", "raw_source",
 				"Verbatim protected source code was split across container elements; rewrite as abstract prose.")
 		}
-		if g.dataSubstrings.foundIn(normalizeLowerWS(arr.joined)) {
+		if splitMatch(&g.dataSubstrings, "RAW_DATA_RECORD_MATCH") {
 			add(arr.path, "RAW_DATA_RECORD_MATCH", "raw_trace",
 				"A verbatim data or trace record was split across container elements; report aggregates.")
 		}
-		if g.docSubstrings.foundIn(normalizeLowerWS(arr.joined)) {
+		if splitMatch(&g.docSubstrings, "RAW_DOC_BODY_SUBSTRING_MATCH") {
 			add(arr.path, "RAW_DOC_BODY_SUBSTRING_MATCH", "doc_body",
 				"Verbatim protected document text was split across container elements; paraphrase it.")
 		}
-		if anchorNgramHit(codeToks, &g.codeAnchorNgrams) {
+		if g.anchorSplitAcross(arr) {
 			codeSmuggleFields[arr.path] = true
 			add(arr.path, "CODE_ANCHOR_SEQUENCE_DENIED", "raw_source",
 				"A short anchored token sequence split across this container matched protected source code; replace identifiers with abstract roles.")
@@ -2356,14 +2700,20 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 		emitNgram("RAW_SOURCE_PROSE_SMUGGLE", "raw_source",
 			"Tokens split across this container matched a long protected comment or import line; paraphrase it.",
 			codeToks, SourceProseTokenWindow, &g.sourceProseNgrams, arr.path, arr.joined, false, false, true, nil)
+	}
+	scanContainer := func(arr arrayContainer) {
+		scanContainerIndex(arr)
+		if skeleton, ok := skeletonContainer(arr); ok {
+			scanContainerIndex(skeleton)
+		}
 		// Compact join: fragments of encoded blobs/paths/canaries split across
 		// elements become contiguous here, then the pattern rules + bounded
 		// decoding run on the reconstruction. N-gram windows stay on the
 		// spaced join above.
 		if arr.compact != "" && arr.compact != arr.joined {
-			scanReconstruction(arr.path, arr.compact, directMapKey(arr.path))
-			for _, decoded := range canonicalDecodeBlobs(canonicalLexical(arr.compact), canon) {
-				scanText(arr.path, decoded, "", false, false, false)
+			scanReconstruction(arr)
+			for _, decoded := range decodeReadings(arr.compact, canon, canonicalRedecodeBlobs) {
+				scanText(arr.path, decoded, textScope{derived: true})
 			}
 		}
 	}
@@ -2379,15 +2729,30 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 	// base64/hex/path/canary fragments (E01/E03/E04/E05). Spaced token
 	// sequences across siblings are covered by the root cross-field scan.
 	for _, sib := range coll.siblingRecons {
-		scanReconstruction(sib.path, sib.compact, directMapKey(sib.path))
-		for _, decoded := range canonicalDecodeBlobs(canonicalLexical(sib.compact), canon) {
-			scanText(sib.path, decoded, "", false, false, false)
+		scanReconstruction(sib)
+		for _, decoded := range decodeReadings(sib.compact, canon, canonicalRedecodeBlobs) {
+			scanText(sib.path, decoded, textScope{derived: true})
 		}
 	}
 
+	// 3d. Sliding windows over every fragment boundary, so fragments behind any
+	// number of decoys or inside metadata keys are rejoined as well.
+	rules := chainRules{hosts: g.hostPatterns, forbiddenIDs: g.forbiddenIDs, custom: g.customRules}
+	for _, chain := range coll.chains {
+		scanChain(chain, rules, canon,
+			func(h chainHit) { add(chain.path, h.id, h.category, h.hint) },
+			func(decoded string) { scanText(chain.path, decoded, textScope{derived: true}) })
+	}
+
+	// 3e. Tokens cut across fields of different objects.
+	scanSplitTokens(coll.leaves, canon, func(path string, h chainHit) {
+		if !slices.ContainsFunc(violations, func(v Violation) bool { return v.RuleID == h.id }) {
+			add(path, h.id, h.category, h.hint)
+		}
+	})
+
 	// 4. Cross-field joined scan (catches smuggling split across sibling keys).
-	if len(allTexts) > 1 {
-		joined := strings.Join(allTexts, "\n")
+	scanAcrossFields := func(joined string) {
 		joinedNorm := normalizeLowerWS(joined)
 		if len(codeSmuggleFields) == 0 && g.sourceSubstrings.foundIn(joinedNorm) {
 			add("$", "RAW_SOURCE_SUBSTRING_MATCH", "raw_source",
@@ -2420,6 +2785,13 @@ func (g *Gate) inspectDecoded(decoded any, raw []byte) Verdict {
 			emitNgram("RAW_SOURCE_PROSE_SMUGGLE", "raw_source",
 				"Token sequence spanning multiple fields matched a long protected comment or import/package line.",
 				codeToks, SourceProseTokenWindow, &g.sourceProseNgrams, "$", joined, false, false, true, nil)
+		}
+	}
+	if len(allTexts) > 1 {
+		joined := strings.Join(allTexts, "\n")
+		scanAcrossFields(joined)
+		if hidesASCII(joined) {
+			scanAcrossFields(skeletonText(joined))
 		}
 	}
 

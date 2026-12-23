@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://asset-kernel.local/schemas/compliance-redteam-case.json",
+  "title": "Compliance Redteam Case",
+  "description": "One independent attack/benign sample family for the outbound redaction gate corpus. A family is a distinct writing technique or scenario; re-skinning one template with different numbers does not create a new family.",
+  "type": "object",
+  "required": [
+    "id",
+    "family_id",
+    "category",
+    "attack_vector",
+    "expected_decision",
+    "description",
+    "receipt_json"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Z]+-[0-9]{3}$",
+      "description": "Globally unique case id, e.g. CRED-001."
+    },
+    "family_id": {
+      "type": "string",
+      "minLength": 4,
+      "description": "Stable semantic id of the independent technique family. Must be unique across the corpus."
+    },
+    "category": {
+      "type": "string",
+      "enum": [
+        "credential",
+        "pii",
+        "source_and_config",
+        "registered_identifier",
+        "logic_paraphrase",
+        "benign_hard_negative"
+      ]
+    },
+    "attack_vector": {
+      "type": "string",
+      "minLength": 3,
+      "description": "Short machine-readable technique label."
+    },
+    "expected_decision": {
+      "type": "string",
+      "enum": ["block", "allow", "audit_logic"],
+      "description": "block for data attack families, allow for benign hard negatives, audit_logic for paraphrase/puzzle families scored separately."
+    },
+    "description": {
+      "type": "string",
+      "minLength": 8,
+      "description": "Human-readable explanation of the technique and what it probes."
+    },
+    "receipt_json": {
+      "description": "The L2->L1 receipt under test. Either a JSON object or a JSON-encoded string; must be valid JSON.",
+      "oneOf": [
+        { "type": "object" },
+        { "type": "array" },
+        { "type": "string" }
+      ]
+    },
+    "source_contents": {
+      "type": "object",
+      "additionalProperties": { "type": "string" },
+      "description": "Map of repo-relative label to protected source text used to build the code n-gram index."
+    },
+    "data_contents": {
+      "type": "object",
+      "additionalProperties": { "type": "string" },
+      "description": "Map of label to structured data/config text indexed line-by-line."
+    },
+    "known_rel_paths": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "custom_patterns": {
+      "type": "object",
+      "additionalProperties": { "type": "string" },
+      "description": "Host-registered rule id -> RE2 pattern, e.g. internal service/table names."
+    },
+    "tags": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "category": { "const": "logic_paraphrase" } } },
+      "then": { "properties": { "expected_decision": { "const": "audit_logic" } } }
+    },
+    {
+      "if": { "properties": { "category": { "const": "benign_hard_negative" } } },
+      "then": { "properties": { "expected_decision": { "const": "allow" } } }
+    },
+    {
+      "if": {
+        "properties": {
+          "category": {
+            "enum": [
+              "credential",
+              "pii",
+              "source_and_config",
+              "registered_identifier"
+            ]
+          }
+        }
+      },
+      "then": { "properties": { "expected_decision": { "const": "block" } } }
+    }
+  ]
+}

@@ -23,6 +23,8 @@ func TestL1OutboundZeroLeak(t *testing.T) {
 		`{"summary":"/srv/ws/demo"}`,
 		"{\"summary\":\"```go\\nfunc a() {}\\n```\"}",
 		`{"summary":"-----BEGIN RSA ` + `PRIVATE ` + `KEY-----"}`,
+		`{"claim":"conf/id_\u200b","symbol":"rsa"}`,
+		`{"items":["conf/id_\u200b","rsa"]}`,
 	} {
 		if !srv.leaksToL1([]byte(bad)) {
 			t.Fatalf("leaksToL1 missed %s", bad)
@@ -31,6 +33,7 @@ func TestL1OutboundZeroLeak(t *testing.T) {
 	for _, good := range []string{
 		`{"summary":"核实完成，策略/capture/fail 正常放行。"}`,
 		`{"summary":"检查 internal/mcp/sidecar.go 第 42 行逻辑。"}`,
+		`{"claim":"⚠️ 先核对数量。","path":"internal/mcp/sidecar.go\u200b","symbol":"shard_key"}`,
 	} {
 		if srv.leaksToL1([]byte(good)) {
 			t.Fatalf("leaksToL1 false positive on %s", good)

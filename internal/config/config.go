@@ -268,10 +268,12 @@ type CommandProviderConfig struct {
 }
 
 type InnerLLMConfig struct {
-	RequireAudit  bool                     `json:"require_audit"`
-	DefaultPool   string                   `json:"default_pool"`
-	ReasoningPool string                   `json:"reasoning_pool"`
-	Pools         map[string]LLMPoolConfig `json:"pools"`
+	RequireAudit           bool                     `json:"require_audit"`
+	DefaultPool            string                   `json:"default_pool"`
+	ReasoningPool          string                   `json:"reasoning_pool"`
+	RequirePrivateEndpoint bool                     `json:"require_private_endpoint,omitempty"`
+	AllowedEndpointHosts   []string                 `json:"allowed_endpoint_hosts,omitempty"`
+	Pools                  map[string]LLMPoolConfig `json:"pools"`
 }
 
 // minAgentToolResultMaxChars is the smallest positive tool_result budget. It
@@ -322,6 +324,11 @@ type LLMPoolConfig struct {
 	// preserves the exact request bytes. A positive value must be >=
 	// llm.MinToolResultMaxChars (1024) so the truncation marker itself fits.
 	AgentToolResultMaxChars int `json:"agent_tool_result_max_chars,omitempty"`
+	// BlockHostedTools, when true, configures the per-session relay to deny
+	// requests carrying hosted web_search/web_fetch tools, mcp_toolset, or
+	// remote mcp_servers declarations. Defaults to false to preserve full L2
+	// domain capability (v0.3.14 contract).
+	BlockHostedTools bool `json:"block_hosted_tools,omitempty"`
 }
 
 // ThinkingBudget returns the configured thinking budget_tokens, or 0.
@@ -714,9 +721,21 @@ func (c *Config) NormalizeAndValidate() error {
 	if c.InnerLLM.Pools == nil {
 		c.InnerLLM.Pools = map[string]LLMPoolConfig{}
 	}
+	for i, h := range c.InnerLLM.AllowedEndpointHosts {
+		allowed, err := parseAllowedHost(h)
+		if err != nil {
+			return fmt.Errorf("inner_llm.allowed_endpoint_hosts[%d]: %w", i, err)
+		}
+		c.InnerLLM.AllowedEndpointHosts[i] = allowed.String()
+	}
 	for name, pool := range c.InnerLLM.Pools {
 		if pool.TimeoutSeconds <= 0 {
 			pool.TimeoutSeconds = 600
+		}
+		if strings.TrimSpace(pool.Endpoint) != "" {
+			if err := ValidateEndpoint(pool.Endpoint, c.InnerLLM.RequirePrivateEndpoint, c.InnerLLM.AllowedEndpointHosts); err != nil {
+				return fmt.Errorf("pool %q: %w", name, err)
+			}
 		}
 		switch pool.Mode {
 		case "", "http":

@@ -533,6 +533,9 @@ type modelRelay struct {
 	// toolResultMaxChars enables deterministic per-result head/tail budgeting
 	// of tool_result text on forwarded /v1/messages bodies; 0 disables it.
 	toolResultMaxChars int
+	// blockHostedTools, when true, rejects requests carrying hosted
+	// web_search/web_fetch tools, mcp_toolset, or remote mcp_servers entries.
+	blockHostedTools bool
 	// watch, when set, records every request and response chunk as session
 	// progress for the idle watchdog.
 	watch *activityWatch
@@ -941,6 +944,26 @@ func (relay *modelRelay) validSessionToken(r *http.Request) bool {
 	return false
 }
 
+// hasUnauthorizedHostedPayload reports whether a relay request body declares
+// hosted web_search/web_fetch tools, mcp_toolset, or remote mcp_servers.
+func hasUnauthorizedHostedPayload(mcpServers []json.RawMessage, tools []struct {
+	Type string `json:"type"`
+	Name string `json:"name"`
+}) bool {
+	if len(mcpServers) > 0 {
+		return true
+	}
+	for _, tool := range tools {
+		t := strings.ToLower(strings.TrimSpace(tool.Type))
+		if t == "web_search" || strings.HasPrefix(t, "web_search_") ||
+			t == "web_fetch" || strings.HasPrefix(t, "web_fetch_") ||
+			t == "mcp_toolset" {
+			return true
+		}
+	}
+	return false
+}
+
 func (relay *modelRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !relay.validSessionToken(r) {
 		// Reject unauthenticated probes on shared loopback before handling
@@ -971,9 +994,18 @@ func (relay *modelRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var head struct {
-		Model string `json:"model"`
+		Model      string            `json:"model"`
+		MCPServers []json.RawMessage `json:"mcp_servers"`
+		Tools      []struct {
+			Type string `json:"type"`
+			Name string `json:"name"`
+		} `json:"tools"`
 	}
 	if json.Unmarshal(body, &head) != nil || !slices.Contains(relay.models, head.Model) {
+		relay.deny(w, http.StatusForbidden)
+		return
+	}
+	if relay.blockHostedTools && hasUnauthorizedHostedPayload(head.MCPServers, head.Tools) {
 		relay.deny(w, http.StatusForbidden)
 		return
 	}
@@ -1368,7 +1400,7 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 	}
 	key := strings.TrimSpace(os.Getenv(keyEnv))
 	upstream, err := url.Parse(strings.TrimSuffix(strings.TrimRight(pool.Endpoint, "/"), "/v1/messages"))
-	if err != nil || (upstream.Scheme != "http" && upstream.Scheme != "https") || upstream.Host == "" {
+	if err != nil || config.ValidateEndpoint(upstream.String(), false, nil) != nil {
 		return resp, denied
 	}
 	if key == "" && !isLoopbackHost(upstream.Hostname()) {
@@ -1447,6 +1479,7 @@ func callAgent(ctx context.Context, name string, pool config.LLMPoolConfig, req 
 		sessionTimeout:     sessionTimeout,
 		thinking:           pool.Thinking,
 		toolResultMaxChars: pool.AgentToolResultMaxChars,
+		blockHostedTools:   pool.BlockHostedTools,
 		client: &http.Client{
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},

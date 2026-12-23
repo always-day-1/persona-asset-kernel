@@ -75,6 +75,9 @@ go vet ./...
 # BotMux 隔离插件与真实 bwrap 集成测试
 node --test integrations/botmux/integration.test.mjs
 
+# 出站门禁合规靶场：分类召回、误拦与逐条漏拦/误拦明细
+go run ./cmd/redaction-eval -corpus ./testdata/compliance-redteam -format md
+
 # 公开仓隐私与敏感词门禁（必须 0 命中）
 ./scripts/privacy-check.sh
 ```

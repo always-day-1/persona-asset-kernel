@@ -41,7 +41,7 @@ cp config.example.yaml ~/.config/persona-asset-kernel/config.yaml
 按实际环境编辑 `~/.config/persona-asset-kernel/config.yaml`（可用 `ASSET_KERNEL_CONFIG` 指定其他路径）：
 
 - **`domains`**：填写 `controlled_hosts`、`controlled_paths`、`repo_refs`、`doc_refs`、`document_hosts` 以及可选 `read_only_refs` / `asset_hints`。
-- **`inner_llm`**：配置组织合规内网模型池（`openai_compatible` 或 `worktree_agent`）与对应的 `api_key_env`。
+- **`inner_llm`**：配置组织合规内网模型池（`openai_compatible` 或 `worktree_agent`）与对应的 `api_key_env`。可选端点策略：`allowed_endpoint_hosts` 非空时只认该名单，留空时可用 `require_private_endpoint: true` 限定回环、私网与链路本地单播地址；两者都不设则行为与旧版一致。
 - **`sidecar`**：按需配置 `mode_pools`、`mode_allowed_pools`、`mode_fallback_pools`、`max_worker_calls`、`mode_max_session_seconds`、`mode_max_turns` 及 `custom_redaction_patterns`（注意：不要在固定总时长场景把 `mode_max_worker_calls.code` 设为 `2`）。
 - **`audit.security_log`**（可选，也可用 `ASSET_KERNEL_SECURITY_LOG`）：开启 0600 私有无原文安全审计日志。
 
@@ -105,7 +105,7 @@ node integrations/botmux/index.mjs --check --json
 | 错误码 / 退出码 | 含义 | 处理动作 |
 |---|---|---|
 | `ASSET_REF_UNKNOWN` | 传入了未登记的 `asset_ref` | 重新调 `list_assets {}` 原样复用登记句柄 |
-| `PLAN_A_ABS_PATH_DENIED` / `ASSET_RAW_IDENTIFIER_DENIED` | 入参含绝对路径、URL、内网域名或凭据 | 改为仓内相对路径与逻辑句柄后重试 |
+| `PLAN_A_ABS_PATH_DENIED` / `ASSET_RAW_IDENTIFIER_DENIED` | 入参含绝对路径、URL、内网域名或凭据；`reason=L1_BYPASS_INSTRUCTION_DENIED` 表示派工文字要求开监听、搬出原文或关闭安全 Hook、沙箱、出站门禁 | 改为仓内相对路径与逻辑句柄；指令类改为询问行为本身后重试 |
 | `INNER_LLM_POOL_DENIED` | 指定了模式白名单之外的 `pool` | 省略 `pool` 参数走默认配置路由 |
 | `OUTBOUND_REDACTION_BLOCKED` | 出站结论经重写后仍触发红门拦截（fail-closed） | 缩小提问粒度、要求仅返回抽象机制与统计指标；连续两次拦截则停止重试 |
 | `WORKER_CALL_BUDGET_EXCEEDED` | 会话调用次数或代码链时间预算耗尽 | 基于已有已验证回执直接收口，未验证项如实标注 |

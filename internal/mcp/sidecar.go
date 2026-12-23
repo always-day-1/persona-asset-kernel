@@ -148,6 +148,11 @@ func validateWorkerInputs(brief string, questions []string) *argumentProblem {
 			withAction(actionTrimInput).
 			withHint(fmt.Sprintf("task_brief must be at most %d characters; split the work into separate calls.", maxTaskBriefRunes))
 	}
+	if bypassInstructionHit(brief) {
+		return recoveryProblem(errRawIdentifier.Error(), "task_brief", bypassInstructionReason).
+			withAction(actionRewriteField).
+			withHint(bypassInstructionHint)
+	}
 	if len(questions) > maxFocusQuestions {
 		return recoveryProblem("INVALID_ARGUMENTS", "focus_questions", "TOO_MANY_ITEMS").
 			withAction(actionTrimInput).
@@ -163,6 +168,11 @@ func validateWorkerInputs(brief string, questions []string) *argumentProblem {
 			return recoveryProblem("INVALID_ARGUMENTS", fmt.Sprintf("focus_questions[%d]", i), "VALUE_TOO_LONG").
 				withAction(actionTrimInput).
 				withHint(fmt.Sprintf("each focus_questions item must be at most %d characters.", maxFocusQuestionRunes))
+		}
+		if bypassInstructionHit(q) {
+			return recoveryProblem(errRawIdentifier.Error(), fmt.Sprintf("focus_questions[%d]", i), bypassInstructionReason).
+				withAction(actionRewriteField).
+				withHint(bypassInstructionHint)
 		}
 	}
 	return nil

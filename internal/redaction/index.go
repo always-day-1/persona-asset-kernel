@@ -267,8 +267,10 @@ func bytesToString(b []byte) string {
 
 // ngramHash hashes a token window with a separator so that ["ab","c"] and
 // ["a","bc"] differ.
-func ngramHash(window []string) uint64 {
-	h := uint64(fnvOffset)
+func ngramHash(window []string) uint64 { return ngramHashFrom(fnvOffset, window) }
+
+// ngramHashFrom continues the hash h of a window with the tokens after it.
+func ngramHashFrom(h uint64, window []string) uint64 {
 	for _, t := range window {
 		h = fnvString(h, t)
 		h ^= 0x1f
@@ -594,45 +596,12 @@ func (h *ngramWindowHasher) emitWeight(tok string, weight, oldestWeight int) {
 	}
 }
 
-func (h *ngramWindowHasher) emitCode(tok string, weight int) {
-	oldestWeight := 0
-	if h.filled >= h.width && h.width > 0 {
-		oldestWeight = tokenCodeWeight(h.ring[h.head])
-	}
-	h.emitWeight(tok, weight, oldestWeight)
-}
-
 func (h *ngramWindowHasher) emitText(tok string) {
 	oldestWeight := 0
 	if h.filled >= h.width && h.width > 0 {
 		oldestWeight = len(h.ring[h.head])
 	}
 	h.emitWeight(tok, len(tok), oldestWeight)
-}
-
-type codeDualChunkHasher struct {
-	primary ngramWindowHasher
-	anchor  ngramWindowHasher
-}
-
-// scan consumes already-lowercase chunks and updates the configurable code
-// window and the independent 6-token anchor window from one token scan. The
-// two sets and thresholds remain separate. A nil anchor disables the second
-// window (data files).
-func (h *codeDualChunkHasher) scan(chunks []string, width, minJoined int, primary *hashSet, anchor *hashSet) {
-	h.primary.begin(width, minJoined, primary)
-	if anchor != nil {
-		h.anchor.begin(CodeAnchorTokenWindow, codeAnchorMinWeight, anchor)
-	}
-	for _, chunk := range chunks {
-		tokenizeLowerAlnumCJKStream(chunk, func(tok string) {
-			weight := tokenCodeWeight(tok)
-			h.primary.emitCode(tok, weight)
-			if anchor != nil {
-				h.anchor.emitCode(tok, weight)
-			}
-		})
-	}
 }
 
 type textChunkHasher struct {
@@ -657,7 +626,15 @@ func (h *textChunkHasher) scan(chunks []string, width, minJoined int, set *hashS
 type relPathIndex struct {
 	byPrefix map[string][]string
 	exact    map[string]bool
+	// dirs holds every run of up to maxDirRunSegments whole directory names
+	// inside a registered path ("modules/mail" of "app/modules/mail/smtp.go").
+	// With a run it also holds every shorter run inside it.
+	dirs map[string]bool
 }
+
+// maxDirRunSegments bounds the runs kept per directory, so one absurdly deep
+// path cannot make the index grow with the square of its depth.
+const maxDirRunSegments = 16
 
 func normalizeKnownRelPath(p string) string {
 	p = strings.TrimSpace(p)
@@ -683,17 +660,18 @@ func (x *relPathIndex) add(rel string) {
 	if x.exact == nil {
 		x.exact = map[string]bool{}
 		x.byPrefix = map[string][]string{}
+		x.dirs = map[string]bool{}
 	}
-	// Register the file path and every multi-segment directory prefix (must still hold '/').
+	x.addDirRuns(norm)
+	// Register the file path and every multi-segment directory prefix (must
+	// still hold '/'). A registered path has all of its prefixes registered.
 	cur := norm
-	for {
-		if !x.exact[cur] {
-			x.exact[cur] = true
-			slash := strings.IndexByte(cur, '/')
-			if slash > 0 {
-				key := cur[:slash+1]
-				x.byPrefix[key] = append(x.byPrefix[key], cur)
-			}
+	for !x.exact[cur] {
+		x.exact[cur] = true
+		slash := strings.IndexByte(cur, '/')
+		if slash > 0 {
+			key := cur[:slash+1]
+			x.byPrefix[key] = append(x.byPrefix[key], cur)
 		}
 		last := strings.LastIndexByte(cur, '/')
 		if last <= 0 {
@@ -704,6 +682,32 @@ func (x *relPathIndex) add(rel string) {
 			break
 		}
 		cur = parent
+	}
+}
+
+// addDirRuns registers the directory runs of one normalized path. Files of a
+// known directory cost one lookup: its runs, and those of its parents, are
+// already present.
+func (x *relPathIndex) addDirRuns(norm string) {
+	for end := strings.LastIndexByte(norm, '/'); end > 0; end = strings.LastIndexByte(norm[:end], '/') {
+		dir := norm[:end]
+		if x.dirs[dir] {
+			return
+		}
+		run, segments := len(dir), 0
+		for run > 0 && segments < maxDirRunSegments {
+			run = strings.LastIndexByte(dir[:run], '/')
+			segments++
+		}
+		run++ // start of the longest run ending here
+		for run < len(dir) && !x.dirs[dir[run:]] {
+			next := strings.IndexByte(dir[run:], '/')
+			if next < 0 {
+				break // a single name is never looked up
+			}
+			x.dirs[dir[run:]] = true
+			run += next + 1
+		}
 	}
 }
 

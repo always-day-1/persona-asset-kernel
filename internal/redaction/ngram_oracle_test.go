@@ -2,7 +2,7 @@ package redaction
 
 // Reference n-gram implementations kept as differential test oracles for the
 // streaming/chunked index builders (route-12 D06, red line 3). Production
-// indexing uses ngramWindowHasher, codeDualChunkHasher and addNgramsStream.
+// indexing uses windowPlan, ngramWindowHasher and addNgramsStream.
 
 func addNgrams(tokens []string, width, minJoined int, set *hashSet) {
 	addNgramsWeighted(tokens, width, minJoined, set, func(t string) int { return len(t) })
