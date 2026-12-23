@@ -116,7 +116,7 @@ func BenchmarkHoldsDirectoryMiss(b *testing.B) {
 		}
 		x.freeze()
 		b.Run(fmt.Sprint(n), func(b *testing.B) {
-			for b.Loop() {
+			for i := 0; i < b.N; i++ {
 				x.holdsDirectory("art/charts")
 			}
 		})
@@ -126,7 +126,8 @@ func BenchmarkHoldsDirectoryMiss(b *testing.B) {
 func BenchmarkRelPathIndexBuild(b *testing.B) {
 	paths := benchmarkPaths(50000)
 	b.ReportAllocs()
-	for b.Loop() {
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
 		var x relPathIndex
 		for _, p := range paths {
 			x.add(p)
