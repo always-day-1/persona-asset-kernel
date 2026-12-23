@@ -78,6 +78,8 @@ func TestReconSeamsRefuseSplitValues(t *testing.T) {
 				"findings":      {"findings": []any{map[string]any{"claim": a}, map[string]any{"claim": b}}},
 				"behind a path": {"items": []any{"pkg/store/main.go", a, b}},
 				"behind prose":  {"items": []any{"The worker writes its result there.", a, b}},
+				"invisible cut": {"items": []any{a + "\u200b", b}},
+				"before emoji":  {"items": []any{a, b, "⚠️ 注意"}},
 			} {
 				if gluedDecoy[shape] && !decoyProof[value] {
 					continue

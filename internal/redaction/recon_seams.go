@@ -27,23 +27,27 @@ type seamText struct {
 
 // openSeams opens the natural seams of parts, whose plain join is compact. ok
 // is false when the parts cannot be judged one by one, because an escape
-// sequence or an invisible character spans two of them.
+// sequence spans two of them. An invisible character reads as nothing, as in
+// the join, and inside a part also as the hyphen it may stand for.
 func openSeams(parts []string, compact string, rel *relPathIndex) (seamText, bool) {
-	if len(parts) < 2 || strings.IndexFunc(compact, isInvisibleRune) >= 0 {
+	if len(parts) < 2 {
 		return seamText{}, false
 	}
-	plain := make([]string, len(parts))
-	for i, p := range parts {
-		plain[i] = canonicalLexical(p)
-	}
+	plain := mapParts(parts, canonicalLexical)
 	if strings.Join(plain, "") != canonicalLexical(compact) {
 		return seamText{}, false
 	}
-	width := mapParts(plain, foldCompatWidth)
+	written := [][]string{plain}
+	if strings.IndexFunc(compact, isInvisibleRune) >= 0 {
+		written = append(written, mapParts(mapParts(parts, hyphenateInvisible), canonicalLexical))
+	}
 	var out seamText
-	for _, reading := range [][]string{plain, width, mapParts(width, foldHomoglyphs)} {
-		out.path = append(out.path, joinSeams(reading, func(s seam) bool { return s.naturalForPaths(rel) }))
-		out.code = append(out.code, joinSeams(reading, seam.naturalForCode))
+	for _, plain := range written {
+		width := mapParts(plain, foldCompatWidth)
+		for _, reading := range [][]string{plain, width, mapParts(width, foldHomoglyphs)} {
+			out.path = append(out.path, joinSeams(reading, func(s seam) bool { return s.naturalForPaths(rel) }))
+			out.code = append(out.code, joinSeams(reading, seam.naturalForCode))
+		}
 	}
 	return out, true
 }

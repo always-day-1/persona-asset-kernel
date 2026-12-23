@@ -776,11 +776,12 @@ func scanStructuralValue(fp, s, key string, netCtx bool, rel *relPathIndex, ex *
 	}
 }
 
-// scanStructuralJoined scans fragments joined without a separator, on the text
-// and on its look-alike skeleton.
+// scanStructuralJoined scans fragments joined without a separator, in the same
+// readings the Gate takes of them: normalized, folded, and with a hyphen in
+// place of an invisible character.
 // Path matches that only exist because complete fields touch are dropped.
 func scanStructuralJoined(arr arrayContainer, rel *relPathIndex, ex *exemptValues, report func(string, string, string, string, ...int)) {
-	fp, s, key := arr.path, arr.compact, directMapKey(arr.path)
+	fp, key := arr.path, directMapKey(arr.path)
 	add := func(path, ruleID, category, hint string, occurrences ...int) {
 		if ruleID == "HOST_ABS_PATH_DENIED" {
 			if seams, ok := openSeams(arr.lead, arr.compact, rel); ok {
@@ -791,9 +792,15 @@ func scanStructuralJoined(arr arrayContainer, rel *relPathIndex, ex *exemptValue
 		}
 		report(path, ruleID, category, hint, occurrences...)
 	}
-	scanStructuralText(fp, s, key, false, rel, ex, add)
-	if skeleton := foldHomoglyphs(s); skeleton != s {
-		scanStructuralText(fp, skeleton, key, false, rel, ex, add)
+	scan := func(raw string) {
+		s := canonicalLexical(raw)
+		for _, reading := range append([]string{s}, foldedReadings(s)...) {
+			scanStructuralText(fp, reading, key, false, rel, ex, add)
+		}
+	}
+	scan(arr.compact)
+	if hyphenated := hyphenateInvisible(arr.compact); hyphenated != arr.compact {
+		scan(hyphenated)
 	}
 }
 
