@@ -295,9 +295,12 @@ func TestW10CrossFieldScopeClassificationAndLeaves(t *testing.T) {
 			map[string]any{"claim": "c1", "recommendation": "r1"},
 		},
 	}
-	leaves := crossFieldRewriteScope{}.leaves(draft, []redaction.RewriteFeedbackItem{item("findings[0].path", "HOST_ABS_PATH_DENIED", "plan_a_boundary")})
+	leaves := crossFieldRewriteScope{}.leaves(draft, []redaction.RewriteFeedbackItem{
+		item("findings[0].path", "HOST_ABS_PATH_DENIED", "plan_a_boundary"),
+		item("findings[0].symbol", "INTERNAL_DOMAIN_DENIED", "internal_network"),
+	})
 	want := []string{"findings[0].claim", "findings[0].evidence[0]", "findings[0].evidence[1].note", "findings[0].impact",
-		"findings[0].path", "findings[1].claim", "findings[1].recommendation"}
+		"findings[1].claim", "findings[1].recommendation"}
 	got := make([]string, 0, len(leaves))
 	for k := range leaves {
 		got = append(got, k)
@@ -322,6 +325,21 @@ func TestW10FullDraftPatchEnvelopeCoversFindingsKeepsAuthority(t *testing.T) {
 	draft["verification"] = map[string]any{"note": "kernel"}
 	draft["findings"].([]any)[1].(map[string]any)["path"] = "internal/quota/resolve.go"
 	fb := w10Feedback(t, g, draft)
+	// A forged locked anchor (findings[1].path) alongside valid claims must
+	// reject the whole patch batch with anchor_mutated.
+	forgedAnchorEnvelope := map[string]any{"patches": map[string]any{
+		"findings[0].claim":   w10CleanClaims[0],
+		"findings[1].claim":   w10CleanClaims[1],
+		"$.findings[2].claim": w10CleanClaims[2],
+		"findings[1].path":    "elsewhere/forged.go",
+	}}
+	forgedClient := &w10LLM{fn: func(int, llm.CompletionRequest, map[string]any) (string, error) {
+		return w10JSON(t, forgedAnchorEnvelope), nil
+	}}
+	if _, err := w10Worker(forgedClient).rewriteBlockedPayload(context.Background(), "", redaction.RewriteRequest{Round: 1, MaxTokens: 2048, Draft: draft, Feedback: fb, Gate: g}); !errors.Is(err, ErrRewriteFormat) || redaction.RewriteFormatReason(err) != "anchor_mutated" {
+		t.Fatalf("forged locked anchor in mixed patch must reject whole batch with anchor_mutated, got err=%v", err)
+	}
+
 	envelope := map[string]any{"patches": map[string]any{
 		"findings[0].claim":    w10CleanClaims[0],
 		"findings[1].claim":    w10CleanClaims[1],
@@ -332,7 +350,7 @@ func TestW10FullDraftPatchEnvelopeCoversFindingsKeepsAuthority(t *testing.T) {
 		"verification":         "forged",
 		"verification.note":    "forged",
 		"findings[0].severity": "P0",
-		"findings[1].path":     "elsewhere/forged.go",
+		"findings[1].path":     "internal/quota/resolve.go",
 	}}
 	client := &w10LLM{fn: func(int, llm.CompletionRequest, map[string]any) (string, error) {
 		return w10JSON(t, envelope), nil

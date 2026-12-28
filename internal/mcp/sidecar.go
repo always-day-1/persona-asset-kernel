@@ -88,6 +88,30 @@ type WorkerTiming struct {
 	AgentSessionMs int64 `json:"agent_session_ms,omitempty"`
 }
 
+// StageMetrics records pure-numeric LLM usage and wall-clock duration for one
+// in-domain L2 execution stage. Strictly content-free; private security log only.
+type StageMetrics struct {
+	Calls               int   `json:"calls"`
+	InputTokens         int   `json:"input_tokens"`
+	OutputTokens        int   `json:"output_tokens"`
+	CacheReadTokens     int   `json:"cache_read_tokens,omitempty"`
+	CacheCreationTokens int   `json:"cache_creation_tokens,omitempty"`
+	TotalTokens         int   `json:"total_tokens"`
+	DurationMs          int64 `json:"duration_ms"`
+}
+
+// WorkerStageAccounting breaks down one l2_worker_run's in-domain LLM spend by
+// stage in purely numeric fields for the private security audit log. Never
+// crosses to L1.
+type WorkerStageAccounting struct {
+	Round1         StageMetrics `json:"round1"`
+	Closure        StageMetrics `json:"closure"`
+	Recover        StageMetrics `json:"recover"`
+	Rewrite        StageMetrics `json:"rewrite"`
+	FallbackRepair StageMetrics `json:"fallback_repair"`
+	Falsifier      StageMetrics `json:"falsifier"`
+}
+
 // SidecarWorkerResult is the redacted structured payload returned by an L2 worker.
 type SidecarWorkerResult struct {
 	Payload map[string]any
@@ -100,6 +124,9 @@ type SidecarWorkerResult struct {
 	// Timing is the content-free segmented latency ledger; it is mirrored into
 	// the receipt verification.timing and the internal worker_run audit event.
 	Timing WorkerTiming `json:"-"`
+	// StageAccounting carries purely numeric per-stage token and duration
+	// counters for the private worker_run security audit log. Never crosses to L1.
+	StageAccounting *WorkerStageAccounting `json:"-"`
 	// RelPaths is the completed repo gate's immutable known-path snapshot for
 	// this one call. It lets mcp_final and the L1 structural backstop recognize
 	// genuine repository-relative paths without global mutable gate state.
@@ -712,12 +739,13 @@ func (s *Server) buildSidecarTools() []toolDef {
 					// reservationSeq is this call's own reserve number;
 					// budgetReserved distinguishes a stop before/after the
 					// budget slot was consumed.
-					reservationSeq int
-					budgetReserved bool
-					budgetRefunded bool
-					runErrorStage  string
-					runErrorPath   string
-					runTiming      WorkerTiming
+					reservationSeq     int
+					budgetReserved     bool
+					budgetRefunded     bool
+					runErrorStage      string
+					runErrorPath       string
+					runTiming          WorkerTiming
+					runStageAccounting *WorkerStageAccounting
 				)
 				emitRun := func(resultCategory, errorCode string) {
 					if emittedRunEvent || s.security == nil {
@@ -740,6 +768,9 @@ func (s *Server) buildSidecarTools() []toolDef {
 						"rewrites":         gateRewrites,
 						"fallback":         usedFallback,
 						"timing":           runTiming,
+					}
+					if runStageAccounting != nil {
+						fields["stage_accounting"] = runStageAccounting
 					}
 					if budgetRefunded {
 						fields["budget_refunded"] = true
@@ -872,6 +903,7 @@ func (s *Server) buildSidecarTools() []toolDef {
 				res, runErr := s.sidecarWorker.Run(ctx, req)
 				gateAttempts, gateRewrites, usedFallback = res.GateAttempts, res.GateRewrites, res.Fallback
 				runTiming = res.Timing
+				runStageAccounting = res.StageAccounting
 				if st, ok := ctx.Value(callBudgetStateKey{}).(*callBudgetState); ok && st != nil && res.RelPaths != nil {
 					st.relPaths = res.RelPaths
 				}

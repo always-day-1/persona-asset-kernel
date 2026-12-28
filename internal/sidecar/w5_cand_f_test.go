@@ -61,7 +61,8 @@ func TestW5_DocAgentPromptCaliberAndSubstance(t *testing.T) {
 		"scope=changed_sections", "table_metric_syntax", "card_count_scope=outermost_atomic",
 		"a 0 there never means the document has no table or card",
 		"An incremental edit summary is the deliverable, not a receipt",
-		"status labels, key decisions, table dimensions, the flow points each card shows",
+		"map every topic, entry, decision, metric, risk, or concrete action you changed to its abstract conclusion with its section_id or registered source_ref",
+		"a bare skeleton or tally is not enough",
 		"never claim to be the complete revised text or source",
 		"Paste full card source only when asked",
 		"ZERO verbatim document paragraphs",
@@ -69,6 +70,9 @@ func TestW5_DocAgentPromptCaliberAndSubstance(t *testing.T) {
 		if !strings.Contains(docSys, must) {
 			t.Fatalf("doc agent prompt missing %q", must)
 		}
+	}
+	if strings.Contains(docSys, "actual change skeleton") {
+		t.Fatalf("doc agent prompt must no longer steer toward actual change skeleton")
 	}
 }
 

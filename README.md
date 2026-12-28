@@ -60,6 +60,29 @@ flowchart LR
 | **出站脱敏门禁** | `internal/redaction/gate.go` | 字段级违规归因、单轮 `8192` token 预算重写（默认最多 `2` 轮）、中英文斜杠区分、精确代码语法/diff/凭据/源码原文防偷渡检测，复审仍违规直接 `OUTBOUND_REDACTION_BLOCKED`（fail-closed） |
 | **沙箱与桥接** | `internal/repokernel/agent_linux.go`、`agent_darwin.go`、`internal/mcp/bridge.go`、`integrations/botmux/` | Linux `bwrap`（`--unshare-all --share-net --cap-drop ALL`：共享宿主网络，凭据与控制面 Socket 不挂载）与 macOS Seatbelt `/usr/bin/sandbox-exec`（文件默认拒绝、网络放开、Unix Socket 外连仅限会话目录），全平台单会话宿主回环 relay（`127.0.0.1:0` + `sessionToken`）；BotMux `L1 ⊂ L2` 精确遮罩不变；`mcp-bridge` / `mcp.mjs` 强制校验 2 工具白名单、原始路径/域名/凭据与 `asset_ref`/`mode` 预检；`l2_worker_run` 入参含前导 `/` 路径时返回可恢复的 `PLAN_A_ABS_PATH_DENIED`（不回显原值）；守护不可达退出码 `69` |
 
+## v0.3.16 变更要点
+
+**重点是让合规结论少丢信息、少走死路。** L1 两工具契约、配置项与脱敏规则均未变，`v0.3.15` 的配置可直接沿用。
+
+- **片段拼回**：不再把命中片段挖空成 `[removed]`。模型只改写被标记的片段；若它动了片段外的文字，下一轮只收带编号的替换片段，由宿主拼回原文。
+- **停滞改道**：跨字段的路径或网络地址命中，若整稿重写没有进展，改为只修涉及的叙述字段，不增加重写轮数。
+- **元数据防篡改**：重写不得改动结论的锚点、归属与定级，也不得新增或删除；违反即拒收。未经宿主核实的结论会去掉自报的“已验证”标记。
+- **文档编辑回执**：要求 L2 逐节写清改动对应的结论与 `section_id`，只报骨架或计数不算完成。
+- **分阶段用量**：私有安全日志按六个阶段记录调用次数、Token 与耗时，不含正文，也不回传 L1。
+
+**40 族盲测（每族单次，对照 `v0.3.15`）：总体基本持平，文档类提升，研究类回退。**
+
+| 指标 | v0.3.15 | v0.3.16 候选 | 差值 |
+|---|---:|---:|---:|
+| 全部 40 族均分 | 92.53 | 92.78 | +0.25 |
+| 其中 32 个未曝光族 | 91.59 | 92.41 | +0.82 |
+| 其中 8 个已曝光族 | 96.25 | 94.25 | -2.00 |
+| 文档 / 代码 | 83.0 / 97.9 | 85.4 / 98.9 | +2.40 / +1.00 |
+| 研究 / 审查 | 94.8 / 94.4 | 93.2 / 93.6 | **-1.60** / -0.80 |
+| 非缓存 Token / p50 耗时 | 1.00× / 1.00× | 1.07× / 1.09× | +7% / +9% |
+
+研究类回退略超预设的 1.5 分上限，因此本轮**未通过全部质量门槛**。两版的出站阻断和 `[removed]` 均为 0。
+
 ## 构建、配置与验证
 
 ### 1. 构建与测试（Go 1.23 标准库零第三方依赖）
@@ -110,7 +133,7 @@ persona-asset-kernel harvest-scope --worktree /path/to/worktree --allowed script
 
 ### 2.1 安全事件与 `stats`
 
-在配置中设置 `audit.security_log`（或 `ASSET_KERNEL_SECURITY_LOG`）后，内核以 0600 私有 JSONL 记录**无原文**事件：每次 `l2_worker_run` 的模式/句柄/池/耗时/并发峰值/结果类别、每次脱敏裁决的规则类别与计数和载荷摘要哈希、原始标识拒绝、预算耗尽、熔断开启、最终外泄拒绝与池回退。日志绝不写入源码、brief、秘密或未脱敏对象键。
+在配置中设置 `audit.security_log`（或 `ASSET_KERNEL_SECURITY_LOG`）后，内核以 0600 私有 JSONL 记录**无原文**事件：每次 `l2_worker_run` 的模式/句柄/池/耗时/并发峰值/结果类别、每次脱敏裁决的规则类别与计数和载荷摘要哈希、原始标识拒绝、预算耗尽、熔断开启、最终外泄拒绝与池回退。`worker_run` 事件另附 `stage_accounting`（见 [DESIGN.md](DESIGN.md) 的分阶段用量账本）。日志绝不写入源码、brief、秘密或未脱敏对象键。
 
 ```bash
 persona-asset-kernel stats --log /var/log/persona-asset-kernel/security-events.jsonl --since 24h

@@ -80,14 +80,14 @@ func TestW2AWorkerHealsUnsafeMetadataTheGatePasses(t *testing.T) {
 	}
 }
 
-// A heal that cannot clear a root/summary hit fails closed with a diagnostic;
-// root-level values are never quarantined.
+// A heal that cannot clear a root/summary hit without salvageable findings
+// fails closed with a diagnostic; root-level values are never quarantined.
 func TestW2AUnsafeSummaryFailsClosedNeverQuarantined(t *testing.T) {
 	unsafe := "入口 class Widget { 的说明 " + w2aQuarantineCanary
 	client := &stubLLM{fn: func(req llm.CompletionRequest) (llm.CompletionResponse, error) {
 		return llm.CompletionResponse{Content: `{"status":"OK","summary":"` + unsafe + `","findings":[]}`}, nil
 	}}
-	w, req := w2aResearchWorker(t, client, map[string]any{"status": "OK", "summary": unsafe, "findings": w2aFindings(5, nil)})
+	w, req := w2aResearchWorker(t, client, map[string]any{"status": "OK", "summary": unsafe, "findings": []any{}})
 	res, err := w.Run(context.Background(), req)
 	if err == nil || err.Error() != redaction.CodeBlocked || res.Payload != nil {
 		t.Fatalf("want fail-closed zero payload, got err=%v payload=%v", err, res.Payload)
@@ -95,6 +95,49 @@ func TestW2AUnsafeSummaryFailsClosedNeverQuarantined(t *testing.T) {
 	d := gateDiagOf(t, err)
 	if d["reason"] != mcp.GateDiagReasonQuarantineDenied || d["quarantine"] != mcp.GateDiagNotAllowed {
 		t.Fatalf("summary must be refused for quarantine: %+v", d)
+	}
+}
+
+// Original r3 5-finding input: when summary stays unsafe after field-patch
+// repair (which preserves the 5 untouched clean findings), summary-only
+// quarantine delivers a PARTIAL payload with the placeholder summary, fixed
+// gap, all 5 clean findings intact, and summary_quarantined=true.
+func TestW2AUnsafeSummaryWithCleanFindingsQuarantinesSummaryToPartial(t *testing.T) {
+	unsafe := "入口 class Widget { 的说明 " + w2aQuarantineCanary
+	client := &stubLLM{fn: func(req llm.CompletionRequest) (llm.CompletionResponse, error) {
+		return llm.CompletionResponse{Content: `{"status":"OK","summary":"` + unsafe + `","findings":[]}`}, nil
+	}}
+	w, req := w2aResearchWorker(t, client, map[string]any{"status": "OK", "summary": unsafe, "findings": w2aFindings(5, nil)})
+	res, err := w.Run(context.Background(), req)
+	if err != nil {
+		t.Fatalf("summary-only violation with 5 clean findings must deliver PARTIAL, got err=%v", err)
+	}
+	if res.Payload["status"] != "PARTIAL" {
+		t.Fatalf("want PARTIAL status, got %v", res.Payload["status"])
+	}
+	if res.Payload["summary"] != summaryQuarantinePlaceholder {
+		t.Fatalf("want placeholder summary %q, got %v", summaryQuarantinePlaceholder, res.Payload["summary"])
+	}
+	findings, ok := res.Payload["findings"].([]any)
+	if !ok || len(findings) != 5 {
+		t.Fatalf("want 5 preserved clean findings, got %v", res.Payload["findings"])
+	}
+	rg, _ := res.Payload["redaction_gate"].(map[string]any)
+	if rg == nil || rg["summary_quarantined"] != true {
+		t.Fatalf("want summary_quarantined=true in redaction_gate receipt, got %+v", rg)
+	}
+	raw, _ := json.Marshal(res.Payload)
+	if !strings.Contains(string(raw), summaryQuarantineGap) {
+		t.Fatalf("fixed summary quarantine gap missing: %s", raw)
+	}
+	if strings.Contains(string(raw), w2aQuarantineCanary) || strings.Contains(string(raw), "class Widget {") {
+		t.Fatalf("unsafe summary leaked into delivered payload: %s", raw)
+	}
+	if v := redaction.New(redaction.Config{}).InspectJSON(res.Payload); !v.Passed {
+		t.Fatalf("delivered PARTIAL payload must pass frozen gate: %+v", v.AuditSummary())
+	}
+	if hits := unsafeMetadataViolations(res.Payload); len(hits) != 0 {
+		t.Fatalf("delivered PARTIAL payload must pass L1 predicate: %+v", hits)
 	}
 }
 
