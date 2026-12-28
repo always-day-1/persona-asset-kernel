@@ -475,9 +475,9 @@ func TestWPJ2RepairStillLeakingFailsClosed(t *testing.T) {
 		patches := map[string]any{}
 		for path := range requestedFields(t, req) {
 			if strings.HasPrefix(path, "gaps") {
-				patches[path] = "写入 db.internal 的记录仍待核实"
+				patches[path] = "写入 db.internal 节点 的记录未核实"
 			} else {
-				patches[path] = "修复后 " + smuggle
+				patches[path] = smuggle + " 补充"
 			}
 		}
 		raw, _ := json.Marshal(map[string]any{"patches": patches})

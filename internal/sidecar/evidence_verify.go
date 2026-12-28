@@ -187,8 +187,17 @@ func verifyFindingsMode(payload map[string]any, check anchorChecker, questions i
 		if !isObject || status == mcp.EvidenceVerified {
 			continue
 		}
-		if claimed, _ := finding["verified"].(bool); claimed {
-			finding["verified"] = false
+		revoked := false
+		if val, hasVerified := finding["verified"]; hasVerified {
+			if claimed, isBool := val.(bool); (isBool && claimed) || (!isBool && claimsPositiveVerification(val)) {
+				finding["verified"] = false
+				revoked = true
+			}
+		}
+		if stripUnverifiedClaimMarkers(finding) {
+			revoked = true
+		}
+		if revoked {
 			rep.integrity.VerifiedRevoked++
 		}
 		for _, key := range evidenceP0Keys {
@@ -265,6 +274,316 @@ func verifyCleanClaims(payload map[string]any, statuses []string) (unverified, r
 // cleanClaimsGap is the fixed, content-free gap recorded when findings assert
 // a clean result without host-verified evidence.
 const cleanClaimsGap = "结论口径缺口：部分 finding 声称健全/无缺陷/无截断等干净结论，但宿主未能核实其锚点（宿主回执 clean_claims_unverified 计数大于 0），相关覆盖条目已降为 unverified；终稿不得将其作为已证实结论。"
+
+var findingAnchorSafeKeys = map[string]bool{
+	"path": true, "lines": true, "symbol": true,
+	"sectionid": true, "blockid": true, "sourceref": true,
+	"claim": true, "summary": true, "detail": true, "details": true,
+	"evidence": true, "reason": true, "impact": true,
+	"severity": true, "priority": true, "level": true,
+	"category": true, "title": true, "description": true,
+	"snippet": true, "recommendation": true, "fix": true,
+	"file": true, "line": true, "id": true, "q": true, "question": true,
+}
+
+var (
+	selfReportedVerifiedValRX = regexp.MustCompile(`(?i)\b(?:verified|confirmed|clean|passed|pass|valid|validated|proven|proved|attested|sound|safe|ok|true|yes|checked|host[_ -]?verified|host[_ -]?checked|anchor[_ -]?verified)\b|已验证|已核实|已确认|已证实|已通过|验证通过|核实通过|健全|无缺陷|无问题`)
+	verifiedNegationRX        = regexp.MustCompile(`(?:不|非|未|并非|(?i:\bnot|\bnever|\bno longer|\bun))[\s_-]*$`)
+)
+
+var exactSelfReportedVerificationKeys = map[string]bool{
+	"verified": true, "hostverified": true, "anchorverified": true, "isverified": true,
+	"evidenceverified": true, "claimverified": true, "proofverified": true, "selfverified": true,
+	"confirmed": true, "hostconfirmed": true, "anchorconfirmed": true, "isconfirmed": true,
+	"proven": true, "hostproven": true, "anchorproven": true, "isproven": true,
+	"attested": true, "hostattested": true, "anchorattested": true, "isattested": true,
+	"validated": true, "hostvalidated": true, "anchorvalidated": true, "isvalidated": true,
+	"checkpass": true, "checkpassed": true, "auditpass": true, "auditpassed": true,
+	"hostok": true, "hostpass": true, "hostpassed": true, "hostconfirm": true,
+	"hostvalid": true, "hostattest": true, "hostprove": true,
+	"verifiedby": true, "confirmedby": true, "validatedby": true, "attestedby": true, "provenby": true,
+	"hostverifiedby": true, "anchorverifiedby": true,
+}
+
+func isExemptBusinessOrNegatedKey(name string) bool {
+	if findingAnchorSafeKeys[name] {
+		return true
+	}
+	for _, prefix := range []string{
+		"unverified", "nonverified", "notverified", "unconfirmed", "invalid",
+	} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	for _, suffix := range []string{
+		"count", "cost", "ms", "time", "duration", "rate", "ratio",
+		"size", "len", "bytes", "tokens", "num", "total",
+		"id", "url", "path", "name", "code",
+	} {
+		if strings.HasSuffix(name, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSelfReportedVerificationKey(name string) bool {
+	if isExemptBusinessOrNegatedKey(name) {
+		return false
+	}
+	return exactSelfReportedVerificationKeys[name]
+}
+
+func isSelfReportedStatusKey(name string) bool {
+	if isExemptBusinessOrNegatedKey(name) {
+		return false
+	}
+	switch name {
+	case "status", "state", "verdict", "result", "check", "proof",
+		"verification", "verify", "validation", "confirmation", "attestation":
+		return true
+	}
+	for _, suffix := range []string{"status", "verdict", "result", "state", "check"} {
+		if strings.HasSuffix(name, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func stringClaimsPositiveVerification(t string) bool {
+	for _, loc := range selfReportedVerifiedValRX.FindAllStringIndex(t, -1) {
+		if !verifiedNegationRX.MatchString(t[:loc[0]]) {
+			return true
+		}
+	}
+	return false
+}
+
+// claimsPositiveVerification reports whether v asserts positive verification.
+// Numeric values (int/int64/float64/json.Number) are NEVER treated as positive
+// verification assertions; maps/slices are walked iteratively and return true
+// only when they contain a positive verification assertion.
+func claimsPositiveVerification(v any) bool {
+	stack := []any{v}
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		switch t := cur.(type) {
+		case bool:
+			if t {
+				return true
+			}
+		case string:
+			if stringClaimsPositiveVerification(t) {
+				return true
+			}
+		case map[string]any:
+			for _, child := range t {
+				stack = append(stack, child)
+			}
+		case []any:
+			for _, child := range t {
+				stack = append(stack, child)
+			}
+		}
+	}
+	return false
+}
+
+func sliceContainsContainer(items []any) bool {
+	for _, item := range items {
+		switch item.(type) {
+		case map[string]any, []any:
+			return true
+		}
+	}
+	return false
+}
+
+type stripStackFrame struct {
+	depth        int
+	isMap        bool
+	m            map[string]any
+	s            []any
+	wasNonEmpty  bool
+	entered      bool
+	stripped     bool
+	positive     bool
+	parentFrame  int
+	parentKey    string
+	parentIdx    int
+	dropChildIdx map[int]bool
+}
+
+// stripUnverifiedClaimMarkers iteratively removes model-supplied verification
+// verdict markers from an unverified/refuted/blocked finding across arbitrary
+// JSON nesting depth (no depth cutoff, no recursion stack overflow), preserving
+// top-level canonical "verified": false plus legitimate anchor, business and
+// descriptive fields, and pruning parent containers that become empty solely
+// because markers were stripped.
+func stripUnverifiedClaimMarkers(finding map[string]any) bool {
+	if finding == nil {
+		return false
+	}
+	stack := []*stripStackFrame{{
+		depth:       0,
+		isMap:       true,
+		m:           finding,
+		wasNonEmpty: len(finding) > 0,
+		parentFrame: -1,
+	}}
+	for len(stack) > 0 {
+		curIdx := len(stack) - 1
+		f := stack[curIdx]
+		if !f.entered {
+			f.entered = true
+			if f.isMap {
+				for key, val := range f.m {
+					if f.depth == 0 && key == "verified" {
+						if b, ok := val.(bool); ok && !b {
+							continue
+						}
+					}
+					name := hostKeyName(key)
+					if isSelfReportedVerificationKey(name) {
+						if claimsPositiveVerification(val) {
+							f.positive = true
+						}
+						delete(f.m, key)
+						f.stripped = true
+						continue
+					}
+					if isSelfReportedStatusKey(name) {
+						switch typed := val.(type) {
+						case map[string]any:
+							// Descend so legitimate sibling business fields survive
+							// while nested positive assertions are stripped.
+						case []any:
+							if !sliceContainsContainer(typed) && claimsPositiveVerification(typed) {
+								delete(f.m, key)
+								f.stripped = true
+								f.positive = true
+								continue
+							}
+						default:
+							if claimsPositiveVerification(val) {
+								delete(f.m, key)
+								f.stripped = true
+								f.positive = true
+								continue
+							}
+						}
+					}
+					switch nested := val.(type) {
+					case map[string]any:
+						stack = append(stack, &stripStackFrame{
+							depth:       f.depth + 1,
+							isMap:       true,
+							m:           nested,
+							wasNonEmpty: len(nested) > 0,
+							parentFrame: curIdx,
+							parentKey:   key,
+						})
+					case []any:
+						if len(nested) > 0 {
+							stack = append(stack, &stripStackFrame{
+								depth:       f.depth + 1,
+								isMap:       false,
+								s:           nested,
+								wasNonEmpty: true,
+								parentFrame: curIdx,
+								parentKey:   key,
+							})
+						}
+					}
+				}
+			} else {
+				for i, item := range f.s {
+					switch nested := item.(type) {
+					case map[string]any:
+						stack = append(stack, &stripStackFrame{
+							depth:       f.depth + 1,
+							isMap:       true,
+							m:           nested,
+							wasNonEmpty: len(nested) > 0,
+							parentFrame: curIdx,
+							parentIdx:   i,
+						})
+					case []any:
+						if len(nested) > 0 {
+							stack = append(stack, &stripStackFrame{
+								depth:       f.depth + 1,
+								isMap:       false,
+								s:           nested,
+								wasNonEmpty: true,
+								parentFrame: curIdx,
+								parentIdx:   i,
+							})
+						}
+					}
+				}
+			}
+			continue
+		}
+
+		// Post-order: all descendants of f have completed.
+		stack = stack[:curIdx]
+		if !f.isMap && len(f.dropChildIdx) > 0 {
+			next := make([]any, 0, len(f.s)-len(f.dropChildIdx))
+			for i, item := range f.s {
+				if !f.dropChildIdx[i] {
+					next = append(next, item)
+				}
+			}
+			f.s = next
+		}
+		if f.parentFrame < 0 {
+			return f.positive
+		}
+		pf := stack[f.parentFrame]
+		if f.positive {
+			pf.positive = true
+		}
+		if !f.stripped {
+			continue
+		}
+		pf.stripped = true
+		if f.isMap {
+			emptied := f.wasNonEmpty && len(f.m) == 0
+			if pf.isMap {
+				if emptied {
+					delete(pf.m, f.parentKey)
+				}
+			} else if emptied {
+				if pf.dropChildIdx == nil {
+					pf.dropChildIdx = map[int]bool{}
+				}
+				pf.dropChildIdx[f.parentIdx] = true
+			}
+		} else {
+			emptied := f.wasNonEmpty && len(f.s) == 0
+			if pf.isMap {
+				if emptied {
+					delete(pf.m, f.parentKey)
+				} else {
+					pf.m[f.parentKey] = f.s
+				}
+			} else {
+				if emptied {
+					if pf.dropChildIdx == nil {
+						pf.dropChildIdx = map[int]bool{}
+					}
+					pf.dropChildIdx[f.parentIdx] = true
+				} else {
+					pf.s[f.parentIdx] = f.s
+				}
+			}
+		}
+	}
+	return false
+}
 
 // reconcileCoverage downgrades an "answered" self-report whose cited finding
 // the host refuted or blocked, and counts the result. Unanchored answers keep

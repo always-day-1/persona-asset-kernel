@@ -43,7 +43,7 @@ cp config.example.yaml ~/.config/persona-asset-kernel/config.yaml
 - **`domains`**：填写 `controlled_hosts`、`controlled_paths`、`repo_refs`、`doc_refs`、`document_hosts` 以及可选 `read_only_refs` / `asset_hints`。
 - **`inner_llm`**：配置组织合规内网模型池（`openai_compatible` 或 `worktree_agent`）与对应的 `api_key_env`。可选端点策略：`allowed_endpoint_hosts` 非空时只认该名单，留空时可用 `require_private_endpoint: true` 限定回环、私网与链路本地单播地址；两者都不设则行为与旧版一致。
 - **`sidecar`**：按需配置 `mode_pools`、`mode_allowed_pools`、`mode_fallback_pools`、`max_worker_calls`、`mode_max_session_seconds`、`mode_max_turns` 及 `custom_redaction_patterns`（注意：不要在固定总时长场景把 `mode_max_worker_calls.code` 设为 `2`）。
-- **`audit.security_log`**（可选，也可用 `ASSET_KERNEL_SECURITY_LOG`）：开启 0600 私有无原文安全审计日志。
+- **`audit.security_log`**（可选，也可用 `ASSET_KERNEL_SECURITY_LOG`）：开启 0600 私有无原文安全审计日志，其中 `worker_run` 事件含分阶段 Token 与耗时。
 
 ---
 

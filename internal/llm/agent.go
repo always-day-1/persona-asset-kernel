@@ -60,11 +60,17 @@ type anthropicUsage struct {
 }
 
 func (usage anthropicUsage) tokens() TokenUsage {
-	return TokenUsage{
-		PromptTokens: usage.InputTokens, CompletionTokens: usage.OutputTokens,
-		CacheReadTokens: usage.CacheRead, CacheCreationTokens: usage.CacheCreation,
-		TotalTokens: usage.InputTokens + usage.OutputTokens + usage.CacheRead + usage.CacheCreation,
+	u := TokenUsage{
+		PromptTokens:        max(0, usage.InputTokens),
+		CompletionTokens:    max(0, usage.OutputTokens),
+		CacheReadTokens:     max(0, usage.CacheRead),
+		CacheCreationTokens: max(0, usage.CacheCreation),
 	}
+	saturatingAddInt(&u.TotalTokens, u.PromptTokens)
+	saturatingAddInt(&u.TotalTokens, u.CompletionTokens)
+	saturatingAddInt(&u.TotalTokens, u.CacheReadTokens)
+	saturatingAddInt(&u.TotalTokens, u.CacheCreationTokens)
+	return u
 }
 
 // AgentMount is one host path the sandbox launcher binds.
@@ -255,11 +261,7 @@ func parseAgentStreamWithWorkDir(raw []byte, workDir string) agentStream {
 		case "assistant":
 			stream.Turns++
 			used := event.Message.Usage.tokens()
-			stream.Usage.PromptTokens += used.PromptTokens
-			stream.Usage.CompletionTokens += used.CompletionTokens
-			stream.Usage.CacheReadTokens += used.CacheReadTokens
-			stream.Usage.CacheCreationTokens += used.CacheCreationTokens
-			stream.Usage.TotalTokens += used.TotalTokens
+			addTokenUsage(&stream.Usage, used)
 			stream.note(event.Message.Model)
 			for _, blk := range event.Message.Content {
 				switch blk.Type {
@@ -602,11 +604,15 @@ func (r *modelRelay) transientUpstream() (int, time.Duration, bool) {
 }
 
 func addTokenUsage(dst *TokenUsage, u TokenUsage) {
-	dst.PromptTokens += u.PromptTokens
-	dst.CompletionTokens += u.CompletionTokens
-	dst.CacheReadTokens += u.CacheReadTokens
-	dst.CacheCreationTokens += u.CacheCreationTokens
-	dst.TotalTokens += u.TotalTokens
+	if dst == nil {
+		return
+	}
+	u = normalizeTokenUsage(u)
+	saturatingAddInt(&dst.PromptTokens, u.PromptTokens)
+	saturatingAddInt(&dst.CompletionTokens, u.CompletionTokens)
+	saturatingAddInt(&dst.CacheReadTokens, u.CacheReadTokens)
+	saturatingAddInt(&dst.CacheCreationTokens, u.CacheCreationTokens)
+	saturatingAddInt(&dst.TotalTokens, u.TotalTokens)
 }
 
 // relayUsageTap extracts token counters from forwarded /v1/messages responses

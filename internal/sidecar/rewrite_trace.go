@@ -24,6 +24,7 @@ const (
 	rewriteModeFullDraftCrossField = "full_draft_cross_field"
 	rewriteModePatchBoundary       = "patch_boundary"
 	rewriteModePatchFullLeaf       = "patch_full_leaf"
+	rewriteModePatchSeam           = "patch_seam"
 )
 
 // rewriteTrace carries the closed telemetry of one rewrite completion. It is

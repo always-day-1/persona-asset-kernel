@@ -35,9 +35,12 @@ func TestWPEPartialDeterministicRepairMixedRules(t *testing.T) {
 	if !ok {
 		t.Fatal("expected eligible fields to be repaired partially")
 	}
+	// v0.3.16-clean: N-gram token-smuggle fields are NOT pre-emptively hollowed
+	// with [removed] in deterministic repair; they proceed to nonce-marked
+	// semantic rewriting while lossless path normalization still runs.
 	first, _ := getJSONFieldString(out, "findings[0].claim")
-	if first != "ab [removed] fghij" {
-		t.Fatalf("span field not normalized: %q", first)
+	if first != "abcdefghij" {
+		t.Fatalf("span field must stay intact for nonce-marked semantic rewrite, got: %q", first)
 	}
 	summary, _ := getJSONFieldString(out, "summary")
 	if strings.Contains(summary, "/api/") || !strings.Contains(summary, "api") {

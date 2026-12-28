@@ -61,6 +61,37 @@ flowchart TB
 | **Doc 受控引擎** | `internal/dockernel/sidecar_bridge.go`, `operation.go`, `readback.go`, `skeleton.go` | 逐节提交前先通过全文内存预检和出站门禁。每次 Patch 前核验 `ConditionalWrite`，仅有 `RevisionCheckedWrite` 时禁止写入。操作键绑定文档、章节、预期版本、模式和内容。写前版本变化或明确的锁冲突只在目标节和保护节内容均符合预期时允许刷新，最多两次。逐节确认后再按最终写入版本回读全文，复核目标节与保护节，并对同一快照执行全文质量检查。公开摘要截断时不能判定全文通过。 |
 | **出站脱敏门禁** | `internal/redaction/gate.go`, `index.go`, `rules.go` | 源码与数据文件全量指纹（无文件数上限，64 位哈希有序集合 + 12-byte 锚点子串索引，单文件 4 MiB、单次 256 MiB 读盘预算，跳过二进制）；数据与轨迹记录命中归入 `raw_trace`；内置 `business_identifier` 规则（标签实体 ID、12 位以上裸数字、版本化资源键、密钥形态令牌）与宿主 `custom_redaction_patterns`（`custom_pattern`）；检测围栏代码块、diff hunk、代码语法特征、宿主机绝对路径（中英文斜杠安全，放行 `策略/capture/fail` 等业务斜杠）、URL/邮箱/IPv4/凭据/长十六进制 ID、源码与文档逐字摘录（窗口/滑动匹配）及防偷渡规则；违规给出精确 JSON `field_path` 与 `rule_id`，以 `8192` token 预算触发 L2 自愈重写（默认最多 `2` 轮），耗尽仍违规直接返回 `OUTBOUND_REDACTION_BLOCKED` |
 
+## 出站重写与分阶段用量账本
+
+重写只负责把被拦字段改到合规，不负责放行：每一版候选都重新经过同一个 `OutboundRedactionGate`，轮数上限不变。以下策略只决定“下一轮让模型改什么”。
+
+```mermaid
+flowchart LR
+    B["门禁拦截"] --> M["标记命中片段，只改片段"]
+    B --> S["跨字段命中：定位或整稿重写"]
+    M -->|"片段外文字被改"| P["只收编号片段，宿主拼回"]
+    S -->|"路径/网络类无进展"| T["只修涉及的叙述字段"]
+    M --> C["核对锚点与元数据"]
+    P --> C
+    S --> C
+    T --> C
+    C -->|"未变"| G["门禁复审"]
+    C -->|"被改动"| R["拒收该候选"]
+```
+
+*图 2：所有改写路径汇到同一处核对，再回到同一道门禁。*
+
+| 环节 | 行为 | 不变量 |
+|---|---|---|
+| 本地修复 | 只做凭据占位、绝对路径相对化与斜杠归一 | 不再把命中片段替换为 `[removed]` |
+| 片段标记 | 用每次请求的随机标记圈出命中片段 | 片段外文字须逐字保留，仅容许边缘空白与连接标点调整 |
+| 片段拼回 | 片段外文字被改后，改收编号片段并由宿主拼回 | 编号缺失、重复、留空、占位或复述邻文时整批拒绝 |
+| 停滞改道 | 路径或网络类命中在整稿重写后无进展，或换池后仍在，改修局部叙述字段 | 只用既有轮次；找不到可靠目标时回到原路径 |
+| 锚点与元数据 | `path`、`lines`、`symbol`、`block_id`、`section_id`、`source_ref` 及非叙述字段只读 | 改动、增删即拒收；元数据自身违规时直接拦截，不改写 |
+| 自报验证 | 未经宿主核实的结论去掉各层级的“已验证”标记 | 保留 `verified: false` 与业务字段 |
+
+启用 `audit.security_log` 后，每条 `worker_run` 事件附带 `stage_accounting`，记录每个阶段的 `calls`、输入、输出、缓存与总 Token 及 `duration_ms`。六个阶段为 `round1`、`closure`、`recover`、`rewrite`、`fallback_repair`、`falsifier`，其中 `closure` 与 `falsifier` 为预留，当前恒为 0。模型调用失败重试的用量一并计入。账本只有数字，不含正文，也不会返回给 L1。
+
 ## 2 工具协议与配置契约
 
 ### 工具输入与权限矩阵
@@ -112,7 +143,7 @@ sequenceDiagram
     Daemon-->>Host: 返回结果与 worker_budget
 ```
 
-*图 2：Persona 与 BotMux 复用同一常驻 `l1.sock` 协议面，宿主本体无需改动代码。*
+*图 3：Persona 与 BotMux 复用同一常驻 `l1.sock` 协议面，宿主本体无需改动代码。*
 
 - **Persona 扩展**：[persona-extension.json](persona-extension.json)（版本与 `internal/version` 单一来源一致）直接声明 `persona-asset-kernel mcp-bridge --socket-env ASSET_KERNEL_L1_SOCKET` 与 `allow: ["list_assets", "l2_worker_run"]`，通过 [prompts/instructions.md](prompts/instructions.md) 与 [skills/asset-kernel/SKILL.md](skills/asset-kernel/SKILL.md) 约束调用习惯。
 - **BotMux 插件**：[integrations/botmux/index.mjs](integrations/botmux/index.mjs) 在 `beforeAgentSpawn` 中为 `claude-code`、`codex`、`antigravity`、`pi` 构造精准遮罩——Linux 使用 `bwrap --dev-bind / / --unshare-pid --proc /proc --die-with-parent`，macOS 使用 `/usr/bin/sandbox-exec` Seatbelt Profile（隐藏受控路径、受控凭据、受控环境变量、插件配置与 `l2.sock`，仅开放 `l1.sock`），并保留全部 BotMux PR #5143 护栏（`PROTECTED_BOTMUX_ENV_KEYS`、内容寻址快照校验与宿主冲突 fail-closed 自检）。

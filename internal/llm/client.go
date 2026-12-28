@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"math"
 	"math/rand"
 	"net/http"
 	"os"
@@ -58,6 +59,37 @@ type TokenUsage struct {
 	PromptTokens        int `json:"prompt_tokens,omitempty"`
 	CompletionTokens    int `json:"completion_tokens,omitempty"`
 	TotalTokens         int `json:"total_tokens,omitempty"`
+}
+
+func saturatingAddInt(dst *int, delta int) {
+	if dst == nil || delta <= 0 {
+		return
+	}
+	if *dst > math.MaxInt-delta {
+		*dst = math.MaxInt
+		return
+	}
+	*dst += delta
+}
+
+// normalizeTokenUsage rejects negative counts field-by-field and saturates
+// derived TotalTokens at math.MaxInt so no negative or wrapped count can
+// corrupt retry or stage totals.
+func normalizeTokenUsage(u TokenUsage) TokenUsage {
+	out := TokenUsage{
+		CacheReadTokens:     max(0, u.CacheReadTokens),
+		CacheCreationTokens: max(0, u.CacheCreationTokens),
+		PromptTokens:        max(0, u.PromptTokens),
+		CompletionTokens:    max(0, u.CompletionTokens),
+		TotalTokens:         max(0, u.TotalTokens),
+	}
+	if out.TotalTokens == 0 {
+		saturatingAddInt(&out.TotalTokens, out.PromptTokens)
+		saturatingAddInt(&out.TotalTokens, out.CompletionTokens)
+		saturatingAddInt(&out.TotalTokens, out.CacheReadTokens)
+		saturatingAddInt(&out.TotalTokens, out.CacheCreationTokens)
+	}
+	return out
 }
 
 // CompletionResponse is returned by an inner_llm pool.
@@ -230,11 +262,12 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 	}
 	start := time.Now()
 	var (
-		resp     CompletionResponse
-		err      error
-		attempts int
-		failed   int
-		proofs   []attemptProof
+		resp       CompletionResponse
+		totalUsage TokenUsage
+		err        error
+		attempts   int
+		failed     int
+		proofs     []attemptProof
 	)
 	maxAttempts := 3
 	kind := pool.Kind
@@ -291,6 +324,8 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 			case "command":
 				resp, err = r.callCommand(ctxA, poolName, pool, req, maxTokens)
 			}
+			resp.Usage = normalizeTokenUsage(resp.Usage)
+			addTokenUsage(&totalUsage, resp.Usage)
 		}
 		feedback := ""
 		if err == nil && req.FormatFeedback != nil {
@@ -364,6 +399,7 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (Completio
 			break
 		}
 	}
+	resp.Usage = totalUsage
 	resp.DurationMs = time.Since(start).Milliseconds()
 	resp.Attempts = attempts
 	resp.FailedAttempts = failed
@@ -706,22 +742,32 @@ func (r *Router) callOpenAICompatible(ctx context.Context, poolName string, pool
 		return CompletionResponse{}, fmt.Errorf("decode inner_llm response: %w", err)
 	}
 	audit.UpstreamID = parsed.ID
+	usage := TokenUsage{
+		PromptTokens:     parsed.Usage.PromptTokens,
+		CompletionTokens: parsed.Usage.CompletionTokens,
+		TotalTokens:      parsed.Usage.TotalTokens,
+	}
 	if len(parsed.Choices) == 0 {
-		return CompletionResponse{}, errors.New("inner_llm returned zero choices")
+		return CompletionResponse{
+			Pool:  poolName,
+			Model: pool.Model,
+			Usage: usage,
+		}, errors.New("inner_llm returned zero choices")
 	}
 	if msg := parsed.Choices[0].Message; msg.Content == "" && msg.ReasoningContent != "" {
-		return CompletionResponse{}, errThinkingExhausted(parsed.Choices[0].FinishReason)
+		return CompletionResponse{
+			Pool:         poolName,
+			Model:        pool.Model,
+			FinishReason: parsed.Choices[0].FinishReason,
+			Usage:        usage,
+		}, errThinkingExhausted(parsed.Choices[0].FinishReason)
 	}
 	return CompletionResponse{
 		Pool:         poolName,
 		Model:        pool.Model,
 		Content:      parsed.Choices[0].Message.Content,
 		FinishReason: parsed.Choices[0].FinishReason,
-		Usage: TokenUsage{
-			PromptTokens:     parsed.Usage.PromptTokens,
-			CompletionTokens: parsed.Usage.CompletionTokens,
-			TotalTokens:      parsed.Usage.TotalTokens,
-		},
+		Usage:        usage,
 	}, nil
 }
 
@@ -763,7 +809,7 @@ func parseOpenAISSE(r io.Reader, poolName, model string, audit *CallAudit) (Comp
 		if audit.UpstreamID == "" && ev.ID != "" {
 			audit.UpstreamID = ev.ID
 		}
-		if ev.Usage != nil && ev.Usage.TotalTokens > 0 {
+		if ev.Usage != nil && (ev.Usage.TotalTokens > 0 || ev.Usage.PromptTokens > 0 || ev.Usage.CompletionTokens > 0) {
 			usage = TokenUsage{
 				PromptTokens:     ev.Usage.PromptTokens,
 				CompletionTokens: ev.Usage.CompletionTokens,
@@ -789,7 +835,12 @@ func parseOpenAISSE(r io.Reader, poolName, model string, audit *CallAudit) (Comp
 		return CompletionResponse{}, errors.New("inner_llm sse stream returned zero chunks")
 	}
 	if content.Len() == 0 && reasoningChunks > 0 {
-		return CompletionResponse{}, errThinkingExhausted(finishReason)
+		return CompletionResponse{
+			Pool:         poolName,
+			Model:        model,
+			FinishReason: finishReason,
+			Usage:        usage,
+		}, errThinkingExhausted(finishReason)
 	}
 	return CompletionResponse{
 		Pool:         poolName,
@@ -890,10 +941,20 @@ func (r *Router) callAnthropicMessages(ctx context.Context, poolName string, poo
 		}
 	}
 	if sb.Len() == 0 && thinkingBlocks > 0 {
-		return CompletionResponse{}, errThinkingExhausted(parsed.StopReason)
+		return CompletionResponse{
+			Pool:         poolName,
+			Model:        pool.Model,
+			FinishReason: parsed.StopReason,
+			Usage:        parsed.Usage.tokens(),
+		}, errThinkingExhausted(parsed.StopReason)
 	}
 	if sb.Len() == 0 {
-		return CompletionResponse{}, errors.New("inner_llm returned empty content")
+		return CompletionResponse{
+			Pool:         poolName,
+			Model:        pool.Model,
+			FinishReason: parsed.StopReason,
+			Usage:        parsed.Usage.tokens(),
+		}, errors.New("inner_llm returned empty content")
 	}
 	return CompletionResponse{
 		Pool:         poolName,
@@ -975,10 +1036,20 @@ func parseAnthropicSSE(r io.Reader, poolName, model string, audit *CallAudit) (C
 		return CompletionResponse{}, fmt.Errorf("read inner_llm anthropic sse: %w", err)
 	}
 	if content.Len() == 0 && thinkingDeltas > 0 {
-		return CompletionResponse{}, errThinkingExhausted(stopReason)
+		return CompletionResponse{
+			Pool:         poolName,
+			Model:        model,
+			FinishReason: stopReason,
+			Usage:        usage.tokens(),
+		}, errThinkingExhausted(stopReason)
 	}
 	if events == 0 || content.Len() == 0 {
-		return CompletionResponse{}, errors.New("inner_llm anthropic sse returned empty content")
+		return CompletionResponse{
+			Pool:         poolName,
+			Model:        model,
+			FinishReason: stopReason,
+			Usage:        usage.tokens(),
+		}, errors.New("inner_llm anthropic sse returned empty content")
 	}
 	return CompletionResponse{
 		Pool:         poolName,
