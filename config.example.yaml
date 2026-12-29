@@ -50,10 +50,22 @@ domains:
   # Cloud-document host suffixes whose bare mention never crosses to L1.
   document_hosts:
     - "docs.internal.example.com"
+  # Optional per-document explicit section ID deny list (unioned with
+  # provider-reported outline protected flags; subtree inheritance applies).
+  # Keys must be explicit doc IDs listed in controlled_docs; title prefixes
+  # and allowlists are unsupported. Any configured section ID absent from the
+  # document outline fails closed with DOC_PROTECTED_SECTION_MISSING.
+  # doc_protected_sections:
+  #   example-doc:
+  #     - "sec_audit_anchor"
 
 providers:
-  # Local sandbox or external JSON CLI document bridge implementing optimistic
-  # revision locking, protected-section immutability, and readback verification.
+  # External JSON CLI document adapter implementing the vendor-neutral
+  # CommandDocProvider contract (see docs/doc-provider-contract.md and
+  # `go test -run TestDocProviderConformance ./internal/dockernel`):
+  # required core-read (doc_meta, doc_outline, doc_read_section), optional
+  # batch-read (doc_read_snapshot), and capability-gated write (doc_patch
+  # with conditional_write CAS + persistent opaque operation_id replay).
   doc:
     type: "command"
     command: "/usr/local/bin/example-doc-provider"
