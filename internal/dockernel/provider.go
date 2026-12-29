@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -240,6 +241,14 @@ func (p *CommandDocProvider) call(ctx context.Context, action string, params map
 			return errIncomplete
 		case "DOC_SECTION_NOT_FOUND", "DOC_BLOCK_IDENTITY_INVALID":
 			return errIdentity
+		case CodeWriteDisabled:
+			return errWriteDisabled
+		case CodeOperationConflict:
+			return errOperationConflict
+		case CodeBlockUnsupported:
+			return errBlockUnsupported
+		case CodePatchTooLarge:
+			return errPatchTooLarge
 		}
 		if code := knownProviderCode(env.ErrorCode); code != "" {
 			// Keep the stable code for in-process classification but never copy
@@ -263,13 +272,22 @@ func (p *CommandDocProvider) Outline(ctx context.Context, docID string) ([]Outli
 	return p.outlineAt(ctx, docID, "")
 }
 
+var truncationPlaceholderRX = regexp.MustCompile(`(?i)</?(?:excerpt|page_truncated|truncated|next_page_token)(?:\s[^>]*)?/?>`)
+
+func hasTruncationPlaceholder(text string) bool {
+	return text != "" && truncationPlaceholderRX.MatchString(text)
+}
+
 func (p *CommandDocProvider) outlineAt(ctx context.Context, docID, revision string) ([]OutlineNode, error) {
 	var out struct {
-		DocID     string        `json:"doc_id"`
-		Revision  string        `json:"revision"`
-		Complete  bool          `json:"complete"`
-		Truncated bool          `json:"truncated"`
-		Outline   []OutlineNode `json:"outline"`
+		DocID         string        `json:"doc_id"`
+		Revision      string        `json:"revision"`
+		Complete      bool          `json:"complete"`
+		Truncated     bool          `json:"truncated"`
+		HasMore       bool          `json:"has_more"`
+		NextPageToken string        `json:"next_page_token"`
+		PageToken     string        `json:"page_token"`
+		Outline       []OutlineNode `json:"outline"`
 	}
 	if err := p.call(ctx, "doc_outline", map[string]any{"doc_id": docID, "expected_revision": revision}, &out); err != nil {
 		return nil, err
@@ -277,17 +295,75 @@ func (p *CommandDocProvider) outlineAt(ctx context.Context, docID, revision stri
 	if revision != "" && out.Revision != revision {
 		return nil, errBaseChanged
 	}
-	if !out.Complete || out.Truncated || out.DocID != docID {
+	if !out.Complete || out.Truncated || out.HasMore ||
+		strings.TrimSpace(out.NextPageToken) != "" || strings.TrimSpace(out.PageToken) != "" ||
+		out.DocID != docID {
 		return nil, errIncomplete
+	}
+	seen := make(map[string]bool, len(out.Outline))
+	for _, node := range out.Outline {
+		if hasTruncationPlaceholder(node.Heading) || hasTruncationPlaceholder(node.SectionID) {
+			return nil, errIncomplete
+		}
+		if strings.TrimSpace(node.SectionID) == "" || seen[node.SectionID] || node.Level < 1 {
+			return nil, errIdentity
+		}
+		seen[node.SectionID] = true
 	}
 	return out.Outline, nil
 }
 
 func (k *Kernel) outlineAt(ctx context.Context, docID, revision string) ([]OutlineNode, error) {
+	var (
+		outline []OutlineNode
+		err     error
+	)
 	if provider, ok := k.provider.(*CommandDocProvider); ok {
-		return provider.outlineAt(ctx, docID, revision)
+		outline, err = provider.outlineAt(ctx, docID, revision)
+	} else {
+		outline, err = k.provider.Outline(ctx, docID)
 	}
-	return k.provider.Outline(ctx, docID)
+	if err != nil {
+		return nil, err
+	}
+	return k.applyConfiguredProtection(docID, outline)
+}
+
+func (k *Kernel) configuredProtectedSections(docID string) []string {
+	if k == nil || k.cfg == nil || len(k.cfg.Domains.DocProtectedSections) == 0 {
+		return nil
+	}
+	return k.cfg.Domains.DocProtectedSections[docID]
+}
+
+// applyConfiguredProtection unions domains.doc_protected_sections[docID] into
+// the provider outline without ever clearing provider-reported Protected flags.
+// Any configured section ID absent from the outline fails closed.
+func (k *Kernel) applyConfiguredProtection(docID string, outline []OutlineNode) ([]OutlineNode, error) {
+	denyIDs := k.configuredProtectedSections(docID)
+	if len(denyIDs) == 0 {
+		return outline, nil
+	}
+	out := make([]OutlineNode, len(outline))
+	copy(out, outline)
+	indexByID := make(map[string]int, len(out))
+	for i, node := range out {
+		if strings.TrimSpace(node.SectionID) == "" {
+			return nil, errIdentity
+		}
+		if _, dup := indexByID[node.SectionID]; dup {
+			return nil, errIdentity
+		}
+		indexByID[node.SectionID] = i
+	}
+	for _, id := range denyIDs {
+		idx, ok := indexByID[id]
+		if !ok {
+			return nil, fmt.Errorf("%w: %s", errProtectedSectionMissing, id)
+		}
+		out[idx].Protected = true
+	}
+	return out, nil
 }
 
 func (p *CommandDocProvider) Meta(ctx context.Context, docID string) (DocMeta, error) {
@@ -328,19 +404,44 @@ func (p *CommandDocProvider) ReadSection(ctx context.Context, docID, sectionID s
 	return snap.Content, err
 }
 
-var errIncomplete = errors.New("DOC_SNAPSHOT_INCOMPLETE")
-var errIdentity = errors.New("DOC_BLOCK_IDENTITY_INVALID")
+var (
+	errIncomplete              = errors.New("DOC_SNAPSHOT_INCOMPLETE")
+	errIdentity                = errors.New("DOC_BLOCK_IDENTITY_INVALID")
+	errWriteDisabled           = errors.New(CodeWriteDisabled)
+	errOperationConflict       = errors.New(CodeOperationConflict)
+	errBlockUnsupported        = errors.New(CodeBlockUnsupported)
+	errProtectedSectionMissing = errors.New(CodeProtectedSectionMissing)
+	errPatchTooLarge           = errors.New(CodePatchTooLarge)
+)
+
+func boolPtr(v bool) *bool { return &v }
+
+func cloneBoolPtr(v *bool) *bool {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	return &cp
+}
+
+func canPatchExplicitFalse(v *bool) bool { return v != nil && !*v }
+func canPatchExplicitTrue(v *bool) bool  { return v != nil && *v }
 
 type sectionSnapshot struct {
-	DocID       string          `json:"doc_id"`
-	SectionID   string          `json:"section_id"`
-	Revision    string          `json:"revision"`
-	Content     string          `json:"content"`
-	Blocks      json.RawMessage `json:"blocks"`
-	Complete    bool            `json:"complete"`
-	Truncated   bool            `json:"truncated"`
-	SourceBytes *int            `json:"source_bytes"`
-	CanPatch    bool            `json:"can_patch,omitempty"`
+	DocID         string          `json:"doc_id"`
+	SectionID     string          `json:"section_id"`
+	Revision      string          `json:"revision"`
+	Content       string          `json:"content"`
+	Blocks        json.RawMessage `json:"blocks"`
+	Complete      bool            `json:"complete"`
+	Truncated     bool            `json:"truncated"`
+	HasMore       bool            `json:"has_more,omitempty"`
+	NextPageToken string          `json:"next_page_token,omitempty"`
+	PageToken     string          `json:"page_token,omitempty"`
+	SourceBytes   *int            `json:"source_bytes"`
+	// CanPatch is tri-state: nil (omitted/unknown, backward compatible),
+	// explicit true, or explicit false (rejected with DOC_BLOCK_UNSUPPORTED).
+	CanPatch *bool `json:"can_patch,omitempty"`
 }
 
 func (p *CommandDocProvider) snapshot(ctx context.Context, docID, sectionID, revision string) (sectionSnapshot, error) {
@@ -364,7 +465,10 @@ func validSnapshot(out sectionSnapshot, docID, sectionID, revision string) (sect
 	var blocks []struct {
 		ID string `json:"block_id"`
 	}
-	if !out.Complete || out.Truncated || out.SourceBytes == nil || *out.SourceBytes != len(out.Content) ||
+	if !out.Complete || out.Truncated || out.HasMore ||
+		strings.TrimSpace(out.NextPageToken) != "" || strings.TrimSpace(out.PageToken) != "" ||
+		hasTruncationPlaceholder(out.Content) ||
+		out.SourceBytes == nil || *out.SourceBytes != len(out.Content) ||
 		json.Unmarshal(out.Blocks, &blocks) != nil || len(blocks) == 0 || blocks[0].ID != sectionID {
 		return sectionSnapshot{}, errIncomplete
 	}
@@ -380,21 +484,35 @@ func validSnapshot(out sectionSnapshot, docID, sectionID, revision string) (sect
 
 var errBatchUnsupported = errors.New("DOC_BATCH_READ_UNSUPPORTED")
 
+func isUnsupportedBatchError(err error) bool {
+	if err == nil {
+		return false
+	}
+	head, _, _ := strings.Cut(strings.TrimSpace(err.Error()), ":")
+	return head == "UNSUPPORTED_ACTION" || head == "UNSUPPORTED_OP"
+}
+
 // snapshotAll reads every section of one pinned revision in a single
 // optional doc_read_snapshot call. Adapters that do not implement it answer
-// UNSUPPORTED_ACTION once; the provider then stays on per-section reads.
+// UNSUPPORTED_ACTION or UNSUPPORTED_OP once; the provider then stays on
+// per-section reads. Transient or incomplete batch failures are NOT negatively
+// cached and discard all batch sections.
 func (p *CommandDocProvider) snapshotAll(ctx context.Context, docID, revision string) (map[string]sectionSnapshot, error) {
 	if revision == "" || p.noBatch.Load() {
 		return nil, errBatchUnsupported
 	}
 	var out struct {
-		DocID    string            `json:"doc_id"`
-		Revision string            `json:"revision"`
-		Complete bool              `json:"complete"`
-		Sections []sectionSnapshot `json:"sections"`
+		DocID         string            `json:"doc_id"`
+		Revision      string            `json:"revision"`
+		Complete      bool              `json:"complete"`
+		Truncated     bool              `json:"truncated"`
+		HasMore       bool              `json:"has_more"`
+		NextPageToken string            `json:"next_page_token"`
+		PageToken     string            `json:"page_token"`
+		Sections      []sectionSnapshot `json:"sections"`
 	}
 	if err := p.call(ctx, "doc_read_snapshot", map[string]any{"doc_id": docID, "expected_revision": revision}, &out); err != nil {
-		if code := err.Error(); strings.HasPrefix(code, "UNSUPPORTED_ACTION") || strings.HasPrefix(code, "UNSUPPORTED_OP") {
+		if isUnsupportedBatchError(err) {
 			p.noBatch.Store(true)
 			return nil, errBatchUnsupported
 		}
@@ -403,7 +521,8 @@ func (p *CommandDocProvider) snapshotAll(ctx context.Context, docID, revision st
 	if out.DocID != docID || out.Revision != revision {
 		return nil, errBaseChanged
 	}
-	if !out.Complete {
+	if !out.Complete || out.Truncated || out.HasMore ||
+		strings.TrimSpace(out.NextPageToken) != "" || strings.TrimSpace(out.PageToken) != "" {
 		return nil, errIncomplete
 	}
 	all := make(map[string]sectionSnapshot, len(out.Sections))
@@ -421,9 +540,16 @@ func (p *CommandDocProvider) snapshotAll(ctx context.Context, docID, revision st
 }
 
 func (k *Kernel) snapshotAll(ctx context.Context, docID, revision string) (map[string]sectionSnapshot, error) {
+	if revision == "" {
+		return nil, errBatchUnsupported
+	}
+	if cmd, ok := k.provider.(*CommandDocProvider); ok && cmd.noBatch.Load() {
+		return nil, errBatchUnsupported
+	}
 	if provider, ok := k.provider.(interface {
 		snapshotAll(context.Context, string, string) (map[string]sectionSnapshot, error)
 	}); ok {
+		k.addProviderRead(1)
 		return provider.snapshotAll(ctx, docID, revision)
 	}
 	return nil, errBatchUnsupported

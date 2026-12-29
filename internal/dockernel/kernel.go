@@ -38,7 +38,9 @@ func New(cfg *config.Config, provider DocProvider, llmClient llm.Client) *Kernel
 	}
 }
 
-// Outline returns section structure from the configured DocProvider.
+// Outline returns section structure from the configured DocProvider with
+// domains.doc_protected_sections unioned in (failing closed if a configured
+// protected section ID is missing from the outline).
 func (k *Kernel) Outline(ctx context.Context, docID string) ([]OutlineNode, error) {
 	if strings.TrimSpace(docID) == "" {
 		return nil, errors.New("doc_id is required")
@@ -46,7 +48,11 @@ func (k *Kernel) Outline(ctx context.Context, docID string) ([]OutlineNode, erro
 	if k.provider == nil {
 		return nil, errors.New("DOC_PROVIDER_UNCONFIGURED")
 	}
-	return k.provider.Outline(ctx, docID)
+	outline, err := k.provider.Outline(ctx, docID)
+	if err != nil {
+		return nil, err
+	}
+	return k.applyConfiguredProtection(docID, outline)
 }
 
 // Meta returns document metadata from the configured DocProvider.
@@ -98,6 +104,9 @@ func (k *Kernel) Patch(ctx context.Context, req PatchRequest) (PatchResult, erro
 	}
 	outline, err := k.outlineAt(ctx, req.DocID, meta.Revision)
 	if err != nil {
+		if errors.Is(err, errProtectedSectionMissing) {
+			return PatchResult{}, err
+		}
 		return beforeWriteError(errors.New(snapshotError(err)))
 	}
 	allowed := map[string]bool{req.SectionID: true}
@@ -110,9 +119,15 @@ func (k *Kernel) Patch(ctx context.Context, req PatchRequest) (PatchResult, erro
 	if err != nil {
 		return beforeWriteError(errors.New(snapshotError(err)))
 	}
+	if meta.ConditionalWrite && canPatchExplicitFalse(snap.CanPatch) {
+		return PatchResult{DocID: req.DocID, SectionID: req.SectionID, ErrorCode: CodeBlockUnsupported}, errBlockUnsupported
+	}
 	pinned := pinSections(outline, map[string]string{req.SectionID: snap.Content}, map[string]json.RawMessage{req.SectionID: snap.Blocks})
 	base, err := k.captureBaseline(ctx, req.DocID, req.ExpectedRevision, meta, outline, pinned, allowed)
 	if err != nil {
+		if errors.Is(err, errProtectedSectionMissing) {
+			return PatchResult{}, err
+		}
 		if meta.ConditionalWrite || !meta.RevisionCheckedWrite {
 			return PatchResult{}, errors.New(snapshotError(err))
 		}

@@ -242,6 +242,12 @@ type DomainsConfig struct {
 	// DocumentHosts are cloud-document host suffixes whose bare mention never
 	// crosses to L1; URLs of any scheme are refused regardless.
 	DocumentHosts []string `json:"document_hosts,omitempty"`
+	// DocProtectedSections maps an explicit controlled_docs ID to an explicit
+	// list of section IDs that the kernel always treats as protected (unioned
+	// with provider-reported outline protected flags, with subtree inheritance).
+	// Title prefixes and allowlists are intentionally unsupported; any configured
+	// section ID absent from a document's outline fails closed at runtime.
+	DocProtectedSections map[string][]string `json:"doc_protected_sections,omitempty"`
 }
 
 // AssetHint is the safe, operator-provided selection card for one asset_ref.

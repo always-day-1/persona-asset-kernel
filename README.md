@@ -9,7 +9,7 @@
 
 **结论**：`persona-asset-kernel` 将受控代码仓与受控云文档收口在**纯 2 工具轻量 Sidecar**（`list_assets` + `l2_worker_run`）之后。外部 L1 只凭逻辑句柄 `asset_ref` 派发任务；源码、文档正文与凭据留在隔离的 L2 原生 Worker 域内，所有回包经确定性 `OutboundRedactionGate` 强门禁放行或 fail-closed 拦截。
 
-详细架构与威胁模型见 [DESIGN.md](DESIGN.md)；BotMux 宿主隔离插件说明见 [integrations/botmux/README.md](integrations/botmux/README.md)。
+详细架构与威胁模型见 [DESIGN.md](DESIGN.md)；外部云文档 `CommandDocProvider` 协议契约、错误码表与分级黑盒一致性测试套件见 [docs/doc-provider-contract.md](docs/doc-provider-contract.md)；BotMux 宿主隔离插件说明见 [integrations/botmux/README.md](integrations/botmux/README.md)。
 
 ## 快速决策与接入路径
 
@@ -57,7 +57,7 @@ flowchart LR
 | **范围与依赖剥离** | `internal/repokernel/harvest.go`、`agent.go` | `harvestAgent` 按 `repo_allowed_paths` 还原越界修改、删除越界未跟踪文件/符号链接，并剥离 `node_modules`/`.pnpm-store`/`__pycache__` 等依赖产物目录，以及新增的 ELF/Mach-O 编译产物与 `zz_scratch*`、`.tmp_*` 探测文件 |
 | **Rust 工具链** | `internal/config/gates.go`、`internal/repokernel/agent.go` | `gates.rust_toolchain` / `rustup_home` / `cargo_home` 只读挂入全部 L2 沙箱（含 `research`）：工具链在 `/rust/toolchain`，只挂 cargo 的 `registry`、`git` 缓存，凭据与配置不入沙箱，直接执行 `cargo test` |
 | **Python 虚拟环境** | `internal/config/gates.go`、`internal/repokernel/runtime.go`、`agent_linux.go`、`agent_darwin.go` | `gates.python_venv` 逐级 POSIX 解析校验 `python_venv`、`bin/python3` 符号链接链、可选 `pyvenv.cfg` 及具备 Python 标准库布局的基础解释器前缀，启动前复验不通过直接 fail-closed；对称只读挂入写模式 Linux `bwrap`（`/opt/python/venv`，冲突时回退 `/runtime/python-venv`，遮蔽 `pip.conf`/`.pypirc`/`.netrc` 并拒绝保留挂载冲突）与 macOS Seatbelt 沙箱，前置 `venv/bin` 至 `PATH` 并注入 `VIRTUAL_ENV`、`PYTHONNOUSERSITE=1`、`PYTHONDONTWRITEBYTECODE=1`、`PIP_NO_INDEX=1`、`PIP_DISABLE_PIP_VERSION_CHECK=1`、`PIP_CONFIG_FILE=/dev/null`、`PIP_NO_CACHE_DIR=1` |
-| **文档受控提交** | `internal/dockernel/sidecar_bridge.go`、`operation.go`、`readback.go`、`skeleton.go` | 原子条件写（`expected_revision` CAS）、保护节哈希不可变校验、提交后权威回读与 `doc-craft` 结构门禁（标题深度 ≤3、表格 ≤12 行 × 6 列、首屏结论、零原生画板/外链） |
+| **文档受控提交** | `internal/dockernel/provider.go`、`sidecar_bridge.go`、`operation.go`、`readback.go`、`skeleton.go` | 供应商中立 `CommandDocProvider` 协议与分级黑盒一致性套件（[docs/doc-provider-contract.md](docs/doc-provider-contract.md)）；原子条件写（`expected_revision` CAS + 持久不透明 `operation_id` 幂等重放、`DOC_OPERATION_CONFLICT` 强制 `write_unknown`）、三态 `can_patch`、截断 fail-closed、标准化 `DOC_WRITE_DISABLED`、Provider 与 `domains.doc_protected_sections` 保护节并集（含子树继承与缺失 ID fail-closed）、提交后权威回读与 `doc-craft` 结构门禁 |
 | **出站脱敏门禁** | `internal/redaction/gate.go` | 字段级违规归因、单轮 `8192` token 预算重写（默认最多 `2` 轮）、中英文斜杠区分、精确代码语法/diff/凭据/源码原文防偷渡检测，复审仍违规直接 `OUTBOUND_REDACTION_BLOCKED`（fail-closed） |
 | **沙箱与桥接** | `internal/repokernel/agent_linux.go`、`agent_darwin.go`、`internal/mcp/bridge.go`、`integrations/botmux/` | Linux `bwrap`（`--unshare-all --share-net --cap-drop ALL`：共享宿主网络，凭据与控制面 Socket 不挂载）与 macOS Seatbelt `/usr/bin/sandbox-exec`（文件默认拒绝、网络放开、Unix Socket 外连仅限会话目录），全平台单会话宿主回环 relay（`127.0.0.1:0` + `sessionToken`）；BotMux `L1 ⊂ L2` 精确遮罩不变；`mcp-bridge` / `mcp.mjs` 强制校验 2 工具白名单、原始路径/域名/凭据与 `asset_ref`/`mode` 预检；`l2_worker_run` 入参含前导 `/` 路径时返回可恢复的 `PLAN_A_ABS_PATH_DENIED`（不回显原值）；守护不可达退出码 `69` |
 

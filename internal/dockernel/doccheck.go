@@ -24,6 +24,7 @@ type DocWorkspaceMetaSection struct {
 	Heading       string `json:"heading"`
 	Level         int    `json:"level"`
 	Protected     bool   `json:"protected"`
+	CanPatch      *bool  `json:"can_patch,omitempty"`
 	InitialSHA256 string `json:"initial_sha256"`
 }
 
@@ -150,6 +151,11 @@ func CheckWorkspaceDir(dir string, minCardsOverride int, enforceCraft bool) (Doc
 			if sec.InitialSHA256 != "" && sha256Hex(txt) != sec.InitialSHA256 {
 				hardFailures = append(hardFailures, LintProtectedModified+":"+sec.SectionID)
 			}
+			continue
+		}
+		if canPatchExplicitFalse(sec.CanPatch) {
+			// Explicitly non-patchable rich sections are mounted read-only and
+			// excluded from editable-section craft/unchanged lint.
 			continue
 		}
 		if trimmed == "" || trimmed == "待撰写" || (sec.InitialSHA256 != "" && sha256Hex(txt) == sec.InitialSHA256) {

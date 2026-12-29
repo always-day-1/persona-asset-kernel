@@ -32,7 +32,7 @@ type pinnedSection struct {
 	Content   string          `json:"content"`
 	SHA256    string          `json:"sha256"`
 	Blocks    json.RawMessage `json:"blocks,omitempty"`
-	CanPatch  bool            `json:"can_patch,omitempty"`
+	CanPatch  *bool           `json:"can_patch,omitempty"`
 }
 
 // docBaseline is the pre-write state the read-back is judged against.
@@ -204,8 +204,18 @@ func (k *Kernel) captureBaseline(ctx context.Context, docID, expected string, me
 		}
 	}
 	// A fresh read set: the base is re-read, never served from the reads
-	// the model was prompted with.
-	reads := k.reads(docID, meta.Revision)
+	// the model was prompted with. Pass all required section IDs so an
+	// incomplete batch snapshot is discarded whole rather than partially reused.
+	expectedIDs := make([]string, 0, len(pinned)+len(outline))
+	for sec := range pinned {
+		expectedIDs = append(expectedIDs, sec)
+	}
+	var protSecs []string
+	if (meta.ConditionalWrite || base.checked) && expected != "" {
+		protSecs = protectedSections(outline, allowed)
+		expectedIDs = append(expectedIDs, protSecs...)
+	}
+	reads := k.reads(docID, meta.Revision, expectedIDs...)
 	for sec, p := range pinned {
 		snap, err := reads.snapshot(ctx, sec)
 		if err != nil {
@@ -219,18 +229,16 @@ func (k *Kernel) captureBaseline(ctx context.Context, docID, expected string, me
 			base.checked = false
 			base.draftReason = "DOC_BLOCK_UNSUPPORTED"
 		}
-		p.CanPatch = snap.CanPatch
+		p.CanPatch = cloneBoolPtr(snap.CanPatch)
 		p.Blocks = snap.Blocks
 		pinned[sec] = p
 	}
-	if (meta.ConditionalWrite || base.checked) && expected != "" {
-		for _, sec := range protectedSections(outline, allowed) {
-			snap, err := reads.snapshot(ctx, sec)
-			if err != nil {
-				return base, err
-			}
-			base.protected[sec] = snapshotDigest(snap)
+	for _, sec := range protSecs {
+		snap, err := reads.snapshot(ctx, sec)
+		if err != nil {
+			return base, err
 		}
+		base.protected[sec] = snapshotDigest(snap)
 	}
 	current, err := k.provider.Meta(ctx, docID)
 	if err != nil {
@@ -260,16 +268,24 @@ type readbackResult struct {
 // docReads serves the sections of one document revision, reading each at
 // most once. When the adapter supports doc_read_snapshot the first read
 // fetches every section in one call instead of one full fetch per section.
+// Incomplete batches (missing any expected section or the requested section)
+// are discarded whole so half-baked batch sections are never reused.
 type docReads struct {
 	kernel          *Kernel
 	docID, revision string
+	expected        []string
 	batched         bool
 	snaps           map[string]sectionSnapshot
 	errs            map[string]error
 }
 
-func (k *Kernel) reads(docID, revision string) *docReads {
-	return &docReads{kernel: k, docID: docID, revision: revision, snaps: map[string]sectionSnapshot{}, errs: map[string]error{}}
+func (k *Kernel) reads(docID, revision string, expected ...string) *docReads {
+	return &docReads{
+		kernel: k, docID: docID, revision: revision,
+		expected: append([]string(nil), expected...),
+		snaps:    map[string]sectionSnapshot{},
+		errs:     map[string]error{},
+	}
 }
 
 func (r *docReads) snapshot(ctx context.Context, sectionID string) (sectionSnapshot, error) {
@@ -281,13 +297,34 @@ func (r *docReads) snapshot(ctx context.Context, sectionID string) (sectionSnaps
 	}
 	if !r.batched && r.revision != "" {
 		r.batched = true
-		if all, err := r.kernel.snapshotAll(ctx, r.docID, r.revision); err == nil {
-			for id, snap := range all {
-				r.snaps[id] = snap
+		all, err := r.kernel.snapshotAll(ctx, r.docID, r.revision)
+		if err != nil {
+			if ctx.Err() != nil {
+				return sectionSnapshot{}, ctx.Err()
 			}
-			if snap, ok := r.snaps[sectionID]; ok {
-				return snap, nil
+			if errors.Is(err, errBaseChanged) {
+				r.errs[sectionID] = err
+				return sectionSnapshot{}, err
 			}
+		} else if all != nil {
+			complete := true
+			if _, ok := all[sectionID]; !ok {
+				complete = false
+			}
+			for _, id := range r.expected {
+				if _, ok := all[id]; !ok {
+					complete = false
+					break
+				}
+			}
+			if complete {
+				for id, snap := range all {
+					r.snaps[id] = snap
+				}
+				return r.snaps[sectionID], nil
+			}
+			// Incomplete batch: discard all batch sections and fall back to
+			// per-section validSnapshot reads.
 		}
 	}
 	snap, err := r.kernel.snapshot(ctx, r.docID, sectionID, r.revision)
@@ -304,7 +341,12 @@ func (r *docReads) snapshot(ctx context.Context, sectionID string) (sectionSnaps
 // introduced, boundaries outside allowed subtrees are intact, and protected
 // sections are byte-identical.
 func (k *Kernel) readBack(ctx context.Context, docID, revision string, base docBaseline, patched map[string]bool, units []string) readbackResult {
-	res := readbackResult{committed: map[string]string{}, observed: map[string]sectionSnapshot{}, reads: k.reads(docID, revision)}
+	expectedIDs := make([]string, 0, len(units)+len(base.protected))
+	expectedIDs = append(expectedIDs, units...)
+	for sec := range base.protected {
+		expectedIDs = append(expectedIDs, sec)
+	}
+	res := readbackResult{committed: map[string]string{}, observed: map[string]sectionSnapshot{}, reads: k.reads(docID, revision, expectedIDs...)}
 	allowed := map[string]bool{}
 	for _, u := range units {
 		allowed[u] = true

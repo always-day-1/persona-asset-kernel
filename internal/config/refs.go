@@ -18,8 +18,9 @@ import (
 // receives. A repo_ref names a registered root and may add a relative
 // structural path below it; a doc_ref names one controlled document.
 var (
-	refName = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,47}$`)
-	host    = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,62}\.)+[a-z]{2,63}$`)
+	refName          = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,47}$`)
+	host             = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,62}\.)+[a-z]{2,63}$`)
+	explicitSecIDRX  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
 )
 
 func (d *DomainsConfig) validateRefs() error {
@@ -74,7 +75,35 @@ func (d *DomainsConfig) validateRefs() error {
 		}
 		seen[id] = true
 	}
+	if err := d.validateDocProtectedSections(); err != nil {
+		return err
+	}
 	return d.validateAssetHints()
+}
+
+// validateDocProtectedSections enforces the narrow per-doc explicit section ID
+// deny-list contract: keys must reference explicit controlled_docs IDs and
+// entries must be explicit, unique section IDs (never title prefixes or globs).
+func (d *DomainsConfig) validateDocProtectedSections() error {
+	for docID, sectionIDs := range d.DocProtectedSections {
+		if docID == "" || docID != strings.TrimSpace(docID) || !slices.Contains(d.ControlledDocs, docID) {
+			return fmt.Errorf("domains.doc_protected_sections.%s must reference an explicit doc ID in domains.controlled_docs", docID)
+		}
+		seen := make(map[string]bool, len(sectionIDs))
+		cleaned := make([]string, 0, len(sectionIDs))
+		for _, raw := range sectionIDs {
+			if raw == "" || raw != strings.TrimSpace(raw) || !explicitSecIDRX.MatchString(raw) {
+				return fmt.Errorf("domains.doc_protected_sections.%s contains invalid explicit section ID %q", docID, raw)
+			}
+			if seen[raw] {
+				return fmt.Errorf("domains.doc_protected_sections.%s contains duplicate section ID %q", docID, raw)
+			}
+			seen[raw] = true
+			cleaned = append(cleaned, raw)
+		}
+		d.DocProtectedSections[docID] = cleaned
+	}
+	return nil
 }
 
 func (d DomainsConfig) Writable(ref string) bool {

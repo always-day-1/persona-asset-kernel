@@ -49,14 +49,14 @@ func (provider *checkedDoc) snapshot(ctx context.Context, docID, sectionID, revi
 	}
 	blocks, _ := json.Marshal([]map[string]string{{"block_id": sectionID}, {"block_id": identity, "text": text}})
 	snap := sectionSnapshot{DocID: docID, SectionID: sectionID, Revision: revision, Content: text,
-		Blocks: blocks, Complete: true, CanPatch: true, SourceBytes: &size}
+		Blocks: blocks, Complete: true, CanPatch: boolPtr(true), SourceBytes: &size}
 	switch provider.fault {
 	case "incomplete":
 		return sectionSnapshot{}, errIncomplete
 	case "unsafe":
-		snap.CanPatch = false
+		snap.CanPatch = boolPtr(false)
 	case "read_only_context":
-		snap.CanPatch = sectionID == "sec_01"
+		snap.CanPatch = boolPtr(sectionID == "sec_01")
 	case "last_moment_conflict":
 		if sectionID == "sec_01" && count > 2 {
 			return sectionSnapshot{}, errBaseChanged

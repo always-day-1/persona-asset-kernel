@@ -134,7 +134,7 @@ func (d *strictDoc) snapshot(_ context.Context, _, sectionID, revision string) (
 	snap := sectionSnapshot{
 		DocID: d.docID, SectionID: sectionID, Revision: strconv.Itoa(d.revision),
 		Content: content, Blocks: blocks, Complete: true, Truncated: false,
-		SourceBytes: &size, CanPatch: !s.Protected,
+		SourceBytes: &size, CanPatch: boolPtr(!s.Protected),
 	}
 	if revision != "" && revision != strconv.Itoa(d.revision) {
 		return sectionSnapshot{}, errBaseChanged
