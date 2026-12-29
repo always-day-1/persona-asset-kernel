@@ -46,7 +46,8 @@ func readOrdered[T any](ctx context.Context, ids []string, limit int, calls *ato
 		limit = len(ids)
 	}
 	results := make([]T, len(ids))
-	ctx, cancel := context.WithCancel(ctx)
+	parentCtx := ctx
+	workCtx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
 	var (
 		wg       sync.WaitGroup
@@ -60,14 +61,14 @@ func readOrdered[T any](ctx context.Context, ids []string, limit int, calls *ato
 			defer wg.Done()
 			select {
 			case sem <- struct{}{}:
-			case <-ctx.Done():
+			case <-workCtx.Done():
 				return
 			}
 			defer func() { <-sem }()
 			if calls != nil {
 				calls.Add(1)
 			}
-			v, err := fn(ctx, id)
+			v, err := fn(workCtx, id)
 			if err != nil {
 				errOnce.Do(func() { firstErr = err })
 				cancel()
@@ -79,6 +80,9 @@ func readOrdered[T any](ctx context.Context, ids []string, limit int, calls *ato
 	wg.Wait()
 	if firstErr != nil {
 		return nil, firstErr
+	}
+	if err := parentCtx.Err(); err != nil {
+		return nil, err
 	}
 	return results, nil
 }

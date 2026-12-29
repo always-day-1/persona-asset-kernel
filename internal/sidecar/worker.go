@@ -1615,6 +1615,9 @@ func (w *Worker) commitDoc(ctx context.Context, req mcp.SidecarWorkerRequest, sn
 		if res.CommitCode != "" {
 			receipt["commit_code"] = res.CommitCode
 		}
+		if res.ProviderCode != "" {
+			receipt["provider_code"] = res.ProviderCode
+		}
 		if !res.ReconcileRequired {
 			receipt["committed"] = false
 			payload["status"] = "BLOCKED"
@@ -2109,7 +2112,8 @@ func (w *Worker) runDocAgentSession(ctx context.Context, req mcp.SidecarWorkerRe
 		if err := os.WriteFile(sp, []byte(sec.Content), 0o600); err != nil {
 			return SessionOutput{}, err
 		}
-		if sec.Protected {
+		nonPatchable := sec.CanPatch != nil && !*sec.CanPatch
+		if sec.Protected || nonPatchable {
 			roMounts = append(roMounts, llm.AgentMount{
 				Source:   sp,
 				Target:   "/work/sections/" + sec.SectionID + ".md",
@@ -2123,13 +2127,18 @@ func (w *Worker) runDocAgentSession(ctx context.Context, req mcp.SidecarWorkerRe
 			Heading:       sec.Heading,
 			Level:         sec.Level,
 			Protected:     sec.Protected,
+			CanPatch:      sec.CanPatch,
 			InitialSHA256: sec.SHA256,
 		})
-		secSummary = append(secSummary, map[string]any{
+		summaryEntry := map[string]any{
 			"section_id": sec.SectionID,
 			"heading":    sec.Heading,
 			"protected":  sec.Protected,
-		})
+		}
+		if sec.CanPatch != nil {
+			summaryEntry["can_patch"] = *sec.CanPatch
+		}
+		secSummary = append(secSummary, summaryEntry)
 	}
 
 	minCards := w.MinDocCards

@@ -66,6 +66,8 @@ func snapshotError(err error) string {
 		return errBaseChanged.Error()
 	case errors.Is(err, errIdentity):
 		return errIdentity.Error()
+	case errors.Is(err, errProtectedSectionMissing):
+		return errProtectedSectionMissing.Error()
 	default:
 		return "DOC_READ_SECTION_FAILED"
 	}
@@ -224,7 +226,7 @@ func (k *Kernel) checkedPreflight(ctx context.Context, docID, revision string, t
 	if err != nil {
 		return err
 	}
-	if snap.Revision != revision || !snap.CanPatch || !snap.Complete || snap.Truncated ||
+	if snap.Revision != revision || !canPatchExplicitTrue(snap.CanPatch) || !snap.Complete || snap.Truncated ||
 		snap.Content != target.Content || !slices.Equal(snap.Blocks, target.Blocks) {
 		return errBaseChanged
 	}
@@ -252,13 +254,22 @@ func (k *Kernel) executeWrites(ctx context.Context, taskID, docID string, base d
 	switch {
 	case base.conditional:
 		op.WriteMode = "conditional"
+		for _, step := range steps {
+			if canPatchExplicitFalse(base.pinned[step.SectionID].CanPatch) {
+				op.Codes = []string{CodeBlockUnsupported}
+				if saveErr := op.save("rejected"); saveErr != nil {
+					return writeOutcome{id: op.ID, codes: []string{CodeJournalFailed}}
+				}
+				return writeOutcome{id: op.ID, revision: out.revision, patched: out.patched, codes: []string{CodeBlockUnsupported}}
+			}
+		}
 	case base.checked:
 		op.WriteMode = "revision_checked"
 		if nextRevision(base.revision) == "" {
 			return op.saveDraft("DOC_REVISION_INVALID")
 		}
 		for _, step := range steps {
-			if !base.pinned[step.SectionID].CanPatch {
+			if !canPatchExplicitTrue(base.pinned[step.SectionID].CanPatch) {
 				return op.saveDraft("DOC_BLOCK_UNSUPPORTED")
 			}
 		}
@@ -295,7 +306,34 @@ func (k *Kernel) executeWrites(ctx context.Context, taskID, docID string, base d
 		}
 		out.writeAttempted = true
 		result, err := k.provider.Patch(ctx, step.PatchRequest)
-		if base.checked && index == 0 && err == nil && result.DraftOnly && !result.Applied && !result.Uncertain &&
+		// DOC_WRITE_DISABLED and DOC_BLOCK_UNSUPPORTED on the first step with
+		// zero writes are deterministic policy/capability refusals (zero-write,
+		// no reconciliation required).
+		sameTarget := (result.DocID == "" || result.DocID == docID) &&
+			(result.SectionID == "" || result.SectionID == step.SectionID)
+		if index == 0 && len(out.patched) == 0 && !result.Applied && !result.Uncertain && sameTarget {
+			var zeroWriteCode string
+			switch {
+			case (errors.Is(err, errWriteDisabled) && result.ErrorCode == "") ||
+				(err == nil && result.OperationID == step.OperationID && result.ErrorCode == CodeWriteDisabled):
+				zeroWriteCode = CodeWriteDisabled
+			case !(base.checked && result.DraftOnly) &&
+				((errors.Is(err, errBlockUnsupported) && result.ErrorCode == "") ||
+					(err == nil && result.OperationID == step.OperationID && result.ErrorCode == CodeBlockUnsupported)):
+				zeroWriteCode = CodeBlockUnsupported
+			}
+			if zeroWriteCode != "" {
+				op.Codes = []string{zeroWriteCode}
+				if saveErr := op.save("rejected"); saveErr != nil {
+					return writeOutcome{id: op.ID, codes: []string{CodeJournalFailed}}
+				}
+				return writeOutcome{id: op.ID, revision: out.revision, patched: out.patched, codes: []string{zeroWriteCode}}
+			}
+		}
+		// DOC_OPERATION_CONFLICT never downgrades to a safe draft: the prior
+		// operation's outcome is unknown unless verified.
+		opConflict := errors.Is(err, errOperationConflict) || result.ErrorCode == CodeOperationConflict
+		if !opConflict && base.checked && index == 0 && err == nil && result.DraftOnly && !result.Applied && !result.Uncertain &&
 			result.DocID == docID && result.SectionID == step.SectionID && result.OperationID == step.OperationID {
 			switch result.ErrorCode {
 			case "DOC_BASE_CHANGED", "DOC_BLOCK_UNSUPPORTED", "DOC_BLOCK_IDENTITY_INVALID", "DOC_SNAPSHOT_INCOMPLETE":
@@ -304,12 +342,12 @@ func (k *Kernel) executeWrites(ctx context.Context, taskID, docID string, base d
 				return op.saveDraft("")
 			}
 		}
-		if err != nil || !result.Applied || result.Uncertain || result.DraftOnly ||
+		if err != nil || !result.Applied || result.Uncertain || result.DraftOnly || opConflict ||
 			base.checked && (result.OperationID != step.OperationID || result.Revision != nextRevision(out.revision)) ||
 			result.DocID != docID || result.SectionID != step.SectionID ||
 			strings.TrimSpace(result.Revision) == "" || result.Revision == out.revision {
-			out.uncertain = result.Uncertain ||
-				slices.Contains([]string{"DOC_ACK_INVALID", "DOC_READBACK_MISMATCH"}, result.ErrorCode)
+			out.uncertain = result.Uncertain || opConflict ||
+				slices.Contains([]string{"DOC_ACK_INVALID", "DOC_READBACK_MISMATCH", CodeOperationConflict}, result.ErrorCode)
 			out.codes = []string{patchFailureCode(err, result)}
 			if code, reason, ok := classifyAbort(err); ok {
 				out.abortCode, out.abortReason, out.abortCause = code, reason, err

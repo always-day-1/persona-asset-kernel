@@ -31,6 +31,23 @@ const (
 	// CodeWriteBusy means another local commit for the same document holds the
 	// write slot and the caller did not queue.
 	CodeWriteBusy = "DOC_WRITE_BUSY"
+	// CodeWriteDisabled means the provider's policy explicitly disables writes
+	// (deterministic zero-write, no reconciliation required when nothing landed).
+	CodeWriteDisabled = "DOC_WRITE_DISABLED"
+	// CodeOperationConflict means the provider saw the same opaque operation_id
+	// with a different payload. Unless the provider also returns a verifiable
+	// terminal state for the original operation, the kernel fails closed with
+	// write_unknown=true and reconcile_required=true.
+	CodeOperationConflict = "DOC_OPERATION_CONFLICT"
+	// CodeBlockUnsupported means a section cannot be safely patched (e.g.
+	// explicit can_patch: false or provider-rejected rich block).
+	CodeBlockUnsupported = "DOC_BLOCK_UNSUPPORTED"
+	// CodeProtectedSectionMissing means a section ID configured in
+	// domains.doc_protected_sections is absent from the document outline
+	// (fail-closed rather than silently dropping protection).
+	CodeProtectedSectionMissing = "DOC_PROTECTED_SECTION_MISSING"
+	// CodePatchTooLarge means a section update exceeds HardMaxDocPatchBytes.
+	CodePatchTooLarge = "DOC_PATCH_TOO_LARGE"
 )
 
 // DocCommitError carries the structured details L1 needs to recover without a
@@ -61,6 +78,9 @@ type DocCommitError struct {
 	ProviderCode string `json:"provider_code,omitempty"`
 	ExitCode     int    `json:"exit_code,omitempty"`
 	StderrSHA256 string `json:"stderr_sha256,omitempty"`
+	// NonRecoverable suppresses the default recoverable=true hint in L1 details
+	// for deterministic policy/configuration refusals (e.g. DOC_WRITE_DISABLED).
+	NonRecoverable bool `json:"-"`
 
 	Cause error `json:"-"`
 }
@@ -93,7 +113,7 @@ func (e *DocCommitError) L1ErrorDetails() map[string]any {
 	out := map[string]any{
 		"code":        e.Code,
 		"error_code":  e.Code,
-		"recoverable": true,
+		"recoverable": !e.NonRecoverable,
 	}
 	if e.CurrentRevision != "" {
 		out["current_revision"] = e.CurrentRevision
@@ -161,6 +181,10 @@ var knownL1Codes = map[string]bool{
 	CodeBaseChanged:                true,
 	CodeNoChangedSections:          true,
 	CodeWriteBusy:                  true,
+	CodeWriteDisabled:              true,
+	CodeOperationConflict:          true,
+	CodeProtectedSectionMissing:    true,
+	CodePatchTooLarge:              true,
 	CodeWriteUncertain:             true,
 	CodeJournalFailed:              true,
 	CodeDraftOnly:                  true,

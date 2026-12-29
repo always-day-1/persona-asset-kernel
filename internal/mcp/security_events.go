@@ -443,6 +443,8 @@ func errorL1Details(err error) map[string]any {
 	merged := map[string]any{}
 	code := ""
 	haveCode := false
+	hasRecoverable := false
+	recoverable := true
 	for _, layer := range layers {
 		detailed, ok := layer.(interface{ L1ErrorDetails() map[string]any })
 		if !ok {
@@ -469,11 +471,20 @@ func errorL1Details(err error) map[string]any {
 				merged[key] = v
 			}
 		}
-		for _, key := range []string{"partial", "uncertain", "write_started", "recoverable"} {
+		for _, key := range []string{"partial", "uncertain", "write_started"} {
 			if b, _ := d[key].(bool); b {
 				merged[key] = true
 			}
 		}
+		if b, exists := d["recoverable"].(bool); exists {
+			hasRecoverable = true
+			if !b {
+				recoverable = false
+			}
+		}
+	}
+	if hasRecoverable {
+		merged["recoverable"] = recoverable
 	}
 	if haveCode {
 		merged["code"] = code
