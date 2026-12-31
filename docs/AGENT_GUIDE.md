@@ -6,7 +6,7 @@
 
 接入前请先明确以下四点预期与边界：
 
-1. **效果与开销预期**：不保证「外场模型统筹 + 内场模型执行」能达到完全原生外场模型的效果；在多轮检索、出站门禁重写或池回退等场景下，会产生额外的内场 Token 消耗。按现阶段评测参考，综合表现约为 **80～86 分**（满分 100，不同任务类型存在波动）。
+1. **效果与开销预期**：不保证「外场模型统筹 + 内场模型执行」能达到完全原生外场模型的效果；在多轮检索、出站门禁重写或池回退等场景下，会产生额外的内场 Token 消耗。按 `v0.3.16` 40 族盲测参考，综合均分约为 **92.78 分**（`doc` 85.4 / `code` 98.9 / `research` 93.2，满分 100，不同任务类型存在波动）。
 2. **定位与合规声明**：本项目仅作为开源插件与插件化架构思路，**不对合规做任何强保障**；具体启用范围、数据分级与权限边界请一律以所在组织的安全合规政策为准。
 3. **外部域名可用性前提**：在外部模型域名被彻底拉闸/阻断的情况下，本方案仍然不可用（外场 L1 无法访问外部模型端点）。
 4. **当前支持范围**：
@@ -44,6 +44,7 @@ cp config.example.yaml ~/.config/persona-asset-kernel/config.yaml
 - **`inner_llm`**：配置组织合规内网模型池（`openai_compatible` 或 `worktree_agent`）与对应的 `api_key_env`。可选端点策略：`allowed_endpoint_hosts` 非空时只认该名单，留空时可用 `require_private_endpoint: true` 限定回环、私网与链路本地单播地址；两者都不设则行为与旧版一致。
 - **`sidecar`**：按需配置 `mode_pools`、`mode_allowed_pools`、`mode_fallback_pools`、`max_worker_calls`、`mode_max_session_seconds`、`mode_max_turns` 及 `custom_redaction_patterns`（注意：不要在固定总时长场景把 `mode_max_worker_calls.code` 设为 `2`）。
 - **`audit.security_log`**（可选，也可用 `ASSET_KERNEL_SECURITY_LOG`）：开启 0600 私有无原文安全审计日志，其中 `worker_run` 事件含分阶段 Token 与耗时。
+- **`gates.python_venv`**（可选，替代已弃用的 `gates.python_home` / `pytest_packages`）：为写模式 L2 沙箱（`code` / `doc`）挂载只读离线 Python 虚拟环境。Linux `bwrap` 只读挂入 `/opt/python/venv`（冲突时回退 `/runtime/python-venv`）并遮蔽 `pip.conf`/`.pypirc`/`.netrc`；macOS Seatbelt 只读放行 Homebrew、Python.org、CommandLineTools 与非组可写自定义前缀（拒绝位于组可写 `/Applications` 下的 `Xcode.app` 内置 Python），双平台均自动前置 `venv/bin` 至 `PATH` 并注入 `VIRTUAL_ENV`、`PYTHONNOUSERSITE=1`、`PIP_NO_INDEX=1` 等离线环境变量。
 
 ---
 
